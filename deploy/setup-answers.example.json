@@ -1,0 +1,48 @@
+{
+ "language": "en",
+ "data_folder": "/srv/etape",
+ "port": 3490,
+ "api_port": 3495,
+ "service": true,
+ "firewall": true,
+ "libraries": [
+  {
+   "name": "LIBSA",
+   "mode": "standalone",
+   "drive_type": "3490E",
+   "units": "0D00-0D0F",
+   "esoteric": "ETAPESA",
+   "first_volume": "SE0000",
+   "volumes": 50,
+   "media": "CST",
+   "capacity_mb": null
+  }
+ ],
+ "admin": {
+  "name": "admin",
+  "roles": [
+   "admin-seguridad"
+  ],
+  "password_file": "/root/etape-admin-password.txt"
+ },
+ "operator": {
+  "name": "operator",
+  "roles": [
+   "admin-librerias",
+   "operador"
+  ],
+  "password_file": "/root/etape-operator-password.txt"
+ },
+ "zos": {
+  "hlq": "SYS2",
+  "proclib": "SYS1.PROCLIB",
+  "parmlib": "SYS1.PARMLIB",
+  "prog_suffix": "ET",
+  "loadlib_volume": "",
+  "server_ip": "auto",
+  "sysname": "SYSA",
+  "addresses": [
+   "192.0.2.21"
+  ]
+ }
+}

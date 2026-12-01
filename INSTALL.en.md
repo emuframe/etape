@@ -1,0 +1,1183 @@
+# Emuframe Tape Server (ETAPE): installation
+
+How to install ETAPE on z/OS 3.1 or 3.2 and on the tape server machine,
+how to update it (section 7) and how to back it up and restore it
+(section 8).  The z/OS part is published only as a binary: a load library in a TSO
+TRANSMIT (XMIT) file of each release.  Configuration and daily operation
+are in `ETAPE_ADMIN_GUIDE.en.md`; what ETAPE uses from z/OS, why and with
+which safeguards, in `ETAPE_ZOS_INTERFACES.en.md`; the known limits of the
+beta, in `ETAPE_BETA_LIMITS.en.md`; the messages, in `ETAPE_MESSAGES.md`.
+In the data set names, `hlq` is the installation's high-level qualifier;
+the sample files use `IBMUSER.ETAPE.*`, which are examples: each
+installation uses its own.
+
+> **Notice.**  ETAPE is a laboratory project, for research and learning,
+> not an enterprise or commercial product.  It is provided **"AS IS"**,
+> without warranty and **without support of any kind**.  The z/OS part
+> runs authorized, in storage key 0 and in the I/O path of the system,
+> and by default it activates only on IBM Z Development and Test
+> Environment or an equivalent environment that z/OS identifies as
+> machine type 1090.  Whoever installs and uses it assumes
+> the entire risk and responsibility: testing it first on an isolated
+> test system, their backups and the systems they put it on.  Emuframe
+> is not responsible for any malfunction or for any damage or harm its
+> installation or use may cause (loss of data, of availability or of any
+> other kind), including with `EMULATOR=NO`, which is not supported in
+> the beta.  The full terms are in `LICENSE` (sections 7 to 9).
+
+Spanish (the reference text): `INSTALL.md`.
+
+Tested on IBM Z Development and Test Environment.
+
+## Quick install
+
+To start with the least: one stand-alone library and the tape server as a
+service on Linux or Windows.  Stand-alone means no SMS library and no OAM:
+the server is the catalog of its volumes.  z/OS still needs an esoteric
+for its units that the SMS ACS routines leave without a storage class
+and, with DFSMSrmm, a rule that ignores its volumes (section 2.1).
+`tools/etape_setup.py` installs the server and writes the z/OS part; what
+it does, and how to do it by hand, is in sections 2 to 6.
+
+1. On the server machine, with Python 3.11 or later (on Windows,
+   installed for all users), copy the repository (on Linux, for example,
+   to `/opt/etape`) and, as root or in a PowerShell run as an
+   administrator, from that folder (on Linux the command is usually
+   `python3`):
+
+   ```
+   python tools/etape_setup.py
+   ```
+
+   It asks only what it needs, each with its default (Enter takes it):
+   the kind of library (`standalone`), the drive type (3490E), the unit
+   range (0D00-0D0F), the z/OS esoteric of those units (`ETAPESA`: the
+   jobs' `UNIT=`), the library's name (LIBSA), the first volume and how
+   many (SE0000 and 50), the cartridge capacity (IBM's), the data folder
+   (`/srv/etape`; on Windows `%ProgramData%\ETAPE`), the address z/OS uses
+   to reach this machine (its own) and its port (3490), the name of the
+   z/OS system (its `SYSNAME`, for example SYSA; no default) and the IPv4
+   addresses or networks z/OS connects from (with commas), the z/OS names
+   (`SYS2.ETAPE.*`, `SYS1.PROCLIB` and `SYS1.PARMLIB`), the administrator
+   user, with its password twice, and whether it also makes a user to work
+   with tapes (yes by default: `operator`, or `operador` in a Spanish
+   installation, with the roles `operador` and `admin-librerias`, and its
+   password twice).  `--dry-run` shows what it would do without writing
+   anything.
+2. The installer makes the data folder with the configuration
+   (`ETAPE_ADMIN_GUIDE.en.md`, 4.2), the scratch volumes and the users:
+   the administrator (`admin-seguridad`: manages users and touches no
+   tape), the operations user when asked for (`operador` and
+   `admin-librerias`: the one who works in the web with the libraries and
+   the tapes) and the tools' user, `etape-tools` (`operador` and
+   `admin-librerias`, no password in use: it enters only with its service
+   key, in the token file, `ETAPE_ADMIN_GUIDE.en.md`, 7.4; do not
+   deactivate it nor revoke its key: the server's tools would stop
+   working).  It writes the z/OS files in the `zos` folder of the data
+   (below); it installs the service (5.1 or 5.3), keeps in the
+   configuration the command that restarts it (`service.restart`: the web
+   gives it when a change is applied), starts it and waits until it is
+   ready (`/api/v1/ready`).  Without root or administrator rights it gives
+   the commands to do it by hand.  It never changes an existing
+   installation.  The summary at the end gives the web, the users, the
+   SSH tunnel command to open the web from another machine (point 7) and
+   the service's restart command.
+
+   The configuration names that z/OS system (`systems`, and `SYSTEM=` in
+   the ETAPECFG it writes) and, with its addresses, refuses a connection
+   from any other (`ETAPE_ADMIN_GUIDE.en.md`, 4.5.1).  On Windows, with the
+   service, the firewall rule for the ETP2 port lets in only those
+   addresses; the plan shown before anything is done lists it.  On Linux,
+   and on Windows without the service, the administrator makes the rule:
+   `NEXT_STEPS.txt` (part B) has the firewalld, ufw and netsh commands
+   already filled in with the port and those addresses (section 2.2).
+   ETP2 has no authentication of its own: **with no address, any machine
+   that reaches the port can mount, read, write and scratch the tapes**;
+   the installer says so, and then makes no firewall rule.
+
+   The files of `zos`, in ASCII (send them to z/OS in text mode):
+
+   | File | What it is |
+   |---|---|
+   | `ETAPEINS.jcl` | The installation job: it receives the library and writes ETAPECFG, the ETAPESRV procedure and the PROGxx member |
+   | `ETAPECFG.txt` | The ETAPECFG that job writes, to read it first |
+   | `PROGET.txt` | The PROGxx member that job writes (APF and the exits) |
+   | `NEXT_STEPS.txt` | What is left, in the installation's language: the z/OS work before the job (A), this machine's firewall (B), the job and what follows (C), where to look for the messages (D), what to do when z/OS does not connect (E), the first test (F) and the web from another machine (G) |
+   | `HCD_EXAMPLE.txt` | The HCD statements of its units: one control unit per unit, the units and the esoteric (section 2.1) |
+   | `DEVMAP_EXAMPLE.txt` | The lines of the device map of IBM Z Development and Test Environment for those units: their subchannel |
+   | `ETAPTEST.jcl` | The first job: it writes and reads one scratch tape of each library on its esoteric (section 6) |
+3. On z/OS, before the job, what the installer lists at the end and does
+   not do (`NEXT_STEPS.txt`, A): the units in the IODF (section 2.1,
+   `HCD_EXAMPLE.txt`) and, on IBM Z Development and Test Environment, in
+   its device map (`DEVMAP_EXAMPLE.txt`); the esoteric without a storage
+   class in the SMS ACS routines; and DFSMSrmm ignoring the volumes
+   (`OPENRULE VOLUME(SE*) TYPE(NORMM) OUTPUT(IGNORE)` in EDGRMMxx, which
+   takes effect with `F DFRMM,M=xx`).  **New units usually need an IPL
+   with the new IODF** (on IBM Z Development and Test Environment, also a
+   restart of the environment with the new device map): it is the longest
+   step of the installation, start it on the first day.
+4. Upload `etape-zos-0.1.0.xmit` in binary to `SYS2.ETAPE.XMIT` (section 3)
+   and submit `ETAPEINS.jcl`, from the `zos` folder of the data: it
+   receives the library and writes ETAPECFG, the ETAPESRV procedure and
+   the PROGET member (APF and the exits).  Every step, RC 0.  It is for a
+   first installation: with an ETAPESRV running (a second run), first
+   `F ETAPESRV,DEACTIVATE` and `P ETAPESRV` (the STC holds
+   `SYS2.ETAPE.CONFIG`); RECEIVE makes a new library, and a new version
+   goes into a new library (section 7).
+5. `SET PROG=ET` (the first time z/OS says that `IFG019VM` is not on
+   OCE_FILESTART nor on OCE_FILEEND, and with an RMM library that
+   `ETAPUX20` is not on EDG_EXIT200: those are the DELETE lines that make
+   the member repeatable; it is normal), `S ETAPESRV` (`ETAP005I`) and
+   `F ETAPESRV,ACTIVATE` (`ETAP014I` and, the last one, `ETAP010I`).
+   Almost every ETAPE message goes only to routing code 11: read them in
+   SYSLOG or OPERLOG (the SDSF LOG).  If the ACTIVATE fails or z/OS does
+   not connect, the table of section 6.1 (`NEXT_STEPS.txt`, E).
+6. The first job: `ETAPTEST.jcl`, from the same folder (section 6), with
+   every step RC 0.
+7. The web's Getting started page (`http://127.0.0.1:3495/ui/`, with the
+   administrator user or the operations user) checks the rest.  The web
+   listens only on the server machine.  From the administrator's PC (a
+   Linux server seldom has a browser), through an SSH tunnel, which the
+   installer's summary and `NEXT_STEPS.txt` give already filled in:
+
+   ```
+   ssh -L 3495:127.0.0.1:3495 user@server
+   ```
+
+   and, in that PC's browser, `http://127.0.0.1:3495/ui/` while the tunnel
+   is open.  Opening the web to the network, with TLS, on the installed
+   service: section 5.1 (Windows, 5.3).
+
+A library of SMS and DFSMSrmm: answer `library` to the mode; the installer
+asks for its LIBRARY-ID, its scratch pools, its MEDIANAME and its esoteric
+(`ETAPESMS`) and lists what z/OS needs for it (section 2.1).  Its range is
+32 units at most, those of one MTL (IEA437I): with more, several
+libraries.
+
+### Without questions
+
+`python tools/etape_setup.py --answers ANSWERS.json` takes every answer
+from a JSON file and asks nothing; a missing one is an error that names
+it.  The passwords are never in that file: in another one, named in
+`password_file` (of `admin` and of `operator`), or on the standard input
+with `--password-stdin` (the administrator's on the first line and, with
+`operator`, its own on the second).  Neither the plan, the summary nor the
+answers record shows them.
+`--no-service` does not install the service.  `--lang es` or `--lang en`
+chooses the language of the questions, of the messages and of
+`NEXT_STEPS.txt` (it wins over the file's `language`; without either, the
+system's).  The example is `deploy/setup-answers.example.json`; the answers of each installation
+(without the password) stay in `setup-answers.json` of its data folder,
+to repeat it on another machine (a data folder that already has one is
+refused: the record is never written over).
+
+| Key | What it is |
+|---|---|
+| `language` | `es` or `en` (optional; else the system's language) |
+| `data_folder` | The data folder: the configuration `etape.json`, a folder per library, `logs` and `zos` |
+| `port` | The ETP2 port, the `SERVERPORT` of ETAPECFG (3490) |
+| `api_port` | The API's and the web's, on 127.0.0.1 (optional, 3495) |
+| `service` | `true`: install and start the service when the machine allows it (and, once it is installed, keep its restart command in the configuration, `service.restart`) |
+| `firewall` | Windows, with the service: a firewall rule that lets in the ETP2 port only from `zos.addresses` (optional: by default `true` with addresses, `false` without; `true` without addresses opens it to any address).  A rule of that name that is there already is not changed (the installer says to check it) |
+| `libraries` | 1 to 8 libraries, up to 256 units among them all.  Each: `name`, `mode` (`standalone` or `library`), `drive_type` (`3480`, `3490E` or `3590`), `units` (`LLLL-HHHH`, never 0600; in `library`, 32 units at most), `esoteric` (optional: the z/OS esoteric of its units, 1-8 of A-Z 0-9 @ # $ with a letter or @ # $ first, a different one in each library; by default `ETAPESA` in stand-alone and `ETAPESMS` in `library`, and `ETAPESA2`, `ETAPESM2`... in the next ones), `first_volume` and `volumes` (the first VOLSER and how many), `media` (optional: `CST` or `ECCST` on 3490E, `HPCT` or `EHPCT` on 3590) and `capacity_mb` (`null`: IBM's; 0: no limit).  In `library`, also `library_id` (its MTL's), `scrpool` (1 to 4 storage groups, with commas) and `medianame` |
+| `admin` | `name`, the first user (not `etape-tools`, the tools' own); `roles` (optional, with `admin-seguridad`); `password_file`, the file with its password on the first line |
+| `operator` | Optional (without it, none is made): the user to work with tapes.  `name` (other than `admin`'s and `etape-tools`); `roles` (optional: `operador` and `admin-librerias`); `password_file`, the file with its password on the first line |
+| `zos` | `hlq` (the data sets `hlq.ETAPE.*`), `proclib`, `parmlib`, `prog_suffix` (optional, `ET`: the member PROGET), `loadlib_volume` (blank: SMS), `server_ip` (`auto`: this machine's address), `sysname` (the z/OS system's name, its `SYSNAME`: the server's `systems` and `SYSTEM=` of ETAPECFG), `addresses` (the IPv4 addresses or networks z/OS connects from, a list such as `["192.0.2.21"]`; `[]`: any machine, with a warning) and `jobcard` (optional: the lines of the JOB card, never with `PASSWORD=`: it goes into `ETAPTEST.jcl`, which the web shows to every user, and the installer refuses it) |
+
+Exit status: 0 done; 1 refused or failed (one line says why); 2 an answer
+missing or not valid.
+
+## 1. Pieces
+
+| Piece | Where it is published | Destination |
+|---|---|---|
+| z/OS load library (the four modules below) | `etape-zos-0.1.0.xmit`, in the version's GitHub release | `hlq.ETAPE.LOADLIB`, APF-authorized |
+| STC procedure | `ETAPESRV_PROC.jcl` | a PROCLIB, member `ETAPESRV` |
+| Configuration (commented sample) | `ETAPECFG.cfg` | `hlq.ETAPE.CONFIG(ETAPECFG)` |
+| Scratch jobs | `EXPROC.jcl`, `SCRDELTA.jcl`, `SCRDALOC.jcl`, `SCRFULL.jcl` | `hlq.ETAPE.JCL` |
+| Tape server | `python_server/` (Python files, only the standard library of Python 3.11 or later) | outside z/OS |
+| Administration web | `web/dist` (already built) | outside z/OS (the server serves it) |
+| Operator tools | `tools/etape_users.py`, `tools/etape_standalone.py`, `tools/etape_health.py` (health probe), `tools/etape_diag.py` (diagnostic bundle) | the server machine |
+| Installer | `tools/etape_setup.py` (with `tools/etape_zosgen.py`, the z/OS part) and `deploy/setup-answers.example.json` | the server machine (Quick install) |
+| Container | `docker/Dockerfile` | Docker (section 5.2) |
+| Service | `deploy/systemd/etape-server.service`, `deploy/windows/` | Linux with systemd (5.1) or Windows (5.3) |
+
+The four modules of the XMIT, in a PDS load library (RECFM=U):
+
+| Module | Attributes | What it is |
+|---|---|---|
+| `ETAPESRV` | AC 1 | The started task |
+| `IFG019VM` | RENT, REUS, AC 1 | The OCE exit (VOLUMEMOUNT, FILESTART, FILEEND) |
+| `ETAPUX20` | RENT, REUS | The DFSMSrmm exit `EDG_EXIT200` |
+| `ETAPSCRD` | AC 1 | The program of the scratch jobs (the last step of `SCRDELTA` and `SCRFULL`) |
+
+The public repository has no HLASM sources and no build JCL: the z/OS
+part is only the XMIT of each release.
+
+## 2. Requirements
+
+### 2.1 z/OS
+
+- **z/OS 3.1 or 3.2.**  The ACTIVATE checks the release (ECVTPSEQ) and on
+  any other one, a new mod level included, it refuses to start
+  (`ETAP565E`), without touching anything in IOS; there is no way to
+  bypass it (`ETAPE_ZOS_INTERFACES.en.md`, 3.1).  3.2 is validated by its
+  macros and its fields (`ETAPE_ZOS_INTERFACES.en.md`, 3.2 and 3.3) and
+  on a z/OS 3.2 system, where the 3.2 regression set (7 jobs) passes, and
+  so does the recovery without IPL of stuck jobs (CANCEL, `FAIL,UNIT=`,
+  DEACTIVATE with allocated units and the reuse of the units).
+- **Machine type 1090 (the beta), by default.**  The beta's binary
+  activates only on IBM Z Development and Test Environment or an
+  equivalent environment that z/OS identifies as type 1090: the ACTIVATE
+  asks z/OS's `CSRSI` service for the machine type and on any other one
+  it says `ETAP716E MACHINE TYPE tttt NOT ALLOWED FOR THIS BUILD -
+  ACTIVATE REJECTED`, without touching anything in IOS.  With
+  `S ETAPESRV,DEBUG=YES`, `ETAP717I MACHINE TYPE 1090 ALLOWED`.
+  `EMULATOR=NO` in ETAPECFG removes that check, not supported in the
+  beta and at the risk of whoever uses it (section 2.3).
+- **STARTIO hook.**  While it is active, ETAPE replaces the IOS vector
+  IOCSSCQ (it is not an IBM programming interface), and only if it holds
+  IBM's IOSVSSCQ: if another product changed it, the ACTIVATE refuses
+  (`ETAP713E ANOTHER STARTIO HOOK`).  The I/O to its units enters through
+  a pass-through block of 8 KB (two pages) of CSA that stays until the IPL
+  (`ETAP569I` when it is created); one block serves 128 ACTIVATEs and is
+  reused while neither the build nor the unit ranges change.  With more
+  than 128 blocks (1 MB) ETAPE issues `ETAP573W`: plan an IPL.  Why this
+  point, what ETAPE uses from z/OS and with which safeguards:
+  `ETAPE_ZOS_INTERFACES.en.md` (in Spanish, `ETAPE_ZOS_INTERFACES.md`).
+- **No CVTUSER.**  ETAPE neither reads nor writes CVTUSER: its tables are
+  anchored in the system-level name/token pairs `ZETECT` and `ZETAPEGN`,
+  created once per IPL (`ETAP567I`, `ETAP574I`); their names, like
+  ETAPE's other pairs, begin with Z, outside the ones IBM reserves (A
+  to I).
+- **APF-authorized load library**: the one received from the XMIT
+  (section 3.2).
+- **Units in the IODF.**  Each ETAPE unit is a tape UCB (3480, 3490 or
+  3590) with **its own control unit**, OFFLINE at IPL:
+  - in a library: in an MTL (`MTL=YES`, its LIBRARY-ID and a LIBPORT-ID;
+    an MTL holds 32 units, IEA437I, and the installer refuses a larger
+    range), with an esoteric that the SMS ACS routines send to that
+    library;
+  - stand-alone: without an MTL, with an esoteric of its own that the ACS
+    routines keep out of SMS (no storage class).
+
+  The installer writes in `zos/HCD_EXAMPLE.txt` the I/O configuration
+  statements of its range for HCD (z/OS 3.1 HCD User's Guide, "Changing
+  I/O configurations by editing data sets", or the same values in the HCD
+  dialogs): for each unit, its control unit (`CNTLUNIT` with `PATH=**`: a
+  control unit with no channel path; on IBM Z Development and Test
+  Environment the device map gives the subchannel) and its `IODEVICE`
+  (`OFFLINE=YES`, `DYNAMIC=YES`, `LOCANY=YES`; `FEATURE=COMPACT` on 3480
+  and 3490; in an MTL, `LIBRARY-ID`, `LIBPORT-ID` and `MTL` in
+  `USERPRM`), and each library's esoteric (`UNITNAME`).  They are three
+  parts, each a separate input of HCD, migrated one after the other: the
+  control units and the units, their z/OS parameters, and the esoterics
+  with the units again before them (the file's first lines say how).  In
+  `zos/DEVMAP_EXAMPLE.txt`, one block of the device map of IBM Z
+  Development and Test Environment per library; `NEXT_STEPS.txt` says what
+  to put in its `XX` (a CHPID of its own, free in that map, one per block).
+  The map is read when the environment starts.  **New units usually need
+  an IPL with the new IODF** (on IBM Z Development and Test Environment,
+  also a restart of the environment with the new map): it is the longest
+  step of the installation, start it on the first day.
+- **One subchannel per unit** in the processor's I/O configuration (on
+  the test environment its device map gives it; on a real machine, not
+  tested: a `NOCHECK` CU on a CHPID that already exists, and its units,
+  with a dynamic ACTIVATE without POR).  Without a subchannel the unit
+  does not work (`ETAP517W` at ACTIVATE).
+- **DEVSUPxx `GREATER_253=YES`.**  Each ETAPE unit is its own tape
+  subsystem, and SMS, in a scratch allocation, gives MVS only the first
+  253 of the chosen storage groups (IGD21003I); with this option, 506.  It
+  is activated without IPL with `SET DEVSUP=xx` (`D DEVSUP`) and left in
+  IEASYSxx for the next IPL.  Needed from about 250 units in the groups of
+  one allocation; always recommended.
+- **SMS, OAM and DFSMSrmm per library**: the library in ISMF with its
+  LIBRARY-ID, a storage group (it is the scratch pool of `SCRPOOL=`), the
+  ACS routines, the RMM VLPOOL and the volumes with `LOCATION` = the
+  library and the `MEDIANAME` of ETAPECFG.  OAM and DFSMSrmm active before
+  the ACTIVATE.
+- **Stand-alone units**: no SMS library and no OAM, but two changes on
+  z/OS.  The SMS ACS routines: the STORCLAS one leaves the ETAPE esoteric
+  and every VOL=REF to a non-SMS data set without a class (translate,
+  validate and activate the SMS configuration).  DFSMSrmm, when it is
+  there: it must ignore their volumes (for example `OPENRULE VOLUME(SA*)
+  TYPE(NORMM) OUTPUT(IGNORE)` in EDGRMMxx for their prefix; it takes
+  effect with `F DFRMM,M=xx`).  Jobs always name that esoteric in
+  `UNIT=`, also when reading (`ETAPE_ADMIN_GUIDE.en.md`, 6.4).
+- **JES2: as many initiators as concurrent tape jobs.**  For more than 64
+  units, a large enough `INITDEF PARTNUM` (for example 256: the first 64
+  start at IPL and the rest with `$S I65-nnn` when needed).
+- **IEASYSxx `MAXUSER`** for all those initiators plus the system and the
+  TSO users (the default, 255, runs out with 256 initiators; for example,
+  999).  `CSCBLOC` with its default (ABOVE): ETAPESRV lives below the line.
+- **TCP/IP: 1 MB send buffer.**  ETAPE asks for an `SO_SNDBUF` of 1 MB;
+  the TCP/IP default maximum is 256 KB, and with it writing drops to about
+  27 MB/s per unit.  In the TCP/IP profile:
+  `TCPCONFIG TCPMAXSENDBUFRSIZE 1048576`.  Without changing the profile,
+  after each TCP/IP start and before starting ETAPESRV:
+  `V TCPIP,,OBEYFILE,DSN=hlq.ETAPE.OBEY` (a data set with that statement;
+  `TCPIP`, the name of the TCP/IP procedure).
+- **MIH**: the system's tape value is enough (TAPE 03:00).  An I/O that
+  ETAPE retains while it waits for the server is not seen by the MIH, on
+  purpose; it is ended with `F ETAPESRV,FAIL,UNIT=`.
+- **ETAPESRV non-swappable**: the STC makes itself non-swappable when it
+  starts (`SYSEVENT TRANSWAP`, `ETAP527I`; `ETAP528W` if it fails).  No
+  PPT entry is needed.
+- **Security (RACF): to be documented.**  The authorizations the STC's
+  user needs (DFSMSrmm through EDGXCI for the retained volumes, the VARY
+  of its units through the IEEVARYD service, the command
+  `F ETAPESRV,SCRVOL` that the RMM exit issues through MGCRE) are not
+  measured yet: it has never been tested with a restricted user.
+  Pending.  The STC opens no extended console: no
+  `MVS.MCSOPER.*` profile is needed for it.
+
+### 2.2 Tape server machine
+
+- **Windows or Linux** (Linux tested on Ubuntu 24.04 under WSL2 against
+  z/OS: the three unit types, EOV, high availability and up to 512 units
+  at a time; also in a Docker container, section 5.2).  On Windows the
+  server watches at most 510 sessions at a time
+  (`ETAPE_BETA_LIMITS.en.md`, 1).
+  On Linux, the images on a local file system (ext4, xfs) and an
+  open-files limit of at least two per unit plus 64: the server raises
+  the soft limit to the hard limit when it starts and, if the hard limit
+  is not enough, it does not start and says so in one line (`ulimit -Hn`,
+  `LimitNOFILE=` of the systemd unit, `docker run --ulimit nofile=`).  A
+  user of its own for the server: it creates its files for that
+  user only (umask 077: the API token, the users and the tapes;
+  `--umask 027` lets the group read, for a backup account).
+  On WSL2 with `networkingMode=Mirrored`, also open the port in the
+  Hyper-V firewall (`New-NetFirewallHyperVRule`).
+- **Python 3.11 or later** (the Docker image has 3.14), with no external
+  packages: the server uses only the standard library.
+- Disk for the tape images of each library (one folder per library) and
+  their state.
+- Network to z/OS: ETAPESRV opens one TCP connection per unit plus a
+  control connection to `SERVERIP:SERVERPORT` of ETAPECFG.  The server
+  must listen on that address (`--host`; by default only 127.0.0.1, and
+  then z/OS can never connect) and its machine's firewall must let that
+  port in **only from z/OS**.  For example, with port 3490 and z/OS at
+  `ADDRESS` (an IPv4 address or a network; with several, one
+  `--add-source` or one rule for each; the commands as root or as an
+  administrator; `NEXT_STEPS.txt` has them filled in):
+
+  ```
+  firewall-cmd --permanent --new-zone=etape
+  firewall-cmd --permanent --zone=etape --add-source=ADDRESS
+  firewall-cmd --permanent --zone=etape --add-port=3490/tcp
+  firewall-cmd --reload
+  ```
+
+  With ufw: `ufw allow proto tcp from ADDRESS to any port 3490`.  On
+  Windows, in a console (cmd) run as an administrator (the installer makes
+  it when it installs the service):
+
+  ```
+  netsh advfirewall firewall add rule name=ETAPE-tape-server-ETP2 ^
+    dir=in action=allow protocol=TCP localport=3490 ^
+    remoteip=ADDRESS
+  ```
+- The web comes already built (`web/dist`): Node.js is not needed.
+
+### 2.3 Real machine (unsupported in the beta, at your own risk)
+
+ETAPE has been tested only on IBM Z Development and Test Environment.
+With `EMULATOR=NO` in ETAPECFG the ACTIVATE does not require machine type
+1090 and ETAPE can be activated on a real IBM Z, for example a test
+machine.  On that machine it says at every ACTIVATE `ETAP742W MACHINE
+TYPE tttt - EMULATOR=NO: NOT SUPPORTED IN THE BETA, AT YOUR OWN RISK`, and
+`STATUS` repeats it.  Nothing in this section is supported in the beta:
+it is what is known and what is not.
+
+- **The units must exist in the I/O configuration**, in HCD and in the
+  processor's IOCDS: each one a tape UCB (3480, 3490 or 3590) with its own
+  control unit, OFFLINE at IPL, and **a subchannel on a channel path**
+  (section 2.1).  On a real machine, the intended way, **not tried on any
+  machine**: a `NOCHECK` control unit on a CHPID that already exists and
+  its units, with a dynamic hardware ACTIVATE, without a POR.  A unit
+  defined only for the operating system has a UCB but no subchannel:
+  ETAPE does not vary it online and says so at the ACTIVATE (`ETAP517W
+  UNIT dddd NOT CONNECTED TO A SUBCHANNEL`); the others go on.
+- **ETAPE receives the I/O of its units** through the STARTIO hook
+  (section 2.1) and answers it itself, also that of the VARY ONLINE with which it
+  brings them online (each unit's self-description, with an NED token of
+  its own control unit: z/OS sees each unit as its own subsystem) and
+  that of the DEACTIVATE, which leaves them OFFLINE.  On IBM Z
+  Development and Test Environment a GTF trace sees no SSCH, HSCH or CSCH
+  of its units: not in the jobs, not in a cycle, not with the MIH, a
+  CANCEL, `FAIL,UNIT=` or a rejected DEACTIVATE; only MSCH, which does
+  not select the unit.
+- **Not tested on a real machine:** whether a unit defined on a path with
+  no physical control unit behind it passes z/OS's VARY ONLINE and path
+  validation (when it is varied online and in path recovery); what
+  happens to I/O that is not a job's (for example `D M=DEV`) to a free
+  ETAPE unit if the STC dies, which then follows its normal path toward
+  the channel; and the cost per I/O for the other devices
+  (`ETAPE_BETA_LIMITS.en.md`, 1).  If a unit does not come online, the
+  ACTIVATE goes on with the others and names it (`ETAP511W UNIT dddd NOT
+  ONLINE RC=xxxxxxxx RS=xxxxxxxx`).
+- Back to the gate: remove the `EMULATOR=NO` line with the STC stopped;
+  the next ACTIVATE refuses again off a 1090 (`ETAP716E`).
+
+## 3. The z/OS binary
+
+### 3.1 Download and verify
+
+From the version's GitHub release, on the PC:
+
+- `etape-zos-0.1.0.xmit`: the z/OS load library (section 1).
+- `SHA256SUMS`: the SHA-256 sum of each file of the release.
+
+**Before uploading anything to z/OS**, check the sum.  On Linux (with
+`--ignore-missing` if not all the files of the release were downloaded):
+
+```
+sha256sum -c SHA256SUMS
+```
+
+On Windows (PowerShell), and compare the `Hash` with the file's line in
+`SHA256SUMS` (case does not matter):
+
+```
+Get-FileHash -Algorithm SHA256 etape-zos-0.1.0.xmit
+```
+
+And its provenance, with the GitHub CLI (`OWNER/REPO` is the ETAPE
+repository on GitHub):
+
+```
+gh attestation verify etape-zos-0.1.0.xmit --repo OWNER/REPO
+```
+
+Each file of the release carries a Sigstore attestation made by the
+repository's release workflow: it proves that the file was published by
+that workflow of that repository and has not changed since.  It does not
+prove how the z/OS build was made: the modules are built on the project
+owner's z/OS, not on GitHub.  If a check fails, do not upload the file.
+
+### 3.2 Receive the XMIT on z/OS
+
+1. A sequential data set for the file, RECFM=FB, LRECL=80,
+   BLKSIZE=3120:
+
+   ```
+   //ETAPALOC JOB (ACCT),'ETAPE XMIT',CLASS=A,MSGCLASS=X,NOTIFY=&SYSUID
+   //ALLOC    EXEC PGM=IEFBR14
+   //XMIT     DD DSN=hlq.ETAPE.XMIT,DISP=(NEW,CATLG,DELETE),
+   //            UNIT=SYSALLDA,SPACE=(CYL,(10,10)),
+   //            DCB=(DSORG=PS,RECFM=FB,LRECL=80,BLKSIZE=3120)
+   ```
+
+2. Upload the file into that data set **in binary** (in text mode it
+   becomes useless).  With FTP:
+
+   ```
+   ftp <z/OS address>
+   binary
+   quote site recfm=fb lrecl=80 blksize=3120
+   put etape-zos-0.1.0.xmit 'hlq.ETAPE.XMIT'
+   quit
+   ```
+
+   Or with the z/OSMF or Zowe file upload in binary mode (for example
+   `zowe zos-files upload file-to-data-set etape-zos-0.1.0.xmit
+   "hlq.ETAPE.XMIT" --binary`).
+
+3. Receive it into a library that does not exist yet: RECEIVE creates it
+   with the attributes of the original (PDS, RECFM=U).  In TSO:
+
+   ```
+   RECEIVE INDATASET('hlq.ETAPE.XMIT')
+   ```
+
+   and, when RECEIVE asks for the restore parameters:
+
+   ```
+   DATASET('hlq.ETAPE.LOADLIB')
+   ```
+
+   In batch, the same with IKJEFT01 (the second line of `SYSTSIN` is the
+   answer).  This form is tested on z/OS 3.1: it leaves the four
+   modules, identical to the release's.
+
+   ```
+   //ETAPRECV JOB (ACCT),'ETAPE RECEIVE',CLASS=A,MSGCLASS=X,NOTIFY=&SYSUID
+   //RECEIVE  EXEC PGM=IKJEFT01
+   //SYSTSPRT DD SYSOUT=*
+   //SYSTSIN  DD *
+     RECEIVE INDATASET('hlq.ETAPE.XMIT') NONAMES
+     DATASET('hlq.ETAPE.LOADLIB')
+   /*
+   ```
+
+4. Check that the library holds the four modules (section 1), for
+   example with `LISTDS 'hlq.ETAPE.LOADLIB' MEMBERS`.  The XMIT data set
+   is no longer needed.
+
+Then, section 4: first of all, APF-authorize the library.
+
+## 4. Installation on z/OS
+
+1. APF-authorize the received library (3.2): `SETPROG
+   APF,ADD,DSNAME=hlq.ETAPE.LOADLIB,SMS` (or `VOLUME=volser` if SMS does
+   not manage it), and the same library in the APF list of PROGxx for the
+   next IPL (`APF ADD DSNAME(hlq.ETAPE.LOADLIB) SMS`).
+2. `ETAPESRV_PROC.jcl` in a PROCLIB as member `ETAPESRV` (its
+   `PROC DEBUG=NO` and `PARM='DEBUG=&DEBUG'` give `S ETAPESRV,DEBUG=YES`; change the
+   data set names to the installation's; it uses only `STEPLIB` and
+   `ETAPECFG`).  Its EXEC has `TIME=NOLIMIT` and it is
+   not removed: the STC opens sockets, z/OS treats it as a
+   UNIX process and its CPU limit is the `TIME=` of the JCL or, without
+   it, that of the JES2 STC class; with a limited class
+   (`$D JOBCLASS(STC),TIME`) it ends SEC6 FD1D (SIGXCPU) as soon as it
+   uses that time (IBM, z/OS 3.1 MVS JCL Reference, ch. 7).
+3. The configuration in the member of the `ETAPECFG` DD
+   (`ETAPE_ADMIN_GUIDE.en.md`, section 3).  The STC allocates it with
+   `DISP=OLD`: change it only with the STC stopped.
+4. The scratch jobs in a JCL library: `EXPROC` (the RMM return to
+   scratch), `SCRDELTA` (the safety net for the notifications; its
+   extract is created once with `SCRDALOC`) and `SCRFULL`.  Change the
+   data set names in them to the installation's; the `STEPLIB` of the
+   last step of `SCRDELTA` and `SCRFULL` is the ETAPE library
+   (`ETAPSCRD`, AC 1).  SCRDELTA and SCRFULL take the RMM libraries whose
+   name starts with `LIB`; with other names, change that condition in
+   both.
+5. The exits, after each IPL (below, "After each IPL").
+
+### After each IPL: OCE and RMM exits (only once)
+
+With the PROGxx member the installer writes (`PROGET`) in IEASYSxx
+(`PROG=ET`, with the others), the IPL should set by itself the library's
+APF entry and ETAPE's `IFG019VM` on the three OCE exits (and, with an RMM
+library, `ETAPUX20` on `EDG_EXIT200`).  Check it after that IPL with
+`D PROG,EXIT,EXITNAME=OCE_VOLUMEMOUNT` (a single `IFG019VM`; the same on
+OCE_FILESTART and OCE_FILEEND) and, if not, use the commands below.
+Without that member in IEASYSxx, the commands below after each IPL.
+`EDG_EXIT200` is needed only with RMM libraries.
+
+```
+SETPROG EXIT,DELETE,EXITNAME=OCE_VOLUMEMOUNT,MODNAME=IFG019VM
+SETPROG EXIT,DELETE,EXITNAME=OCE_FILESTART,MODNAME=IFG019FS
+SETPROG EXIT,DELETE,EXITNAME=OCE_FILEEND,MODNAME=IFG055FE
+SETPROG EXIT,ADD,EXITNAME=OCE_VOLUMEMOUNT,MODNAME=IFG019VM,DSNAME=hlq.ETAPE.LOADLIB
+SETPROG EXIT,ADD,EXITNAME=OCE_FILESTART,MODNAME=IFG019VM,DSNAME=hlq.ETAPE.LOADLIB
+SETPROG EXIT,ADD,EXITNAME=OCE_FILEEND,MODNAME=IFG019VM,DSNAME=hlq.ETAPE.LOADLIB
+D PROG,EXIT,EXITNAME=OCE_VOLUMEMOUNT
+SETPROG EXIT,ADD,EXITNAME=EDG_EXIT200,MODNAME=ETAPUX20,DSNAME=hlq.ETAPE.LOADLIB
+D PROG,EXIT,EXITNAME=EDG_EXIT200
+```
+
+- The three OCE exits: remove IBM's modules and put ETAPE's `IFG019VM`
+  in all three.  `D PROG,EXIT` of each one must show a single active
+  `IFG019VM`.  No FORCE.  If this is forgotten, the ACTIVATE fails with
+  `ETAP104E`, `ETAP105I` and `ETAP082E`.
+- `ETAPUX20` in `EDG_EXIT200` (with DFSMSrmm up): it tells ETAPESRV about
+  each volume that RMM returns to scratch.  `D PROG,EXIT` must show it
+  alone, in state A.  If this is forgotten nothing fails: RMM returns the
+  volumes to scratch without notification (`EDG2444I` in the MESSAGE of
+  the EXPROC) and `SCRDELTA` sends them later.
+- The TCP/IP send buffer (2.1), if it is not in the profile.
+
+### LLA
+
+ETAPE does not need LLA.  ETAPESRV loads its modules through `STEPLIB`,
+and `SETPROG EXIT,ADD,DSNAME=` reads them from the named library, without
+going through LLA.  `F LLA,REFRESH` does nothing for ETAPE, and the
+operator needs the RACF authorization of LLA for it (without it,
+`CSV244I`, sometimes after `ICH408I`).  Only if the installation puts the
+ETAPE library in the LNKLST or in a `CSVLLAxx` member must that library be
+refreshed when its modules change: `F LLA,UPDATE=xx` with a `CSVLLAxx`
+that names it (or `F LLA,REFRESH`, which refreshes all of them).  The
+operator needs UPDATE access to a profile of the FACILITY class that
+covers the library or, if that profile exists and gives no access, to its
+DATASET profile; for `F LLA,UPDATE,LIBRARY=`, only FACILITY (IBM z/OS 3.1,
+"LLA parmlib data sets and LLA-managed data sets",
+https://www.ibm.com/docs/en/zos/3.1.0?topic=pr-lla-parmlib-data-sets-lla-managed-data-sets).
+
+## 5. Installation of the tape server
+
+1. Copy `python_server/`, `web/dist`, `tools/` (the operator tools) and
+   `deploy/` (the service) to the server machine with the repository's
+   layout: the server serves the web from `web/dist`, next to
+   `python_server/` (elsewhere, `--ui-dir`).
+2. One folder per library for its images (the server does not create
+   them), and the configuration file (`ETAPE_ADMIN_GUIDE.en.md`, section
+   4.2): each library with its `devices` (the same units as its `UNITS=`
+   range), its volumes and its capacity.
+3. Start the server as a service, which does not depend on a user
+   session and starts again when it fails (5.1 on Linux, 5.3 on Windows,
+   5.2 in Docker).  By hand, for a test:
+   `python python_server/per_drive_server.py CONFIGURATION.json --host ADDRESS --port 3490 --api-port 3495 --log-file etape-server.log --log-max-bytes 52428800 --log-backups 10`.
+   `--host` is the address through which z/OS arrives (by default only
+   127.0.0.1) and `--port`, the `SERVERPORT` of ETAPECFG; the API and the
+   web stay on 127.0.0.1:3495.  The log goes to the file of `--log-file`,
+   which the server rotates; without it, to standard error.  Keep the
+   JSON events (standard output) and the one-line start errors (standard
+   error) too.  The options, in `ETAPE_ADMIN_GUIDE.en.md`, 4.1; protecting
+   the ETP2 network, in 4.5.1.
+4. The volumes: add them to the server (web or API) and then to RMM
+   (`RMM ADDVOLUME ... STATUS(SCRATCH) LOCATION(library)
+   MEDIATYPE(...) MEDIANAME(...)`, which also enters them in the OAM
+   catalog); and run `SCRFULL` so that the server knows which ones are
+   scratch.  Stand-alone: only in the server
+   (`tools/etape_standalone.py add`).  The tools take the configuration
+   file from `--config` or from the `ETAPE_CONFIG` variable
+   (`etape_users.py`) and the API token from `--token-file`
+   (`etape_standalone.py`: `etape-state/.etape-api-token` of the first
+   library).
+5. The web: already built in `web/dist`; the server serves it at `/ui/`
+   (`http://127.0.0.1:3495/ui/`).  Users: `ETAPE_ADMIN_GUIDE.en.md`,
+   section 7; access from other machines, 5.1 (below).
+
+### 5.1 On Linux
+
+The same as in point 5, with Python 3.11 or later; the images on a local
+file system (ext4, xfs).  The server, as a systemd service with the
+example `deploy/systemd/etape-server.service`: its own unprivileged user,
+`Restart=on-failure` (never after exit status 2, a configuration or a
+start refused, nor 75, another server's lease), a large enough
+`LimitNOFILE=` (section 2.2), the log rotated in `/var/log/etape` and the
+rest of the system read only for it (`ProtectSystem=strict`;
+`ReadWritePaths=`, the configuration's folder and each library's).  Adjust
+the paths and options of the file and:
+
+```
+sudo useradd --system --home-dir /srv/etape --shell /usr/sbin/nologin etape
+sudo chown -R etape:etape /srv/etape
+sudo cp deploy/systemd/etape-server.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now etape-server
+python3 tools/etape_health.py --ready
+```
+
+`systemctl stop etape-server` is the orderly stop (SIGTERM: the server
+closes its sessions and its volumes).  The JSON events and the start
+errors, in the journal: `journalctl -u etape-server`; the log, in
+`/var/log/etape/etape-server.log`.
+
+**The web from another machine.**  The API and the web listen only on
+127.0.0.1 of the server machine.
+
+- To start, without changing anything: an SSH tunnel from the
+  administrator's PC (also from Windows, with its `ssh` command), with
+  the API's port (`--api-port`, 3495):
+
+  ```
+  ssh -L 3495:127.0.0.1:3495 user@server
+  ```
+
+  and `http://127.0.0.1:3495/ui/` in that PC's browser while the session
+  stays open.  The installer gives this command filled in (in its summary
+  and in `NEXT_STEPS.txt`, G).
+- The web on the network: the API on another address starts only with
+  TLS and at least one user (the installer already made the
+  administrator).  Without them, the server says so in one line
+  (`ETAPE: MANAGEMENT API NOT STARTED`) and the tape service goes on
+  (`ETAPE_ADMIN_GUIDE.en.md`, 4.1).  In the systemd service:
+  1. The certificate and its key (PEM; the installation's, or a test one
+     like the one of 5.2), readable only by root and the group `etape`:
+
+     ```
+     sudo install -d -o root -g etape -m 0750 /etc/etape
+     sudo install -o root -g etape -m 0640 api.pem api.key /etc/etape/
+     ```
+
+  2. In the unit's `ExecStart` (`/etc/systemd/system/etape-server.service`,
+     or `sudo systemctl edit --full etape-server`), next to `--api-port`:
+     `--api-host 0.0.0.0 --api-tls-cert /etc/etape/api.pem --api-tls-key
+     /etc/etape/api.key` (or the address of the administration network
+     instead of `0.0.0.0`).
+  3. A planned restart (no tape jobs, `F ETAPESRV,DEACTIVATE` before and
+     `F ETAPESRV,ACTIVATE` after, `ETAPE_ADMIN_GUIDE.en.md`, 2.3):
+
+     ```
+     sudo systemctl daemon-reload
+     sudo systemctl restart etape-server
+     ```
+
+  4. In the firewall, the API's port only from the administrators' PCs:
+     as in 2.2, with their address and port 3495 (in firewalld, in
+     another zone, for example `etape-admin`: z/OS needs no API and those
+     PCs no ETP2 port).
+  5. The web: `https://<server>:3495/ui/`.  It does not answer over plain
+     HTTP.
+  6. The operator tools, over https too: `etape_standalone.py` with
+     `--url https://<server>:3495` (the name of its certificate, signed by
+     an authority the machine trusts) and `etape_diag.py` with `--cafile`
+     or `--insecure-loopback` (5.4).  On the server machine,
+     `etape_health.py` and `etape_diag.py` need the API's address too:
+     `--url https://127.0.0.1:3495` (or the variable `ETAPE_API_URL`; with
+     another address than `0.0.0.0` in `--api-host`, that one, and
+     `--cafile`).  They read it from the server's command line only on
+     Linux and only from a server of the same user (the service runs as
+     `etape`);
+     otherwise they ask `http://127.0.0.1:3495`, which no longer answers.
+     `etape_health.py` does not check the certificate on the loopback;
+     `etape_diag.py` also needs `--insecure-loopback` there (or
+     `--cafile`).  From then on, wherever this guide says
+     `etape_health.py --ready` (sections 6, 7 and 8):
+     `python tools/etape_health.py --url https://127.0.0.1:3495 --ready`.
+
+  On Windows, the same with the task: 5.3.
+
+### 5.2 In a container (Docker)
+
+The image holds the server, the web already built and the four operator
+tools (`etape_standalone.py`, `etape_users.py`, `etape_health.py` and
+`etape_diag.py`); it runs with an
+unprivileged user (uid 1000) and its data goes in a volume mounted at
+`/data`.
+
+1. Build the image from the root of the repository (the web is already
+   built in `web/dist`):
+
+   ```
+   docker build -f docker/Dockerfile -t etape-server:0.1.0 .
+   ```
+
+2. The volume with the configuration (`ETAPE_CONFIG=/data/etape.json`) and
+   one folder per library (`tape_directory` is relative to `/data`).  The
+   format and a library example: `ETAPE_ADMIN_GUIDE.en.md`, 4.2.
+
+3. Start it.  ETP2 on port 3490 (the `SERVERPORT` of ETAPECFG); the API
+   and the web only on the container's loopback:
+
+   ```
+   docker run -d --name etape-server -v etape-data:/data -p 3490:3490 etape-server:0.1.0
+   ```
+
+   The tools are used from inside:
+   `docker exec etape-server python /app/tools/etape_standalone.py ...` and
+   `docker exec -it etape-server python /app/tools/etape_users.py list`
+   (the image sets `ETAPE_CONFIG=/data/etape.json`).  The image has a
+   HEALTHCHECK (`tools/etape_health.py`, section 5.4): `docker ps` says
+   `healthy` when the server answers; ready to serve tapes,
+   `docker exec etape-server python /app/tools/etape_health.py --ready`.
+
+4. The web and the API from other machines: they need users and TLS;
+   without users the server does not open the API outside the loopback
+   (it says so in one line and the tape service goes on).
+   - The first user, with the server stopped:
+
+     ```
+     docker run --rm -it -v etape-data:/data --entrypoint python \
+       etape-server:0.1.0 /app/tools/etape_users.py add admin --role admin-seguridad
+     ```
+
+   - A certificate and its key in a folder that the container's user
+     (uid 1000) can read, for example `./certs/api.pem` and
+     `./certs/api.key` (the installation's; for a test,
+     `openssl req -x509 -newkey rsa:2048 -nodes -keyout certs/api.key -out
+     certs/api.pem -days 30 -subj "/CN=etape.example" -addext
+     "subjectAltName=DNS:etape.example"`).
+   - Start with the API on all addresses and TLS:
+
+     ```
+     docker run -d --name etape-server -v etape-data:/data \
+       -v "$PWD/certs:/certs:ro" -p 3490:3490 -p 3495:3495 \
+       etape-server:0.1.0 /data/etape.json --host 0.0.0.0 --port 3490 \
+       --api-host 0.0.0.0 --api-port 3495 \
+       --api-tls-cert /certs/api.pem --api-tls-key /certs/api.key
+     ```
+
+   - The web: `https://<machine>:3495/ui/`.  It does not answer over plain
+     HTTP; without a session, the API gives 401.
+   - The tools, with users, need a service key:
+     `docker exec etape-server python /app/tools/etape_users.py key admin
+     --file <token file>` (`ETAPE_ADMIN_GUIDE.en.md`, 7.4).
+
+5. With z/OS behind NAT (Docker Desktop, WSL), the `addresses` list of a
+   system sees the NAT address, not the z/OS one: protect the network
+   (`ETAPE_ADMIN_GUIDE.en.md`, 4.5.1).
+
+### 5.3 On Windows: a scheduled task
+
+Windows does not turn a Python program into a real service (of the
+Service Control Manager) without another program, and ETAPE installs
+none.  Instead, `deploy/windows/install-etape-service.ps1` registers a
+**scheduled task** that starts with the system, before anyone logs on,
+under an account of its own.  It is not a Windows service (it is not in
+`services.msc`): the task runs `deploy/windows/etape_service.py`, which
+does what a service manager would: it starts the server, keeps its output
+in a console file, starts it again when it fails (never after exit status
+2 nor 75, and at most 5 times in 10 minutes) and stops it in order when
+asked.  It uses only what Windows has (Task Scheduler, `icacls`, local
+accounts) and the server's Python.
+
+It needs Python 3.11 or later installed for all users (for example in
+`C:\Program Files\Python314`: one installed for a single user cannot be
+run by the task's account).  From PowerShell as an administrator, in the
+server's folder:
+
+```
+.\deploy\windows\install-etape-service.ps1 -Install -Configuration D:\ETAPE\data\etape.json `
+    -Python 'C:\Program Files\Python314\python.exe'
+```
+
+- The account: by default the local user `etape`; if it does not exist it
+  is created with a random password that only serves to register the
+  task (never shown nor kept).  When that account exists and the script
+  made it (its description says so), it gets a new random password, used
+  the same way: `-Install` can be run again after `-Uninstall`.  Any other
+  existing account, or a domain one, needs its password given with
+  `-Credential (Get-Credential NAME)`: nothing is asked;
+  `-Account 'NT AUTHORITY\LOCAL SERVICE'` needs none.  The account gets
+  Modify on the configuration's folder and each library's folder, and
+  Read on the installation; it needs the right to log on as a batch job,
+  which Task Scheduler grants when it registers the task (a domain policy
+  can remove it).
+- The files, in `C:\ProgramData\ETAPE\logs` (`-LogDirectory`):
+  `etape-server.log`, the log, rotated at 50 MB with 10 kept
+  (`-LogMaxBytes`, `-LogBackups`), and `etape-console.log`, the JSON events
+  and the start errors (rotated at a start when over 10 MB).  The log
+  folder holds the stop file too, so only the system, the administrators
+  and the account can write in it: the script narrows its access (nothing
+  inherited; `%ProgramData%` lets every user create files) and refuses a
+  log folder that holds other files than ETAPE's.
+- The server's options: `-ServerArguments` (by default `--host 0.0.0.0
+  --port 3490 --api-port 3495`).
+- `-Stop`: the orderly stop.  It leaves the file `etape-server.stop`, the
+  server receives CTRL+BREAK and closes its sessions and its volumes; it
+  waits up to `-StopWaitSeconds` (150) and only if it does not end does it
+  end the task at once (its volumes are recovered at the next start, as
+  after a power cut).  Stopping the task from Task Scheduler or with
+  `Stop-ScheduledTask` is that abrupt stop: use `-Stop`.  The same when
+  Windows shuts down or restarts, which ends the task's processes without
+  notice: `-Stop` first (at its start the server recovers its volumes
+  anyway).
+- `-Start`; `-Status` (the state, the last result and the end of the
+  console file); `-Uninstall` (stops and removes the task; the account,
+  the logs, the configuration and the tapes stay: `Remove-LocalUser -Name
+  etape` removes the account, if no other installation uses it).
+  `-WhatIf` shows what it would do without doing it.
+
+**The web from another machine** (the SSH tunnel and the conditions, in
+5.1).  To open the API to the network with TLS the task is registered
+again with the new options, in a planned restart (no tape jobs,
+`F ETAPESRV,DEACTIVATE` before and `F ETAPESRV,ACTIVATE` after).  From
+PowerShell as an administrator, in the server's folder:
+
+1. Note the options it was installed with (`-Configuration`, `-Python`,
+   `-LogDirectory` and the server's):
+   `(Get-ScheduledTask -TaskName 'ETAPE tape server').Actions | Select-Object Execute, Arguments`.
+   `Execute` is `-Python`; in `Arguments`, the folder of `--console-log`
+   is `-LogDirectory`, the file after `--` is `-Configuration`, and what
+   follows it up to `--log-file`, the server's options.
+2. The certificate and its key in a folder that only the system, the
+   administrators and the task's account (`etape` by default) can read,
+   for example `C:\ETAPE\certs`:
+
+   ```
+   icacls C:\ETAPE\certs /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "etape:(OI)(CI)R"
+   ```
+
+3. `-Uninstall` (stops the server in order and removes the task) and
+   `-Install` with the same options and, in `-ServerArguments`, the
+   earlier ones plus those of the API:
+
+   ```
+   .\deploy\windows\install-etape-service.ps1 -Uninstall
+   $arguments = '--host','0.0.0.0','--port','3490','--api-port','3495',
+       '--api-host','0.0.0.0','--api-tls-cert','C:\ETAPE\certs\api.pem','--api-tls-key','C:\ETAPE\certs\api.key'
+   .\deploy\windows\install-etape-service.ps1 -Install -Configuration D:\ETAPE\data\etape.json `
+       -Python 'C:\Program Files\Python314\python.exe' -LogDirectory D:\ETAPE\data\logs `
+       -ServerArguments $arguments
+   ```
+
+4. The firewall rule for the API's port, only from the administrators'
+   PCs (2.2, with port 3495 and another rule name), and the web at
+   `https://<server>:3495/ui/`.  It does not answer over plain HTTP; the
+   tools, as in 5.1, point 6.
+
+### 5.4 Health, readiness and the diagnostic bundle
+
+- `GET /api/v1/health`, no token: the process answers (alive).
+  `GET /api/v1/ready`, no token: 200 only when the server can serve tapes
+  now (ETP2 listening, the libraries open and, with high availability,
+  the node holding the epoch); else 503 and the reasons.  A standby node
+  is alive but not ready: a load balancer or an orchestrator sends traffic
+  by `/ready`.
+- `python tools/etape_health.py` (or `--ready`) asks them and ends with 0
+  or 1.  It finds the API by `--url`, by `ETAPE_API_URL` or, on Linux, by
+  the command line of a server running on the machine as the same user
+  (or root): a process of another user is never taken, anyone can start
+  a program of that name; over https to the machine itself it does not
+  verify the certificate (it sends nothing secret).
+- For support, a single zip: `python tools/etape_diag.py --config
+  CONFIGURATION.json` (the version, the system, the configuration without
+  secrets, what the API says, the free space, the end of the logs and of
+  the journals, the names of the state files).  It never holds tape
+  images, the user database, the token or keys:
+  `ETAPE_ADMIN_GUIDE.en.md`, 8.1.  It sends the API token only over https
+  with the certificate verified (`--cafile`) or to the loopback; over https
+  to the loopback with a self-signed certificate, `--insecure-loopback`.
+  The log it takes is the live one: the `--log-file` of the server's
+  command line or of its systemd unit (`/var/log/etape` in the
+  installer's layout), else the configuration's; `--log` adds others.
+
+## 6. First activation and check
+
+1. Server ready (`python tools/etape_health.py --ready`: `ETAPE READY:
+   OK`) and listening on the address through which z/OS arrives, not only
+   on 127.0.0.1 (the first step of Getting started says so).  OAM and
+   DFSMSrmm active when there are SMS libraries.
+2. `S ETAPESRV` (`ETAP005I READY FOR COMMANDS`) and `F ETAPESRV,ACTIVATE`:
+   `ETAP510I` (the units ONLINE), `ETAP014I TCP CONNECTED OK` and, the
+   last one, `ETAP010I`.  ETAPE varies its units ONLINE: do not VARY them
+   ONLINE by hand.  Almost every ETAPE message has only routing code 11:
+   they are seen in SYSLOG or OPERLOG (the SDSF LOG) or on a console with
+   routing code 11 (`ETAPE_ADMIN_GUIDE.en.md`, 10).  If it fails, 6.1.
+3. `D U,,,dddd,n`: the units `O-NRD`.  `DS QT,dddd,n`: their identity.
+4. A job that writes and reads a scratch tape on the ETAPE esoteric
+   (below), and the server log with its `ETP2 MNTS` (status 0) and
+   `ETP2 MOUNT`.
+
+**The first job.**  The installer writes `zos/ETAPTEST.jcl` for its
+libraries: for each one, a step that uncatalogs the data set of the
+previous test (`CLEANn`), another that writes three records on a scratch
+tape with `UNIT=` its esoteric (`WRITEn`) and another that reads them
+(`READn`).  No `STORCLAS`: a stand-alone library stays out of SMS, and an
+SMS one is reached through its ACS routines.  Change the data set names
+to ones you may create and submit it: every step, RC 0.  By hand, for a
+library with the esoteric `ETAPESA`:
+
+```
+//ETAPTEST JOB (ACCT),'ETAPE TEST',CLASS=A,MSGCLASS=X,
+//             NOTIFY=&SYSUID
+//* Writes and reads one scratch tape with UNIT= the ETAPE esoteric.
+//CLEAN1   EXEC PGM=IDCAMS
+//SYSPRINT DD SYSOUT=*
+//SYSIN    DD *
+  DELETE hlq.ETAPE.TEST1 NOSCRATCH
+  SET MAXCC = 0
+/*
+//WRITE1   EXEC PGM=IEBGENER
+//SYSPRINT DD SYSOUT=*
+//SYSIN    DD DUMMY
+//SYSUT1   DD *
+ETAPE TEST RECORD 1
+ETAPE TEST RECORD 2
+ETAPE TEST RECORD 3
+/*
+//SYSUT2   DD DSN=hlq.ETAPE.TEST1,DISP=(NEW,CATLG,DELETE),
+//            UNIT=ETAPESA,LABEL=(1,SL),
+//            DCB=(RECFM=FB,LRECL=80,BLKSIZE=8000)
+//READ1    EXEC PGM=IEBGENER,COND=(0,NE)
+//SYSPRINT DD SYSOUT=*
+//SYSIN    DD DUMMY
+//SYSUT1   DD DSN=hlq.ETAPE.TEST1,DISP=OLD,UNIT=ETAPESA
+//SYSUT2   DD SYSOUT=*
+```
+
+With `UNIT=3490` (or no `UNIT=` when reading), z/OS may choose a unit that
+is not ETAPE's and the mount stays waiting for an operator (`IEF233A`):
+jobs always name the esoteric (`ETAPE_ADMIN_GUIDE.en.md`, 6.4).  In a
+stand-alone library the tape keeps its data (PRIVATE): when it is no
+longer needed, uncatalog the data set (IDCAMS `DELETE hlq.ETAPE.TEST1
+NOSCRATCH`, or the step `CLEAN1` of the next run) and return it to
+scratch in the web, on its library's page.
+
+The web's **Getting started** page checks these steps by itself and shows
+the ETAPECFG the installer wrote (without it, each library's `UNITS=`
+ranges; `ETAPE_WEB_GUIDE.en.md`, 3).
+
+### 6.1 If z/OS does not connect or the ACTIVATE fails
+
+| Message | What it means | What to do |
+|---|---|---|
+| `ETAP013E SERVER NOT CONNECTED - ACTIVATE TO RETRY` | z/OS has no TCP connection with the server. | The server started (`etape_health.py --ready`) and listening on the address and port of `SERVERIP` and `SERVERPORT` of ETAPECFG (`--host`, `--port`; the first step of Getting started shows them), and its machine's firewall letting that port in from z/OS (2.2).  Then another `F ETAPESRV,ACTIVATE`; no DEACTIVATE is needed. |
+| `ETAP592E UNIT dddd HELO REFUSED ST=n text` | The server refused the session; the text says why. | `SYSTEM IDENTITY REQUIRED`, `INVALID SYSTEM IDENTITY` or `UNKNOWN SYSTEM n`: the system's name is not the server's: fix `SYSTEM=` of ETAPECFG or `systems` of `etape.json`.  `ADDRESS NOT OF SYSTEM n`: z/OS connects from an address that is not in that system's `addresses` in `etape.json`: add it, with the server stopped (`ETAPE_ADMIN_GUIDE.en.md`, 4.2.1).  The server log also gives the address it came from.  `CAPABILITY WORD REQUIRED`: the STC is of a level before the server's: put both at the same level (7). |
+| `ETAP716E MACHINE TYPE tttt NOT ALLOWED FOR THIS BUILD - ACTIVATE REJECTED` | The beta activates only on machine type 1090, IBM Z Development and Test Environment. | Use it there.  `EMULATOR=NO` is unsupported and at the installation's own risk (2.3). |
+| `ETAP104E OCE INSTALLATION CHECK FAILED` (with `ETAP105I` and `ETAP082E`) | ETAPE's `IFG019VM` is not the single module on OCE_VOLUMEMOUNT, OCE_FILESTART and OCE_FILEEND. | With the STC stopped (`P ETAPESRV`), `SET PROG=xx` or the `SETPROG` commands of section 4; `D PROG,EXIT` of each one must show a single `IFG019VM`.  Then `S ETAPESRV` and `F ETAPESRV,ACTIVATE`. |
+| `ETAP517W UNIT dddd NOT CONNECTED TO A SUBCHANNEL` | The unit is in the IODF but has no subchannel; the others go on. | On IBM Z Development and Test Environment, its line in the device map (`DEVMAP_EXAMPLE.txt`); then restart the environment with that map and IPL (2.1). |
+
+## 7. Updating to a new version
+
+The z/OS part and the tape server are always at the same version: they
+are updated together and, when needed, go back together.  Never a z/OS
+version with the server of another (the web is the server's).  Each z/OS
+version comes in its own XMIT and is received into a new library; the
+previous one stays, for going back, and so does the folder of the
+server's previous installation.
+
+### 7.1 Both sides, in order
+
+Before, with ETAPE in service: read the release notes (they say whether
+`IFG019VM`, `ETAPUX20`, the service or the data change, and any other
+step) and prepare the new z/OS library (7.2, points 1 and 2).  Then:
+
+1. No tape jobs on the ETAPE units.
+2. `F ETAPESRV,DEACTIVATE` (`ETAP011I`) and `P ETAPESRV`.
+3. Stop the tape server: `systemctl stop etape-server` (Linux),
+   `.\deploy\windows\install-etape-service.ps1 -Stop` (Windows) or
+   `docker stop -t 120 etape-server` (Docker: 120 s for the orderly
+   stop; without `-t`, Docker ends the process after 10 s).
+4. The backup of section 8.
+5. Replace with the new version's, in the same folder (the service's
+   paths do not change), the `VERSION` file at its root (the server reads
+   its version from it: the one of **About** in point 8), `python_server/`,
+   `web/dist`, `tools/`, `deploy/` and `docker/` with `.dockerignore`,
+   after keeping a copy of the previous installation's folder (for
+   example `/opt/etape` as `/opt/etape-0.1.0`).  The data folder is not
+   touched.  In Docker, the new image is built from that folder once
+   replaced (its `VERSION` goes into the image) with its version (`docker
+   build ... -t etape-server:0.2.0`), and a new container with the same
+   volume (`docker rm etape-server` and the same `docker run` with the new
+   image); the previous image stays.
+6. Start the server (`systemctl start etape-server`, `-Start` or the
+   `docker run`) and `python tools/etape_health.py --ready`: `ETAPE READY:
+   OK` (in Docker, with `docker exec`, 5.2; with the API on TLS, with its
+   `--url`, 5.1, point 6).
+7. On z/OS, with the STC stopped: 7.2, points 3 and 4.
+8. `S ETAPESRV` and `F ETAPESRV,ACTIVATE`.  `ETAP010I` gives the version
+   of the z/OS part, and the web's **About** page the server's: both the
+   same.
+
+### 7.2 The z/OS part
+
+1. Download, verify and receive the new version's XMIT (section 3) into
+   a new library, for example `hlq.ETAPE.V020.LOADLIB` for 0.2.0, and
+   APF-authorize it (section 4, point 1).
+2. Read the release notes: they say whether `IFG019VM` or `ETAPUX20`
+   change, and any other step.
+3. With the STC stopped (7.1, point 2), put the new library in everything
+   that names the ETAPE one: the `STEPLIB` of the `ETAPESRV` procedure,
+   that of the last step of `SCRDELTA` and `SCRFULL`, the APF list of
+   PROGxx and the `DSNAME=` of the `SETPROG EXIT,ADD` of "After each IPL"
+   (and the LLA refresh only if the library is under LLA: section 4,
+   "LLA").
+4. The exits that change (below), with the STC stopped.
+
+- If `IFG019VM` changes (the release notes say so; if it is forgotten,
+  the ACTIVATE says so with `ETAP507E`, `ETAP504E` or `ETAP571E`): with
+  the STC stopped, ETAPE's three `SETPROG EXIT,DELETE` and the three `ADD`
+  of section 4 with the new library, before the `S`.  The ACTIVATE
+  confirms `ETAP107I OCE PROVIDER REPLACED`.  No IPL.  A new version may
+  leave a new pass-through block in CSA until the IPL (`ETAP569I`;
+  section 2.1).
+
+  ```
+  SETPROG EXIT,DELETE,EXITNAME=OCE_VOLUMEMOUNT,MODNAME=IFG019VM
+  SETPROG EXIT,DELETE,EXITNAME=OCE_FILESTART,MODNAME=IFG019VM
+  SETPROG EXIT,DELETE,EXITNAME=OCE_FILEEND,MODNAME=IFG019VM
+  ```
+
+- If `ETAPUX20` changes:
+  `SETPROG EXIT,DELETE,EXITNAME=EDG_EXIT200,MODNAME=ETAPUX20` and the ADD
+  with the `DSNAME=` of the new library (it reads the module from the
+  library, without LLA).
+- From a build before the name/token pairs `ZETECT`, `ZETCHN` and
+  `ZETLDGR1` (the release notes say so): no IPL, if that build already
+  created `ZETAPEGN` (every beta build does); otherwise, an IPL first.
+  `IFG019VM` and `ETAPUX20` change: both reloads above are mandatory,
+  forward and back (7.3), and afterwards
+  `D PROG,EXIT,EN=OCE_VOLUMEMOUNT,DIAG` (and the same with
+  `OCE_FILESTART` and `OCE_FILEEND`) shows a single `IFG019VM` in each
+  exit.  The first ACTIVATE says `ETAP567I` and `ETAP743I` and takes
+  about 3.1 MB of fixed ECSA for the channel core, once per system
+  until the IPL.  The former pairs stay until the IPL; nothing needs to
+  be done with them.
+- A restart of the tape server does not require reloading any exit.
+
+### 7.3 Going back, both together
+
+Going back to the previous version is the same as 7.1, with the previous
+pieces and both sides at once:
+
+1. No tape jobs, `F ETAPESRV,DEACTIVATE` and `P ETAPESRV`; stop the
+   server.
+2. Put back the previous installation's folder (the copy of 7.1, point 5;
+   in Docker, a container with the previous image and the same volume).
+   Only if the release notes say that the new version changes the data,
+   also the copy of the data folder (section 8): what was written after
+   that copy is not in it.
+3. Start the server and `python tools/etape_health.py --ready`.
+4. On z/OS, the previous library: the `STEPLIB`, the APF list and, if its
+   exits are different, the `SETPROG` with its `DSNAME=` (7.2).
+5. `S ETAPESRV` and `F ETAPESRV,ACTIVATE`: both versions the same again.
+
+### Keep the previous library
+
+Do not delete the library of the version in service, nor the copy of the
+server's previous installation, until the new version has done a normal
+`F ETAPESRV,DEACTIVATE` (`ETAP011I`).
+
+- **If the STC of the version in service ended badly** (CANCEL, ABEND)
+  and it has not been started again, do not start with the new version.
+  First a cycle with the version that died: `S ETAPESRV` and
+  `F ETAPESRV,ACTIVATE` (the new STC reclaims the one that died and frees
+  its units), then `F ETAPESRV,DEACTIVATE` and `P ETAPESRV`.  If that
+  version does not get to activate, its `F ETAPESRV,DEACTIVATE` without
+  ACTIVATE is enough, with no ETAPE unit allocated to a job (`ETAP096I
+  STARTIO HOOK REMOVED`).  Then, the update above with the new version.
+- **Why.**  When the STC dies, ETAPE leaves its part in the I/O path so
+  that no job is left waiting: the I/O to an allocated ETAPE unit ends
+  with its I/O error.  Only a version compatible with the one that died
+  can reclaim or remove that part.  A version that changes it refuses it:
+  its ACTIVATE answers `ETAP297E OWNER RECLAIM RETAINED` and `ETAP082E
+  ACTIVATE FAILED`, or `ETAP713E ANOTHER STARTIO HOOK`, and its
+  `F ETAPESRV,DEACTIVATE` without ACTIVATE answers `ETAP084W NOT ACTIVE -
+  IGNORED`.
+- **If the new version was already started and one of those messages
+  appears:** `P ETAPESRV`, go back to the previous library (its
+  `STEPLIB` and, if the new one's exits were already reloaded, the three
+  `SETPROG EXIT,DELETE` and the three `ADD` of section 4 with that
+  library), do the cycle of the first point and then go back to the new
+  version.  No IPL is needed; without the previous library, on the other
+  hand, it would be the only way out.
+
+## 8. Backup and restore
+
+Everything of the tape server is in its data folder (the installer's:
+`/srv/etape`, on Windows `%ProgramData%\ETAPE`), except the certificates
+and the service definition.  The backup is made with the server stopped:
+meanwhile it serves no tape.  With no tape jobs, `F ETAPESRV,DEACTIVATE`,
+stop the server (7.1, point 3), copy, start it and `F ETAPESRV,ACTIVATE`
+in the same STC (no `P` nor `S`).
+
+**What to copy: the whole data folder.**  It holds:
+
+- `etape.json` and `etape.json.prev` (the configuration and the copy the
+  API keeps before changing it), `setup-answers.json` (the installer's
+  answers), `zos/` (the z/OS files) and `logs/` (optional).
+- Each library folder: the images `*.aws`, `etape-state/` (the volumes'
+  journals, the indexes, the fingerprints, the scratch state or the
+  stand-alone catalog and their journals) and `quarantine/` (optional:
+  what waits to be deleted).
+- In the primary library (the first one of `etape.json`), also, inside
+  its `etape-state/`: `admin/` (the users, `etape-users.db` with its
+  `etape-users.db-wal` and `etape-users.db-shm` when they are there, the
+  administration journal `etape-admin-*.jsonl` and the registered servers
+  `etape-peers.json`), `audit/` (the audit trail) and `.etape-api-token`
+  (the tools' key).
+
+Outside that folder: the API's TLS certificate and key files (5.1), and
+the service definition (the unit `/etc/systemd/system/etape-server.service`,
+or the options of the Windows task:
+`(Get-ScheduledTask -TaskName 'ETAPE tape server').Actions | Select-Object Execute, Arguments`,
+5.3).
+The backup holds the users and the tools' key: keep it where only those
+who administer the server can read it.
+
+**Restore**:
+
+1. With the server stopped, the data folder on the same paths (or on
+   another with the same layout: `tape_directory` is relative to
+   `etape.json`), and the certificates and the service as they were.
+2. Its owner and its permissions: on Linux `chown -R etape:etape
+   /srv/etape` (the service's user); on Windows, `-Uninstall` and
+   `-Install` again with the same options (5.3: it gives the account
+   Modify on the folders), or `icacls`.
+3. Start the server, `python tools/etape_health.py --ready` (with the API
+   on TLS, with its `--url`: 5.1, point 6) and `F ETAPESRV,ACTIVATE`.
+4. RMM libraries: run `SCRFULL` (section 4, point 4).  The backup's
+   scratch state is older than RMM's: the volumes RMM returned to scratch
+   later are not in it.
+5. Stand-alone libraries: the catalog (which ones are scratch) and the
+   tapes are those of the backup.  In both cases, what was written after
+   the backup is not in it, and the z/OS catalog may still point at data
+   sets on those tapes.
+
+It is worth testing a restore before it is needed: on another machine, a
+server started by hand on the copy, with other ports (section 5, point 3)
+and no z/OS.

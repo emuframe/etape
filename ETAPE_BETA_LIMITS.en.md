@@ -1,0 +1,151 @@
+# Emuframe Tape Server (ETAPE): known limits of the beta
+
+What ETAPE 0.1.0 does not do yet, what is not measured, and what to know
+before putting it in front of real work.  Each point says what happens,
+what to do and where the detail is.  ETAPE is not an IBM product: IBM
+neither supports nor endorses it (`ETAPE_ZOS_INTERFACES.en.md`, 4).
+
+Espanol: `ETAPE_BETA_LIMITS.md`.
+
+## 1. Scope
+
+- **z/OS 3.1 and 3.2, nothing else.**  On any other level, a new mod level
+  included, the ACTIVATE refuses (`ETAP565E`) without touching anything
+  of IOS.  z/OS 2.5 is not supported.
+- **3480, 3490E and 3590 units.**  There is no 3592.
+- **Up to 256 units and 8 ranges per STC.**  More units, on another LPAR
+  with its own STC against the same server (`ETAPE_ADMIN_GUIDE.en.md`,
+  4.2.1).
+- **Only on IBM Z Development and Test Environment, by default**
+  (machine type 1090): on any other machine the ACTIVATE refuses
+  (`ETAP716E`) without touching anything of IOS (`INSTALL.en.md`, 2.1).
+  `EMULATOR=NO` in ETAPECFG removes that gate **at the risk of whoever
+  sets it**: on a machine that is not of type 1090, ETAPE is not
+  supported in the beta; it says so at every ACTIVATE and in `STATUS`
+  (`ETAP742W`).  What is not tested on a real machine: `INSTALL.en.md`,
+  2.3.
+- **Tested on IBM Z Development and Test Environment.**  It is not
+  measured on a production IBM Z server: neither the GTF trace that shows
+  that no ETAPE order reaches the channel, nor the cost per I/O for the
+  other devices (about 0.54 microseconds on the test system).
+- **The tape server on Windows** watches at most 510 sessions at a time:
+  with more units it says so when it starts and one unit too many waits
+  for another session to end.  For more, Linux (tested with 512 units).
+- **The images, on a local file system** (NTFS, ext4, xfs).  There is no
+  object storage.
+- **Container:** the image is built from the repository
+  (`docker/Dockerfile`, `INSTALL.en.md` 5.2); there is no published image
+  and no deployment for orchestrators.
+- **No zIIP:** the compression on z/OS (DFLTCC) runs on the general
+  processors.
+- **DFSMShsm** tested in its basic cycle (migration to ML2, recall,
+  backup and recovery of a data set), not in an installation with its
+  real load.
+
+## 2. Security
+
+- **ETP2 without encryption or authentication of its own.**  The
+  connection between ETAPESRV and the server carries the tape data in the
+  clear; the network protects it: a segment only for z/OS and the server,
+  the firewall and the address list of each system
+  (`ETAPE_ADMIN_GUIDE.en.md`, 4.5.1).  TLS with z/OS AT-TLS is planned for
+  after the beta (4.5.2).
+- **RACF not documented.**  The authorizations the STC's user needs
+  (DFSMSrmm through EDGXCI, the VARY of its units, the command the RMM
+  exit issues through MGCRE) have not been measured with a restricted
+  user (`INSTALL.en.md`, 2.1).
+- **System integrity:** the channel's storage protection is tested (an
+  unauthorized program cannot read or write through an ETAPE tape what its
+  key does not allow it).  The written statement of the rest is missing:
+  the validation of what comes from the network, who may give the operator
+  commands and the protection of ETAPE's common areas
+  (`ETAPE_ZOS_INTERFACES.en.md`, A.12).
+
+## 3. ETAPE and z/OS
+
+- **Labels: SL, and BLP for reading only.**  Not NL, AL or NSL: z/OS
+  rejects the ETAPE cartridge (it always has a VOL1) and asks for it again
+  about ten times a second; after five mounts in a row the server refuses
+  the next one (`ETAP593W ... REMOUNT LOOP`) and the job ends by itself
+  with 413-08, the unit free (with the guard turned off, cancel it).
+  Writing with NL or BLP over the VOL1 leaves the volume retained
+  (`ETAPE_ADMIN_GUIDE.en.md` 6.1 and 6.5).
+- **The remount loop guard needs the audit trail.**  It counts the mounts
+  z/OS read and did not accept (the STC says so at each unload), whatever
+  their label type; a step that only allocates the tape or an accepted
+  OPEN does not count.  Without the audit trail (no journal, or stopped
+  after an exchange that failed) it refuses nothing and says so in its log
+  and in the start line: an NL job must be cancelled.  The refusal lasts
+  30 seconds and is only for the job that looped.  **The guard is turned
+  off** with `"remount_loop": {"enabled": false}` in the server's
+  configuration (`ETAPE_ADMIN_GUIDE.en.md` 4.2 and 6.1).
+- **The z/OS driver (the STC) and the tape server, always at the same
+  level.**  An upgrade or a rollback changes both together.  With an STC
+  of another level there is no compatibility path: an older one does not
+  connect (`CAPABILITY WORD REQUIRED`) or has its mounts refused
+  (`INVALID MNTS`), and one that does not say what z/OS did with each
+  mount is served without the remount loop guard (`without CAP_VERIFY` in
+  the server's log; `ETAPE_ADMIN_GUIDE.en.md` 6.1).
+- **The STARTIO hook is not an IBM programming interface.**  ETAPE knows
+  it and checks it on each level (`ETAPE_ZOS_INTERFACES.en.md`, 2 and 3).
+  What it does not see: a PTF that changes the behavior of IOS without
+  changing the level, the address of the routine or a field.  **After
+  applying maintenance to z/OS**, the revalidation of
+  `ETAPE_ZOS_INTERFACES.en.md` 3.8 before real work; it is the
+  installation's task.
+- **It does not coexist with other software that places itself in front
+  of STARTIO.**  If that software came first, ETAPE does not activate
+  (`ETAP713E`).  If it comes later, ETAPE's DEACTIVATE restores nothing
+  (`ETAP540W`) and its block stays in the I/O path until the IPL.  It has
+  not been tested with another product.
+- While it is active, ETAPE does not check that the STARTIO word is still
+  its own; the DEACTIVATE sees it.
+- **8 KB of common storage until the IPL** for each pass-through block:
+  one serves 128 activations and is reused while neither the build nor
+  the unit ranges change.  With more than 1 MB, `ETAP573W`: plan an IPL
+  (`INSTALL.en.md`, 2.1).
+- **Pending measurements of the I/O entry:** the IOCSCP entry with a unit
+  filter, and the MIH, path recovery, ERP and EOV situations
+  (`ETAPE_ZOS_INTERFACES.en.md`, 2.6).
+- **TCP/IP with a send buffer of 1 MB** (`TCPMAXSENDBUFRSIZE`); without
+  it, writing drops to about 27 MB/s per unit (`INSTALL.en.md`, 2.1).
+- **Stand-alone units with RACF TAPEVOL active:** a data set opened by
+  specific volume (`DISP=MOD`, or a later file with `VOL=REF`) that goes
+  on to another volume ends `937-40` if the first volume has no TAPEVOL
+  profile (with RMM `IGNORE`, z/OS treats it as protected).  It is not
+  ETAPE's; the remedies are in `ETAPE_ADMIN_GUIDE.en.md` (stand-alone
+  units).
+
+## 4. Operation
+
+- **A CANCEL inside the OPEN, the CLOSE or the EOV** (most often, a job
+  waiting for its mount): the job ends and the unit is reused, but a small
+  remnant stays in the SQA and the ESQA until the initiator ends
+  (`ETAP628W ... R=1`).  No IPL: stop and start the initiator at a time
+  without jobs (`ETAPE_ADMIN_GUIDE.en.md`, 9.5).
+- **The demount messages pile up** in the AMRF with stand-alone units or
+  units of an MTL (`IEF234E`, `IEC502E`), as with real units: delete them
+  or do not retain them with MPFLSTxx (`ETAPE_ADMIN_GUIDE.en.md`, 10.1).
+- **The MIH does not see an I/O that ETAPE retains waiting for the
+  server**, on purpose.  If the server does not come back,
+  `F ETAPESRV,FAIL,UNIT=dddd` ends it with an I/O error
+  (`ETAPE_ADMIN_GUIDE.en.md`, 9.1).
+- **A cut write is not repeated.**  The volume stays retained and the
+  operator decides: release it or replace it (`ETAPE_ADMIN_GUIDE.en.md`,
+  6.5).
+- **Never a manual VARY ONLINE** of an ETAPE unit with the STC active: it
+  is left ready without a tape and its mount fails.  The ACTIVATE varies
+  the units online (`ETAPE_ADMIN_GUIDE.en.md`, 9.6).
+- **High availability of the server:** the takeover with two nodes needs
+  a `fence_command` that the installation writes for its environment
+  (`ETAPE_ADMIN_GUIDE.en.md`, 4.4).
+- **Sizes:** blocks of up to 65,535 bytes on 3480 and 3490E and 262,144
+  on 3590; a cartridge of up to 4 TB (`ETAPE_ADMIN_GUIDE.en.md`, 4.2 and
+  6.6).
+
+## 5. Version
+
+ETAPE is 0.1.0 during the beta.  Until 1.0.0, the configuration, the ETP2
+protocol and the API may change between versions; each change that
+affects an installation will be stated with the version that brings it
+(`ETAPE_ADMIN_GUIDE.en.md`, 11).

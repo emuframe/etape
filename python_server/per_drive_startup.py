@@ -1,0 +1,53 @@
+"""Startup recovery of every volume that has a ledger.
+
+14-10: per_drive_server ran it in one thread: 4,020 ledgers, 75 GB of images
+verified, about a minute before the server listened (z/OS retries a mount
+for some 30 s, P9Z4).  Each volume's recovery touches only that volume's
+ledger, images and candidates, so the volumes are recovered by a pool of
+threads.  The result is the same as the loop it replaces: the same volumes
+refused, logged in volume order, a volume without a ledger skipped, and any
+other exception still stops the start.
+"""
+import logging
+import os
+from concurrent.futures import ThreadPoolExecutor
+
+from per_drive_durability import Ledger, RecoveryRequired, forget_evidence
+from per_drive_layout import ledger_path
+from per_drive_publication import publish_committed
+
+WORKERS = min(8, os.cpu_count() or 1)
+
+
+def _recover(directory, volume, mounted=None):
+    try:
+        ledger = Ledger(directory, volume)
+        if (mounted is not None and ledger.latest is not None
+                and ledger.latest['state'] == 'MOUNTED'):
+            # Design 103 (S3, HA2_DESIGN 4.2, invariant 7): a volume left
+            # MOUNTED is compared with a full read of its image before its
+            # CLEAN, never with the evidence kept for its file identity.
+            forget_evidence(directory, {ledger.latest['image']['name'], volume + '.aws'})
+            mounted.append(volume)
+        ledger.recover()
+        publish_committed(ledger)
+    except (RecoveryRequired, OSError) as exc:
+        return exc
+    return None
+
+
+def recover_ledgers(directory, volumes, workers=WORKERS, verify_mounted=None):
+    """Recover each volume with a ledger; {volume: exception} of the refused.
+    verify_mounted (S3, with "ha"): a list; each volume whose ledger was
+    MOUNTED loses its cached evidence first (a full read) and is appended."""
+    names = [volume for volume in sorted(volumes) if ledger_path(directory, volume).exists()]
+    with ThreadPoolExecutor(max_workers=max(1, workers),
+                            thread_name_prefix='etape-startup') as pool:
+        outcomes = list(pool.map(lambda volume: _recover(directory, volume, verify_mounted),
+                                 names))
+    refused = {}
+    for volume, exc in zip(names, outcomes):
+        if exc is not None:
+            logging.error('ETAPE startup recovery retained %s: %s', volume, exc)
+            refused[volume] = exc
+    return refused

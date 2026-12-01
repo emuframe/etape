@@ -1,0 +1,12 @@
+# docker/Dockerfile builds from the repository root: only what the tape
+# server runs goes into the build context (never the tape images of
+# python_server/tapes*, the campaigns or the diagnostics).
+*
+!VERSION
+!python_server/*.py
+!tools/etape_standalone.py
+!tools/etape_users.py
+!tools/etape_health.py
+!tools/etape_diag.py
+!web/dist
+!web/dist/**

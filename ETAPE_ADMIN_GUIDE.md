@@ -1,0 +1,2033 @@
+# Emuframe Tape Server (ETAPE): guia de administracion
+
+Para quien instala, configura y opera ETAPE en z/OS.  La instalacion (requisitos de z/OS y del servidor)
+esta en `INSTALL.md`; los mensajes uno a uno, en `ETAPE_MESSAGES.md`.  Esta guia cuenta
+el producto tal como es el 05-11-2026; cada dato sale del codigo (fichero y
+etiqueta entre parentesis donde ayuda a comprobarlo).
+
+English: `ETAPE_ADMIN_GUIDE.en.md`.
+
+## 1. Que es ETAPE
+
+ETAPE es una libreria de cintas virtual para z/OS 3.1 y 3.2.  Ante z/OS se
+comporta como una libreria con sus unidades de cinta IBM y su operador o
+robot: z/OS pide un montaje, la libreria pone el cartucho en la unidad, el
+trabajo lee y escribe con los mismos programas de siempre (BSAM, QSAM,
+EXCP, DFSMSdss, DFSMShsm, IEBCOMPR...) y, al acabar, la unidad descarga.
+Los cartuchos son ficheros en un servidor fuera del mainframe, al que ETAPE
+habla por TCP/IP.  No hace falta hardware de cinta ni cambiar los trabajos.
+
+Principio de diseno: ETAPE hace lo que haria una libreria real con cada
+orden de z/OS.  Un REWIND UNLOAD siempre descarga, una peticion de montaje
+nunca se pierde (espera a que la unidad quede libre), una unidad nunca
+queda inservible por un volumen malo, y un trabajo pillado en una unidad se
+recupera **sin IPL** (seccion 9).
+
+### 1.1 Piezas
+
+| Pieza | Donde | Que hace |
+|---|---|---|
+| `ETAPESRV` | tarea iniciada (STC) en z/OS | Virtualiza las unidades: recibe las E/S de cinta de IOS, ejecuta los programas de canal, atiende los montajes y habla con el servidor.  Se configura con ETAPECFG (seccion 3) y se maneja con ordenes de consola (seccion 5). |
+| `IFG019VM` | salida OCE de z/OS (OPEN/EOV/CLOSE de cinta) | Verifica el montaje y recoge para la auditoria el trabajo, el paso, el DSN y el fichero de cada OPEN y CLOSE.  Es ademas la entrada de las E/S de las unidades de ETAPE (STARTIO y Post Status) por el bloque de paso: debe ser la del mismo build (`ETAP571E`, `ETAP507E`). |
+| `ETAPUX20` | salida de DFSMSrmm `EDG_EXIT200` | Avisa a ETAPESRV de cada volumen que RMM devuelve a scratch, para que el servidor lo sepa. |
+| Servidor de cintas | `python_server/per_drive_server.py`, fuera de z/OS | Guarda cada cartucho como un fichero `VOLSER.aws`, con su diario (ledger) y su estado; sirve una sesion TCP por unidad (protocolo ETP2). |
+
+| API y web de administracion | el propio servidor, puerto aparte | Estado, librerias, volumenes, auditoria y acciones, con usuarios y roles (seccion 7). |
+
+### 1.2 Unidades y medios
+
+| Unidad z/OS | Medios (IEC705I) | En libreria | Stand-alone |
+|---|---|---|---|
+| 3480 | MEDIA1 (CST) | si | si |
+| 3490E | MEDIA1 (CST), MEDIA2 (ECCST) | si | si |
+| 3590 | MEDIA3 (HPCT), MEDIA4 (EHPCT) | si | si |
+
+- **En libreria**: la unidad pertenece a una libreria de cintas manual (MTL)
+  de SMS; los volumenes son de DFSMSrmm y OAM, y los montajes scratch los
+  elige RMM de los pools de ETAPE.
+- **Stand-alone**: unidades sin libreria, ni RMM ni OAM; el servidor guarda
+  el catalogo de volumenes y elige el scratch (seccion 6.4).
+- Hasta **256 unidades** a la vez, en hasta **8 rangos** (cada rango, una
+  libreria o un grupo stand-alone, de un tipo de unidad).  Probado en el
+  laboratorio con 256 unidades de cada tipo y mezcladas.
+- Varios z/OS (LPAR) contra un mismo servidor: si, con `systems` en la
+  configuracion del servidor (4.2.1); cada sistema con sus unidades y sus
+  librerias.  Probado con dos LPAR de 192 unidades cada una a la vez.
+- No soportado hoy: 3592 (estudio aparcado).
+
+### 1.3 Un montaje, paso a paso
+
+1. Un trabajo abre una cinta; z/OS asigna una unidad de ETAPE y pide el
+   montaje (mensaje de montaje y LOAD DISPLAY a la unidad).
+2. ETAPESRV toma la peticion como lo haria el operador: el volumen pedido
+   o, si es scratch, uno de RMM (libreria) o del servidor (stand-alone).
+3. El servidor monta la imagen del volumen en la sesion de esa unidad
+   (`ETP2 MNTS` en su log) y la unidad pasa a preparada.
+4. z/OS lee las etiquetas; la salida OCE verifica el volumen y apunta el
+   trabajo y el fichero (`ETP2 MOUNT` y `ETP2 AUDT` en el log del servidor).
+5. El trabajo lee o escribe; cada sincronizacion de z/OS (marca de cinta,
+   CLOSE) es un compromiso duradero en el servidor (`FSYN`).
+6. Al acabar, REWIND UNLOAD: el servidor desmonta (`UMNT`) y la unidad
+   queda libre.
+
+## 2. Arranque y parada
+
+### 2.1 Orden de arranque
+
+1. **Servidor de cintas** escuchando (y el rele, si se usa).  Esta listo
+   cuando su salida dice `"listening"`.
+2. **OAM y DFSMSrmm** activos (si hay librerias).
+3. Ninguna unidad de ETAPE asignada a un trabajo.
+4. `S ETAPESRV` y `F ETAPESRV,ACTIVATE` (otra vez solo tras `ETAP013E` o
+   tras un DEACTIVATE; si no, `ETAP081W`).
+
+Mensajes esperados del ACTIVATE: un `ETAP505I` por rango de libreria
+(o `ETAP525I` si es stand-alone; con `DEVICES=`, `ETAP490I` con los
+pools), `ETAP510I nnn UNIT(S) VARIED ONLINE BY ETAPE`, `ETAP440I` (la
+direccion del servidor, en cada intento), `ETAP014I TCP CONNECTED OK`
+y, el ultimo, `ETAP010I ETAPE 0.1.0 ACTIVATED` (con la version del
+producto): solo sale cuando ETAPE sirve sus unidades (nucleo, unidades y
+servidor).  Tras un IPL, el primer ACTIVATE dice ademas una vez `ETAP567I`
+y `ETAP574I` (los pares name/token) y, con un bloque de paso nuevo, `ETAP569I`.
+En un sistema que arranco con un build anterior a los pares `ZETECT`,
+`ZETCHN` y `ZETLDGR1` y se actualizo sin IPL, el primer ACTIVATE dice
+`ETAP567I` y `ETAP743I` (toma la ECT y el registro de areas con los
+nombres nuevos; los anteriores quedan hasta el IPL) y crea un nucleo de
+canal nuevo, unos 3,1 MB de ECSA fija, una vez.  `ETAP744W` (el
+registro de areas con dos nombres: una vuelta a un build anterior
+despues de un IPL con este; ETAPE usa el del nombre anterior, el mismo
+que ese build) y `ETAP745W` (la consulta del nombre fallo dos veces:
+ese arranque usa un registro solo suyo y no libera nada de una
+instancia anterior) no piden ninguna accion; si `ETAP745W` sale en cada
+arranque, guardar el SYSLOG y abrir un incidente.  Sin conexion con el servidor sale `ETAP013E SERVER NOT
+CONNECTED - ACTIVATE TO RETRY` y ningun `ETAP010I`: ETAPE queda activo sin
+servidor (sus unidades ONLINE, los montajes esperando) y, con el servidor
+otra vez arriba, otro `F ETAPESRV,ACTIVATE` conecta (`ETAP575I`,
+`ETAP014I`, `ETAP010I`) y sirve lo que espera, tambien con trabajos en
+las unidades.  Solo si un cierre de la conexion quedo
+dudoso sale `ETAP576E TCP TASK NOT RESTARTABLE - P AND S ETAPESRV`: ahi
+hacen falta `P` y `S`.  Un ACTIVATE rechazado acaba siempre en
+`ETAP082E` (o `ETAP083E`).
+En una version de z/OS que ETAPE no tiene validada (hoy valen 3.1 y
+3.2) el ACTIVATE se niega antes de tocar nada de IOS: `ETAP565E Z/OS
+vv.rr.mm NOT VALIDATED FOR ETAPE - ACTIVATE REJECTED` y `ETAP082E`; no
+hay override.  Con `DEBUG=YES` la version aceptada sale en `ETAP566I`.
+
+**La puerta de maquina.**  Por defecto la beta solo se activa en IBM Z
+Development and Test Environment, tipo de maquina 1090: el ACTIVATE
+pregunta el tipo al servicio `CSRSI` de z/OS y en otra maquina dice
+`ETAP716E MACHINE TYPE tttt NOT ALLOWED FOR THIS BUILD - ACTIVATE
+REJECTED` (`????` si z/OS no lo da) y `ETAP082E`, antes de tocar nada de
+IOS; con `DEBUG=YES`, en un 1090, `ETAP717I MACHINE TYPE 1090 ALLOWED`.
+`EMULATOR=NO` en ETAPECFG (3.2) abre la puerta, **sin soporte en la beta
+y por cuenta y riesgo de la instalacion**: en una maquina que no es un
+1090 el ACTIVATE sigue y dice en cada ACTIVATE `ETAP742W MACHINE TYPE
+tttt - EMULATOR=NO: NOT SUPPORTED IN THE BETA, AT YOUR OWN RISK`, y
+`STATUS` (el resumen y `DETAIL`) lo repite despues de `ETAP021I`
+mientras ETAPE este activo; en un 1090 no cambia nada (ni aviso).  Si
+z/OS no da el tipo de maquina, con `EMULATOR=NO` el ACTIVATE tambien
+sigue, con `ETAP742W MACHINE TYPE ????`, sea cual sea la maquina
+(tambien un 1090).  Lo que se sabe y lo que no de una maquina real:
+`INSTALL.md`, 2.3.
+
+ETAPE pone ONLINE sus unidades en el ACTIVATE y las deja no preparadas
+(`O-NRD`) hasta el primer montaje: el operador **no** hace VARY ONLINE de
+ellas.
+
+### 2.2 Parada
+
+1. `F ETAPESRV,DEACTIVATE`: espera `ETAP011I`.  Pone OFFLINE sus unidades
+   libres (`ETAP512I`).
+2. `P ETAPESRV`: `ETAP099I ETAPE 0.1.0 ENDED`.
+
+Al arrancar la STC dice el nombre del producto y su version:
+`ETAP000I EMUFRAME TAPE SERVER` y `ETAP001I ETAPE 0.1.0 STARTED` (seccion
+11), y `ETAP005I READY FOR COMMANDS` cuando ya acepta ordenes: desde ahi,
+`F ETAPESRV,ACTIVATE`.  Sus ordenes VARY las da con IEEVARYD, sin consola
+propia.
+
+`S ETAPESRV,DEBUG=YES` arranca igual pero con los mensajes de detalle
+(`ETAP009I DEBUG=YES: DETAIL MESSAGES ON`): los pasos internos del
+arranque y del ACTIVATE (ETAP003I, 004I, 006I, 245I, 330I, 348I, 352I,
+422I, 437I, 438I, 527I y el CORE,DISPLAY del final) y, en los trabajos,
+ETAP071I, 094I, 097I, 144I y 158I.  Sin ella, START y ACTIVATE dicen la
+configuracion de cada rango, las unidades por tipo, la compresion y el
+resultado, y un trabajo solo ve los avisos y errores de ETAPE.  Vale para
+esa ejecucion de la STC (el siguiente ACTIVATE sin ella la apaga); otro
+PARM da ETAP007W y se ignora.
+
+Un `P ETAPESRV` con ETAPE activo hace antes el DEACTIVATE (`ETAP008I`).
+
+**DEACTIVATE se rechaza si una unidad esta asignada a un trabajo**
+(`ETAP515W UNIT dddd ALLOCATED - DEACTIVATE REJECTED` por unidad y
+`ETAP516W`; con `P`, ademas `ETAP240W`); no cambia nada.  Esperar a que acaben los trabajos o
+recuperarlos (seccion 9).  Si la parada se rechaza por otra razon
+(`ETAP240W STOP REJECTED - OWNER RETAINED`), la STC sigue: ver 9.4.
+
+**El gancho de STARTIO que se queda.**  Tras la muerte
+de una STC (CANCEL, ABEND) el gancho de ETAPE sigue en el camino de la E/S
+del sistema: acaba con error la E/S de una unidad que un trabajo tiene
+(nunca la da al dispositivo) y pasa a IBM la de las demas.  La STC
+siguiente lo reclama en su ACTIVATE y lo deja puesto hasta instalar el
+suyo.  Si ese ACTIVATE falla despues de la reclamacion, ETAPE queda
+inactivo con su gancho puesto.  `P ETAPESRV` lo dice al parar:
+`ETAP622W ETAPE INACTIVE, ITS STARTIO HOOK STAYS R=n` (R=1: ninguna
+instancia, `F ETAPESRV,DEACTIVATE` lo quita; R=2: el de una instancia
+muerta, el siguiente ACTIVATE lo reclama).  Un `F ETAPESRV,DEACTIVATE` sin
+ACTIVATE en esa STC lo quita cuando ninguna de sus unidades esta asignada
+(`ETAP096I STARTIO HOOK REMOVED`); con una asignada lo rechaza como un
+DEACTIVATE activo (`ETAP515W`, `ETAP516W`); si no lo puede probar dice
+`ETAP622W` con R=2 o R=3 y no toca nada.  Las unidades quedan como
+estaban (en linea tras una muerte).  Un ACTIVATE de la misma version
+tambien lo sustituye, sin pasar por el vector de IBM.
+
+### 2.3 Reglas
+
+- **Nunca** `VARY dddd,ONLINE` a mano de una unidad de ETAPE con la STC
+  activa: la deja preparada sin cartucho y su montaje falla.  Si hace
+  falta, ponerla OFFLINE y que la ponga ONLINE el siguiente ACTIVATE.
+- **Nunca** `FORCE ETAPESRV` ni `C ETAPESRV` como forma de parar.  Si la
+  STC muere de todos modos, ver 9.4.
+- Cambiar ETAPECFG solo con la STC parada (la tiene asignada con
+  `DISP=OLD`).
+- Tras un DEACTIVATE, un ACTIVATE en la misma STC reconecta y vuelve a
+  servir las unidades, cuantas veces haga falta.  Si el
+  servidor no contesta sale `ETAP013E`: con el servidor arriba, otro
+  `ACTIVATE` (sin DEACTIVATE) conecta y sirve los montajes que esperan; `P` y `S` solo con `ETAP576E` (un cierre de la conexion
+  quedo dudoso).  Mientras tanto un trabajo que espera su montaje se puede
+  cancelar (acaba en el acto y su unidad queda libre, sin IEF696I) o
+  terminar con `FAIL,UNIT=` (error de E/S en el acto); el montaje de un
+  trabajo que se fue no se hace al volver el servidor.
+- Tras aplicar mantenimiento de z/OS (PTF de IOS, del nucleo o de
+  DFSMSdfp) o subir de nivel: ETAPE entra en la E/S por una rutina de IOS
+  que no es interfaz de programacion y recibe PTF.  Antes de volver a
+  trabajos de verdad, un ACTIVATE sin ETAP713E ni ETAP565E, el inventario
+  de campos de IBM en el nivel nuevo, la regresion y la prueba de
+  recuperacion sin IPL.
+- Reinicio planificado del servidor de cintas: sin trabajos de cinta,
+  `DEACTIVATE`, reiniciar el servidor y `ACTIVATE` en la misma STC (sin `P` ni `S`).
+  Si cambian las unidades o las librerias, ademas `P`, ETAPECFG y `S`
+  (4.2.1, al final).  La web lo explica en "Como aplicar", con la orden de
+  reinicio de esta instalacion (`service`, 4.2).
+  Un reinicio no planificado se trata en 9.3.
+
+## 3. Configuracion de z/OS: ETAPECFG
+
+El miembro que ACTIVATE lee por la DD `ETAPECFG` del procedimiento
+(`IBMUSER.ETAPE.CONFIG(ETAPECFG)` en el ejemplo; `ETAPECFG.cfg` en el
+repositorio es una muestra comentada).  Registros de 80 bytes.
+
+### 3.1 Formato
+
+- `CLAVE=VALOR` desde la **columna 1**, sin blancos antes del `=`.
+  Despues del `=` puede haber blancos (el valor empieza en el primer
+  caracter que no es un blanco), salvo en `UNITS=` y `DEVICES=`: su
+  rango va pegado al `=`.
+- `*` en la columna 1: comentario; una linea en blanco (columnas 1-71)
+  tambien vale.
+- El valor acaba en el primer blanco.  Si una clave se repite, vale la
+  ultima.
+- **Cualquier otra linea rechaza el ACTIVATE**: una clave que no
+  es de la tabla de 3.2 (se compara entera: `MODEL=` no es `MODE=`),
+  una clave que no empieza en la columna 1, una linea sin `=` o el
+  valor no valido de una opcional.  Cada una da
+  `ETAP529E ETAPECFG LINE nnnn REJECTED: motivo - texto` (motivo:
+  `UNKNOWN KEY`, `NOT IN COLUMN 1`, `NO KEY=VALUE` o `INVALID VALUE`)
+  y despues `ETAP082E`, sin cambiar nada.  Antes de volver a un build
+  anterior, quitar las claves que ese build no conoce (por ejemplo
+  `EMULATOR=`): todo build rechaza una clave desconocida
+  (`UNKNOWN KEY`).
+- Si la DD `ETAPECFG` no se puede abrir: `ETAP530E ETAPECFG DD NOT
+  OPENED`, y el ACTIVATE se rechaza.
+
+### 3.2 Claves
+
+| Clave | Valores | Por defecto | Obligatoria | Si esta mal |
+|---|---|---|---|---|
+| `SERVERIP` | IPv4 del servidor o del rele (no 0.0.0.0) | - | si | `ETAP498E SERVERIP MISSING OR INVALID` |
+| `SERVERPORT` | 1-65535 | - | si | `ETAP498E SERVERPORT ...` |
+| `SERVERIP2` | IPv4 de la segunda direccion (la puerta del otro nodo, al mismo almacen), las reglas de `SERVERIP` | sin segunda direccion | no; con `SERVERPORT2` | `ETAP529E`; sin `SERVERPORT2`: `ETAP618E` |
+| `SERVERPORT2` | 1-65535, el puerto de `SERVERIP2` | - | no; con `SERVERIP2` | `ETAP529E`; sin `SERVERIP2`: `ETAP618E` |
+| `UNITS` | `LLLL-HHHH` hexadecimal, 0001-FFFF (sin la 0600; un rango puede cruzar 7FFF/8000); abre un rango | - | si (o `DEVICES`) | `ETAP503E UNITS= RANGES INVALID` |
+| `DEVICES` | `LLLL-HHHH`, un solo rango (forma antigua; no junto a `UNITS`) | - | si (o `UNITS`) | `ETAP494E NO VALID UNITS= OR DEVICES=` |
+| `LIBRARY` | nombre SMS de la libreria, 1-8 caracteres | - | si, salvo rangos stand-alone | `ETAP498E` / `ETAP506E` (en un rango) |
+| `MEDIANAME` | `MEDIANAME` de RMM de sus volumenes (p. ej. `3480`, `3490`, `3590`) | - | igual que `LIBRARY` | `ETAP498E` / `ETAP506E` |
+| `SCRPOOL` | de 1 a 4 pools scratch separados por comas (el grupo de almacenamiento SMS que nombra el mensaje de montaje); en stand-alone, hasta 2 | - | si, salvo rangos stand-alone | `ETAP491E SCRPOOL MISSING OR INVALID` / `ETAP506E` |
+| `DRIVETYPE` | `3480`, `3490` o `3590`: ETAPE comprueba que cada UCB del rango es de ese tipo | sin comprobar | no | `ETAP529E`; UCB de otro tipo: `ETAP254E` |
+| `MODE` | `LIBRARY` o `STANDALONE`; solo tras un `UNITS=` | `LIBRARY` | no | `ETAP521E` |
+| `COMPRESS` | `ZOSP` (comprime en z/OS con DFLTCC, un SRB por unidad), `ZOS` o `NONE` | sin compresion | no | `ETAP529E` |
+| `WBASPIPE` | 2-8: tuberia de escritura (solo con `COMPRESS` distinto de `ZOSP`) | apagada | no | `ETAP529E` |
+| `SYSTEM` | el nombre del sistema ante el servidor: 1-8 de A-Z, 0-9, `@`, `#` y `$` | `CVTSNAME` (el `SYSNAME` de IEASYSxx) | no | `ETAP529E` |
+| `EMULATOR` | `YES` o `NO`, la puerta de maquina (2.1): `NO` deja activar ETAPE en una maquina que no es de tipo 1090, sin soporte en la beta y por cuenta y riesgo de la instalacion | `YES` (solo el tipo 1090) | no | `ETAP529E` |
+
+Mensajes de la compresion: `ETAP457I` (DFLTCC en uso), `ETAP473I` (con
+`ZOSP`, en paralelo por SRB) y `ETAP458W` (la maquina no tiene DFLTCC: no
+se comprime); de la tuberia, `ETAP477I` y `ETAP478W` (ignorada con
+`ZOSP`).  `TESTULDW` es solo de
+laboratorio (`ETAP479W` si esta activa): no ponerla en produccion.
+
+`SYSTEM`: cada HELO de ETAPE lleva el nombre del sistema; un
+servidor que no nombra sistemas no lo mira (como hoy) y uno que si los
+nombra solo acepta los suyos.  Hace falta solo si el `SYSNAME` del
+sistema no es el que el servidor tiene configurado.  `ETAP591I` (en el
+log) dice el nombre, de donde sale, `CVTSNAME` y el sysplex: siempre si el
+nombre viene de `SYSTEM=`; con el de `CVTSNAME`, solo con `DEBUG=YES`.  Si el servidor rechaza la conexion del ACTIVATE, `ETAP592E`
+da su motivo, tambien el estado 1, `VOLUME OR DEVICE IN USE` (otro sistema
+usa ese nombre, o la sesion anterior de este aun no se ha retirado).  Un
+ETAPECFG con `SYSTEM=` solo lo admite un build que la conozca: en otro,
+`ETAP529E UNKNOWN KEY` y el ACTIVATE rechazado.
+
+`EMULATOR`: tras el `=` y sus blancos, `YES` o `NO` en mayusculas y
+despues solo blancos hasta la columna 71; cualquier otra cosa (`no`, `N`,
+`NO X`, la linea sin valor) es `ETAP529E ... INVALID VALUE` y el ACTIVATE
+se rechaza.  Se lee en cada ACTIVATE: un miembro sin la linea vuelve a
+`YES`, aunque el ACTIVATE anterior tuviera `NO`.  Sin efecto en una
+maquina de tipo 1090.  Un build anterior no la conoce (`ETAP529E UNKNOWN
+KEY`): quitarla antes de volver a el.
+
+`SERVERIP2`/`SERVERPORT2`: una segunda linea al
+**mismo** almacen (la puerta del otro nodo; nunca otro servidor con sus
+propios datos).  Las dos juntas o ninguna (`ETAP618E SERVERIP2 AND
+SERVERPORT2 GO TOGETHER - ACTIVATE REJECTED`).  Sin ellas, todo como
+antes.  Con ellas:
+
+- `ETAP610I BACKUP IP=nnn.nnn.nnn.nnn PORT=nnnnn` la nombra, en la linea
+  siguiente a `ETAP440I` (la primera direccion).
+- Cada ACTIVATE empieza por `SERVERIP`.  Una conexion nueva que no se
+  establece (rechazada, o sin respuesta en 5 s, no en los 60 de siempre)
+  cambia **todas las conexiones nuevas** a `SERVERIP2`, una vez, con
+  `ETAP611W SERVER a.b.c.d:p UNREACHABLE - USING e.f.g.h:q`, y esa misma
+  conexion se repite en el acto por la otra linea.  Nunca vuelve sola
+  (sin vaivenes): vuelve en el siguiente ACTIVATE o con
+  `F ETAPESRV,SERVER,PRIMARY`.  Una conexion ya abierta sigue por su
+  linea; si esa linea cae, su E/S acaba como siempre (ERA 47, sin
+  repetir escrituras) y los montajes que esperan reintentan por la nueva.
+- Solo cuenta el connect: un servidor (o una puerta) que contesta y
+  rechaza el HELO no cambia de linea (`ETAP592E`).  Antes de cambiar por
+  un connect que no llego en 5 s, ETAPE mira el socket una vez: si se
+  hizo (ETAPESRV estuvo parada unos segundos, por ejemplo durante un
+  volcado), sigue por `SERVERIP` sin cambiar.
+- Un montaje cuya respuesta no llega en 15 s (una linea muda, sin cierre)
+  se trata como una sesion perdida: la sesion se cierra, `ETAP460I MOUNT
+  RETRY AFTER A LOST SESSION`, y el montaje se repite por una sesion
+  nueva, que cambia de linea si `SERVERIP` no conecta.  Sin `SERVERIP2`
+  el plazo sigue siendo de 60 s.  Un servidor que tarda mas de 15 s en
+  montar cuesta otro montaje (el servidor retira la sesion vieja al ver
+  el HELO nuevo).
+- El almacen: cada HELO pide la identidad del almacen (`CAP_STOREID`); la
+  primera que contesta tras un ACTIVATE queda en el ECT y otra distinta
+  se rechaza (`ETAP612E SERVER a.b.c.d:p HAS ANOTHER STORE - REFUSED`),
+  porque una `SERVERIP2` mal puesta mandaria los montajes scratch a otros
+  datos.  Con `SERVERIP2`, un servidor que no da su identidad (un build
+  anterior) tambien se rechaza (`ETAP613E ... GIVES NO STORE ID -
+  REFUSED`); sin ella, se acepta como antes.  Uno de los dos como mucho
+  uno por minuto.  Si el primer ACTIVATE solo llega a `SERVERIP2`, la
+  identidad que queda es la suya: comprobarla con `F ETAPESRV,SERVER`.
+- Un build anterior no conoce estas claves (`ETAP529E UNKNOWN KEY`):
+  quitarlas antes de volver a el.
+
+### 3.3 Rangos
+
+- Hasta 8 rangos `UNITS=`, sin solaparse, 256 unidades en total.  Nunca
+  la 0600 (es la sesion de control con el servidor).
+- Las claves escritas **antes** del primer `UNITS=` valen para todos los
+  rangos; cada rango puede dar las suyas a continuacion (`LIBRARY`,
+  `MEDIANAME`, `SCRPOOL`, `DRIVETYPE`).
+- Un rango `MODE=STANDALONE` no lleva `LIBRARY` ni `MEDIANAME` y solo
+  hereda `DRIVETYPE` (`ETAP520E` si esta mal).
+- Un cambio de rangos se toma en un ACTIVATE con ETAPE ocioso (`ETAP495I`);
+  si no, `ETAP496E` y nada cambia.
+- Cada unidad debe ser un UCB de cinta en el IODF (`ETAP497E`) y estar en
+  las `devices` de una libreria del servidor (seccion 4.2).
+
+Ejemplo, una libreria 3490E de 32 unidades, una 3590 y 32 3480 stand-alone:
+
+```
+*  Servidor y valores comunes
+SERVERIP=192.0.2.10
+SERVERPORT=3490
+COMPRESS=ZOSP
+*  3490E en la libreria LIB3490
+UNITS=0800-081F
+LIBRARY=LIB3490
+MEDIANAME=3490
+SCRPOOL=SG3490,SG3490E
+DRIVETYPE=3490
+*  3590 en la libreria LIB5900
+UNITS=0B00-0B1F
+LIBRARY=LIB5900
+MEDIANAME=3590
+SCRPOOL=SG3590
+DRIVETYPE=3590
+*  3480 stand-alone
+UNITS=0D00-0D1F
+MODE=STANDALONE
+DRIVETYPE=3480
+```
+
+Cualquier error de configuracion rechaza el ACTIVATE (`ETAP083E` si es de
+la sintaxis de `UNITS=`/`DEVICES=` o de la inicializacion; si no,
+`ETAP082E`) sin tocar nada: se corrige el miembro con la
+STC parada y se vuelve a arrancar, sin IPL.
+
+## 4. Configuracion del servidor de cintas
+
+### 4.1 Arranque
+
+```
+python per_drive_server.py CONFIGURACION.json --host 127.0.0.1 --port 3491 --api-port 3495
+```
+
+| Opcion | Por defecto | Para que |
+|---|---|---|
+| `CONFIGURACION.json` | (obligatoria) | El fichero de 4.2. |
+| `--host`, `--port` | `127.0.0.1`, `3490` | Donde escucha ETP2 (las sesiones de ETAPESRV). |
+| `--api-port` | sin API | Puerto de la API y la web (3495 en el laboratorio; 0, cualquiera libre). |
+| `--api-host` | `127.0.0.1` | Otra direccion solo con TLS y al menos un usuario (seccion 7.4). |
+| `--api-tls-cert`, `--api-tls-key` | - | Certificado y clave PEM: la API por HTTPS (TLS 1.2 o superior). |
+| `--ui-dir` | `web/dist` del repositorio | La web construida, servida en `/ui/`. |
+| `--keepalive` | `30,10,6` | Keepalive TCP de cada sesion (inactividad, intervalo, sondas) u `off`: una sesion muerta se nota en ~90 s. |
+| `--request-timeout` | 10 s | Plazo de la primera peticion de una sesion. |
+| `--retransmit` | 120 s | Tiempo que TCP reintenta datos sin acuse antes de dar la conexion por perdida, u `off` (el del sistema). |
+| `--frame-timeout` | 180 s | Plazo sin un byte a mitad de una peticion (el "MIH" de la cinta). |
+| `--diagnostic-events` | - | Fichero JSONL nuevo de eventos de diagnostico, sin datos de cinta. |
+| `--retained-file` | `etape-state/.etape-retained.json` | El fichero de volumenes retenidos que el servidor publica y su agente de RMM lee (6.5); solo para ponerlo en otro sitio. |
+| `--umask` | `077` | Linux y POSIX: permisos de los ficheros que crea (las cintas, los diarios, el token y los usuarios solo para su usuario; `027` deja leer al grupo, para una cuenta de copias).  El token y la base de usuarios quedan 0600 siempre. |
+| `--log-level` | `INFO` | Nivel minimo del log: `DEBUG`, `INFO`, `WARNING` o `ERROR`. |
+| `--log-file` | la salida de error | El log, anexado a este fichero (su carpeta debe existir).  Si no se puede abrir, el servidor no arranca: `ETAPE: SERVER NOT STARTED: CANNOT OPEN THE LOG FILE`. |
+| `--log-max-bytes` | 0 (sin rotar) | Rota el fichero al llegar a este tamano (minimo 65.536): `FICHERO.1` es el anterior, despues `FICHERO.2`... |
+| `--log-backups` | 5 | Los ficheros rotados que se guardan, 1-100; solo con `--log-max-bytes`. |
+
+La salida estandar son lineas JSON de eventos.  El log (una linea por
+suceso de cada sesion, `AAAA-MM-DD hh:mm:ss [NIVEL] texto`) va a la
+salida de error o, con `--log-file`, a ese fichero, que el propio
+servidor rota con `--log-max-bytes` y `--log-backups` (no hace falta
+logrotate).  Sin ninguna de esas opciones, el log es el de siempre: `INFO`
+en la salida de error.  Las opciones del log tambien pueden ir en el
+fichero de configuracion (`logging`, 4.2); la linea de ordenes gana a cada
+una.  El log nunca lleva tokens, contrasenas ni claves.  Conviene guardar
+las dos salidas: como servicio lo hacen systemd (su diario) y la tarea de
+Windows (su fichero de consola), `INSTALL.md`, 5.1 y 5.3.
+Si la API no puede arrancar, el servidor lo dice en una linea
+(`ETAPE: MANAGEMENT API NOT STARTED: motivo`) y **sigue sirviendo
+cintas**: la API nunca para el servicio de cinta.
+
+Un error del fichero de configuracion es una sola linea en la salida de
+error y el servidor acaba con codigo 2, sin traza de Python: `ETAPE:
+CONFIGURATION ERROR: fichero: motivo` (el fichero que no existe, la linea
+y la columna de un JSON mal escrito, la clave desconocida con la que se
+parece y la que falta, la carpeta de una libreria que no existe).  Lo
+mismo al arrancar: `ETAPE: SERVER NOT STARTED: motivo` (otra instancia
+tiene la carpeta de una libreria, el puerto esta ocupado, el limite de
+ficheros abiertos no llega para las unidades configuradas).
+
+Ficheros abiertos: cada sesion es un socket y, montada, su
+imagen.  En Linux el servidor sube el limite blando (`ulimit -n`) al duro
+al arrancar y no arranca si el duro no llega para dos ficheros por unidad
+mas 64.  En Windows `select()` vigila 510 sesiones a la vez: con mas
+unidades configuradas lo avisa al arrancar y una unidad de mas espera a
+que acabe otra sesion.  Un fallo de `accept()` (sin ficheros, un error de
+red de la conexion nueva) falla esa conexion, nunca las demas: se dice
+una vez por rafaga en la salida de error.
+
+Interruptores de laboratorio: las variables `ETAPE_TEST_*`,
+`ETAPE_FAULT_APPEND` y `ETAPE_ZREJECT_DIR` existen solo para las pruebas
+del laboratorio (matan el proceso a proposito, rechazan montajes, guardan
+bloques rechazados).  Solo se leen con `ETAPE_LAB_SWITCHES=1`; el arranque
+avisa de las que hay (`ETAPE WARNING: LAB SWITCHES ACTIVE` o `IGNORED`) y
+la linea de arranque las muestra en `lab_switches`.  Nunca en produccion.
+
+
+
+### 4.2 El fichero de configuracion (esquema 2)
+
+Nivel superior: `schema_version` 2, `protocol_version` 2, `libraries`
+(lista) y los ajustes comunes.  Una clave repetida se rechaza.
+
+| Clave comun | Valores | Por defecto | Que hace |
+|---|---|---|---|
+| `sync` | `{"append": bool, "write_through": bool}` (`write_through` exige `append`) | ambos false | `append`: un FSYN anexa lo nuevo a la imagen en vez de reescribirla.  `write_through`: lo escrito va al disco segun llega.  Recomendado: los dos a true. |
+| `scratch_reclaim` | `{"grace_hours", "quarantine_days", "interval_minutes" (10), "batch" (100), "confirm": "rmm" o "none" (`rmm`)}` | apagado | Recupera el espacio de los volumenes que RMM devuelve a scratch (6.3).  `confirm`: con `rmm`, antes de recuperar un volumen el servidor pregunta a RMM y solo lo recupera si RMM lo da por scratch (necesita `rmm_agent` encendido; sin el no recupera nada); con `none` basta lo que sabe el servidor. |
+| `image_scrub` | `{"days": 0.01-3660, "mb_per_second": 1-1000}`, las dos obligatorias | apagado | El repaso periodico de las imagenes (6.5): el servidor lee otra vez cada imagen, como mucho a `mb_per_second` MB por segundo entre todas las librerias, y la compara con la huella confirmada de su diario; cada imagen se repasa de nuevo pasados `days` dias.  Una que no coincide se trata como en "Comprobar la imagen". |
+| `rmm_agent` | `{"enabled": bool, "pending_every_seconds": 30-86400 (1800)}` | apagado | El servidor decide los pasos de RMM de los volumenes retenidos y ETAPESRV los ejecuta (6.5). |
+| `compression` | `{"mode": "none" o "zlib", "level": 1-9, "min_block"}` | `none` | Compresion en el servidor (independiente de `COMPRESS` de ETAPECFG). |
+| `write_pipeline` | 0 o 2-8 | 0 | Pareja de `WBASPIPE` de ETAPECFG. |
+| `indexed_tapes` | bool | true | Indice de bloques de cada imagen (`.VOLSER.etape-index`, se rehace si se borra). |
+| `disk_space` | `{"warn_percent": 1-100, "critical_percent": 1-100, "interval_seconds": 5-3600}`, cada clave opcional | 85, 95 y 60 | El aviso de espacio en disco de cada libreria (4.3.1): el porcentaje usado del sistema de ficheros de su carpeta que es aviso y el que es critico, y cada cuantos segundos se mira.  Solo avisa. |
+| `logging` | `{"level", "file", "max_bytes", "backups"}`, los valores de `--log-level`, `--log-file`, `--log-max-bytes` y `--log-backups`; `file` relativo al fichero | la salida de error, `INFO` | El log del servidor (4.1); cada opcion de la linea de ordenes gana a la del fichero.  Con `ha`, sin `file`: cada nodo da su `--log-file`, nunca un fichero del almacen compartido. |
+| `service` | `{"restart": ["orden", ...]}`: de 1 a 4 ordenes de 1 a 300 caracteres, sin caracteres de control | ninguna | Las ordenes que reinician el servidor tal como esta instalado.  El servidor nunca las ejecuta: la API las da (`restart_commands` de `GET /api/v1/status`) y la web las ensena en "Como aplicar" del aviso de reinicio pendiente.  El instalador la escribe al instalar el servicio (y la quita si no se pudo instalar): `["systemctl restart etape-server"]` en Linux, y en Windows `-Stop` y despues `-Start` de `install-etape-service.ps1` (en PowerShell como administrador).  En Docker se puede poner a mano: `{"restart": ["docker restart -t 120 etape-server"]}` (120 s para la parada ordenada; sin `-t`, Docker acaba el proceso a los 10 s). |
+| `remount_loop` | `{"enabled": bool, "limit": 2-100, "unmount_s": 0.1-60, "gap_s": 0.1-60, "cooldown_s": 1-3600}`, cada clave opcional | encendida, 5, 2, 2 y 30 | La guarda del bucle de montajes (6.1): el montaje de un volumen que z/OS rechaza una y otra vez (un cartucho pedido como NL) se rechaza tras `limit` ciclos seguidos de ese volumen en esa unidad, y durante `cooldown_s` segundos a ese mismo trabajo (otro trabajo que pida ese volumen en esa unidad se sirve; si el montaje no trae los campos del trabajo, no se distinguen y se rechaza).  Un ciclo es un montaje descargado antes de `unmount_s` segundos, sin escribir, sin posicionar la cinta, sin leer mas alla de sus dos primeras ventanas y sin ninguna apertura en la auditoria, y pedido otra vez por el mismo trabajo antes de `gap_s` segundos.  Antes de rechazar, el montaje espera hasta 1,5 s una apertura de ese volumen en esa unidad (la auditoria llega con hasta un segundo de retraso): si llega, se sirve.  **Necesita la auditoria** (8): solo rechaza mientras una sesion del sistema de esa unidad tiene la auditoria negociada; sin diario de auditoria (la linea de arranque dice entonces `"refuses": false, "because": "no audit journal"`), o durante 75 s tras un envio de auditoria (AUDT) rechazado o contestado tarde (la STC para su auditoria 60 s, `ETAP483W`), no rechaza: sirve el montaje y lo dice en el log (`remount loop not refused`).  Sin estado en disco: un servidor que arranca cuenta desde cero.  `"enabled": false` la apaga.  Limites en 6.1. |
+
+Por libreria:
+
+| Clave | Valores | Que es |
+|---|---|---|
+| `name` | 1-8 caracteres A-Z 0-9 @ # $ | El nombre (el `LIBRARY` de ETAPECFG). |
+| `tape_directory` | carpeta, relativa al fichero; debe existir | Donde viven sus imagenes. |
+| `devices` | `"LLLL-HHHH"` o lista de `"LLLL"`; nunca 0600; hasta 256 | Las unidades de la libreria (las de su rango `UNITS=`). |
+| `volumes` | VOLSER o rangos `"ET9000-ET9149"` | Su inventario (puede empezar vacio y crecer por la API). |
+| `capacity` | `{"MEDIAn": bytes}`, 0 a 4 TB; los medios de su `drive_type` | Opcional: la capacidad a medida de cada medio (6.6).  Sin ella, la de IBM. |
+| `capacity_bytes` | 0 a 4 TB | Opcional: la capacidad a medida del medio base (MEDIA1, o MEDIA3 en una 3590); con ella sola, el medio extendido tiene el doble.  0, sin limite. |
+| `require_vol1` | bool | Exige la etiqueta VOL1 en cada imagen. |
+| `library_id` | 5 hexadecimales, unico | El LIBRARY-ID de la MTL (no en stand-alone). |
+| `drive_type` | `3480` (por defecto), `3490E`, `3590` | El tipo de sus unidades. |
+| `max_block` | de 65.535 a 262.144; sin ella, 262.144 si `drive_type` es `3590` y 65.535 si no | El bloque mas largo que guarda.  Una 3590 admite bloques de hasta 256 KB (z/OS lo lee de su RDC); una 3480 o 3490E, 65.535.  Un bloque mayor es un error del trabajo (ERA 4E), nunca un bloque cortado. |
+| `media` | `{"ECCST": [...]}` (3490E) o `{"EHPCT": [...]}` (3590) | Los volumenes de medio extendido. |
+| `capacity_mode` | `channel` (por defecto) o `device` | `channel`: cuenta los bytes como los escribe z/OS; `device`: los guardados tras comprimir, como una unidad real con compactacion. |
+| `standalone` | bool, false | Libreria stand-alone: el servidor es el catalogo (6.4). |
+| `systems` | lista de nombres de `systems` (solo si el fichero los tiene, y entonces obligatoria) | Los sistemas z/OS que la usan (4.2.1). |
+| `disk_space` | `{"warn_percent", "critical_percent"}`, cada clave opcional | Opcional: sus propios umbrales del aviso de espacio en disco (4.3.1); la que falta, la comun.  `interval_seconds` es solo la comun. |
+| `scratch_threshold` | `{"MEDIAn": 0-999999}`, los medios de su `drive_type`; solo en una libreria stand-alone | Opcional: el umbral del aviso de pocas scratch de cada medio (6.4).  El medio que falta, el de por defecto: el 10 % de sus volumenes, redondeado hacia arriba (al menos 2 si tiene dos o mas; 1 si tiene uno).  0 lo apaga.  En una libreria de SMS se rechaza: su aviso es el de OAM (el Scratch Threshold de ISMF, `CBR3660A`). |
+
+Nombre, unidad, volumen y carpeta pertenecen a una sola libreria (se
+comprueba al cargar).  La primera libreria es la **principal**: su
+`etape-state` guarda la auditoria, el diario de administracion, los
+usuarios y el token de la API.
+
+Ejemplo de una libreria 3490E:
+
+```json
+{"name": "LIB3490", "library_id": "19894", "drive_type": "3490E",
+ "tape_directory": "tapes3490", "devices": "0800-081F",
+ "volumes": ["ET9000-ET9149"], "media": {"ECCST": ["ET9100-ET9149"]},
+ "capacity_bytes": 419430400, "capacity_mode": "device", "require_vol1": true}
+```
+
+#### 4.2.1 Varios sistemas z/OS
+
+Sin `systems` el servidor es de un solo z/OS, como siempre.  Con
+`systems` en el nivel superior sirve a varios, cada uno con sus unidades
+(dos sistemas pueden tener los mismos numeros de unidad) y su 0600:
+
+```json
+"systems": {"SYSA": {"sysplex": "LOCAL", "addresses": ["192.0.2.13"]},
+            "SYSB": {"addresses": ["192.0.2.0/24"]}}
+```
+
+- El nombre es el que da cada z/OS en su HELO: su `SYSNAME`, o `SYSTEM=`
+  de su ETAPECFG (3.2) si se repite o no es el que se quiere.  Cada
+  nombre, de un solo sistema.
+- Cada libreria dice sus sistemas (`"systems": ["SYSA"]`): con uno es una
+  particion (un volumen suyo pedido desde otro sistema se rechaza al
+  momento: `VOLUME OF ANOTHER SYSTEM`); una stand-alone puede ser de
+  varios (compartida; una cinta montada en uno es `IN USE BY SYSTEM ...`
+  para el otro).  Una con RMM y OAM, de uno solo.
+- `addresses` (opcional): las direcciones o redes IPv4/IPv6
+  desde las que puede llegar el HELO de ese sistema (una red sin bits de
+  host, `10.1.0.0/16`; una IPv4 se escribe como IPv4, sin `::ffff:`).  El servidor se fia
+  del nombre que le dicen; si dos z/OS dan el mismo por error, la lista
+  impide que uno entre en las unidades del otro.  Sin ella, cualquiera.
+  Detras de un rele la direccion que ve el servidor es la del rele.  Como
+  proteger la conexion (la red, esta lista y el TLS previsto): 4.5.
+- Un HELO que no se acepta acaba el ACTIVATE de ese z/OS (`ETAP592E` con
+  el motivo, `ETAP013E`) y queda en el log del servidor con su direccion:
+  `SYSTEM IDENTITY REQUIRED` (un build sin identidad), `INVALID SYSTEM
+  IDENTITY`, `UNKNOWN SYSTEM nombre` (no esta en `systems`) y `ADDRESS NOT
+  OF SYSTEM nombre` (llega de una direccion que no es de su lista).
+- `GET /api/v1/systems`: cada sistema, su lista, si esta conectado y su
+  ultimo HELO con la direccion de la que llego.
+
+Cambiar el fichero: con el servidor parado, o desde la web/API (crear,
+modificar y eliminar una libreria se aplican en el siguiente arranque;
+anadir volumenes, al momento).  La API guarda una copia `.prev` antes de
+escribir.  Lo que espera al arranque se aplica con un reinicio
+planificado (2.3): sin trabajos de cinta, `F ETAPESRV,DEACTIVATE`,
+reiniciar el servidor y `F ETAPESRV,ACTIVATE`.  Si cambian las unidades,
+el tipo de unidad, el modo, los sistemas o las librerias, ademas, despues
+del DEACTIVATE, `P ETAPESRV`, cambiar ETAPECFG con la STC parada
+(`UNITS=`, `DRIVETYPE=`, `MODE=STANDALONE` o `LIBRARY=`, `MEDIANAME=` y
+`SCRPOOL=` de esa libreria; 3.3) y, antes del ACTIVATE, `S ETAPESRV`; una
+unidad nueva, ademas, en el IODF (`INSTALL.md`, 2.1).  La web lo dice en
+"Como aplicar", en el aviso de reinicio pendiente.
+
+### 4.3 Lo que el servidor guarda en disco
+
+Junto a las imagenes de cada libreria: `VOLSER.aws` (el cartucho), el
+cerrojo `.etape-server.lock` (un solo servidor por carpeta) y
+`quarantine/`.  En `etape-state/` de cada libreria:
+
+| Fichero | Que es |
+|---|---|
+| `.VOLSER.etape-ledger` | Diario del volumen: cada montaje y compromiso, y si quedo a medias (DIRTY). |
+| `.VOLSER.etape-index` | Indice de bloques (se rehace si falta). |
+| `.etape-evidence` | Huellas verificadas de las imagenes: el arranque tarda segundos en vez de releerlas. |
+| `.etape-scratch.json` | Que volumenes son scratch (en stand-alone, el catalogo). |
+| `.etape-scratch-reclaimed.jsonl`, `.etape-quarantine-purged.jsonl` | Diarios de la recuperacion de espacio y de la purga de cuarentena. |
+| `.etape-retained.json`, `.etape-rmm-journal.jsonl`, `.etape-rmm-errors.jsonl` | Volumenes retenidos y los pasos de RMM hechos. |
+| `.etape-replace-approvals.jsonl`, `.etape-replaced.jsonl` | Sustituciones de volumenes DIRTY aprobadas y hechas. |
+| `.etape-released.jsonl` | Volumenes retenidos que el operador libero (6.5). |
+| `.etape-standalone.jsonl` | Cambios del catalogo stand-alone. |
+
+Solo en la libreria principal: `.etape-api-token`, `audit/` (auditoria),
+`admin/etape-admin-AAAAMM.jsonl` (diario de administracion),
+`admin/etape-users.db` (usuarios) y `admin/etape-peers.json` (servidores
+registrados).
+
+**Copia de seguridad**, con el servidor parado (sin trabajos de cinta,
+`F ETAPESRV,DEACTIVATE` antes y `F ETAPESRV,ACTIVATE` despues): la
+carpeta de datos entera, no solo las de las librerias.
+
+- `etape.json` y `etape.json.prev`, `setup-answers.json`, `zos/` y
+  `logs/` (opcional).
+- Cada carpeta de libreria: las imagenes `*.aws`, `etape-state/` (los
+  diarios, los indices, las huellas, el estado de scratch o el catalogo
+  stand-alone) y `quarantine/` (opcional).
+- En la libreria principal, en su `etape-state/`: `admin/`
+  (`etape-users.db` con su `-wal` y su `-shm`, `etape-admin-*.jsonl`,
+  `etape-peers.json`), `audit/` y `.etape-api-token`.
+- Fuera de la carpeta: el certificado y la clave de TLS de la API, y la
+  definicion del servicio (la unidad de systemd o las opciones de la
+  tarea de Windows).
+
+Como restaurar (las mismas rutas, el dueno y los permisos, y `SCRFULL`
+despues en las librerias de RMM): `INSTALL.md`, seccion 8.
+
+#### 4.3.1 Espacio en disco
+
+Una imagen crece segun z/OS escribe en ella.  Si el sistema de ficheros de
+la carpeta de una libreria se llena, la siguiente escritura de una de sus
+unidades acaba con error en z/OS (el trabajo falla, como con un cartucho
+que no se puede escribir).  Para verlo antes, el servidor mira cada
+`interval_seconds` (60) el espacio libre del sistema de ficheros de la
+carpeta de cada libreria; las librerias que comparten sistema de ficheros
+comparten la lectura (`per_drive_diskspace.py`).
+
+- Estados: `ok`; `warning`, desde `warn_percent` usado (85 por defecto);
+  `critical`, desde `critical_percent` (95); `unknown`, antes de la primera
+  lectura o si la carpeta no se puede leer.  El porcentaje usado es lo que
+  el servidor no puede escribir, `(total - libre) / total`, con lo que el
+  sistema reserva para si.
+- Los umbrales son los de `disk_space` comun (4.2) o los de la libreria
+  (`"disk_space": {"critical_percent": 90}` en su entrada).  Sin
+  `disk_space`, los valores por defecto: una configuracion de antes sigue
+  igual.
+- Una linea en el log al entrar en un estado peor y otra al volver (ninguna
+  cada minuto; ninguna al arrancar si todo esta bien).  Una libreria vuelve
+  a un estado mejor solo un punto por debajo del umbral, para que una
+  carpeta que ronda el umbral no escriba una linea cada vez:
+  `ETAPE WARNING: LIBRARY LIB3490 DISK SPACE WARNING: 86.0 % USED, ...
+  FREE OF ... IN carpeta`, `ETAPE ERROR: LIBRARY ... DISK SPACE CRITICAL:
+  ...`, `ETAPE: LIBRARY ... DISK SPACE BACK TO WARNING|OK: ...` y
+  `ETAPE WARNING: LIBRARY ... DISK SPACE NOT READ (carpeta): motivo`.  En
+  la salida estandar, un evento JSON `disk_space` por cada cambio.
+- La API lo da en `GET /api/v1/status` (`disk`: el peor estado, la ultima
+  lectura y el de cada libreria) y en cada libreria de `GET
+  /api/v1/libraries` (`disk`: `state`, `used_percent`, `free_bytes`,
+  `total_bytes`, `checked`, los dos umbrales y, si no se pudo leer,
+  `error`).  La web lo muestra en el Resumen (un aviso amarillo o rojo con
+  la libreria y su espacio libre, una tarjeta y una columna) y en la pagina
+  de cada libreria.
+- Solo avisa: no rechaza montajes ni escrituras y z/OS no ve nada nuevo.
+  Ante un aviso, liberar espacio (la recuperacion de espacio y la purga de
+  cuarentena, 6.3) o ampliar el disco antes de que se llene.
+
+### 4.4 Alta disponibilidad: la toma del relevo y `fence_command`
+
+Con `"ha"` en la configuracion el servidor corre como hijo de un nodo
+(`per_drive_node.py run`); el nodo que tiene el lease sirve
+y el otro espera.  Un nodo que muere entero (la maquina apagada o colgada)
+deja su epoca sin liberar y nadie la toma solo: la toma el operador, en el
+nodo en espera.
+
+```
+python per_drive_node.py takeover CONFIG --ha-port P --confirm-down NODEA [--powered-off] [--operator NOMBRE]
+```
+
+o `POST /api/v1/ha/takeover {"confirm_down": "NODEA", "powered_off": false,
+"operator": "..."}` en la API de HA del nodo (solo el token).  Siete
+comprobaciones por orden; la primera que falla es la respuesta y no se
+cambia nada:
+
+1. el nodo esta en espera (sin servidor, sin rearranque pendiente, fuera de
+   mantenimiento);
+2. la epoca mas nueva es del nodo nombrado y no esta liberada;
+3. su contador no avanza en 2H + 1 s de lecturas sin buffer (**sin forzar**:
+   con el contador avanzando no hay toma, diga lo que diga el operador);
+4. la puerta del dueno no contesta en la linea de puertas que es dueno, ni
+   que arranca su servidor (**sin forzar**); si contesta que lo rearranca
+   (`RESTARTING`: su supervisor vive, su servidor no), niega solo mientras
+   el silencio visto por este nodo es menor que T_take + 10 s (85 s por
+   defecto) y el operador no dice `--powered-off` ni una `fence_command`
+   acaba con 0 (se ejecuta entonces aqui, una sola vez): `HOLDER a IS
+   RESTARTING (SILENT s S) - WAIT n S MORE OR STOP ITS NODE`.  Un nodo que
+   perdio el camino al almacen (un cable, la sesion SMB) con su maquina y
+   la linea de puertas bien contesta asi para siempre: su rearranque espera
+   leer el lease.  Pasado ese tiempo la toma sigue sin declarar nada; antes,
+   se para ese nodo (su proceso `per_drive_node.py run`, con Ctrl+C o su
+   servicio, en su maquina: su puerta ya no contesta) o la `fence_command`
+   le quita el acceso; `--powered-off` tambien vale, pero es la palabra del
+   operador sobre un nodo que acaba de contestar.  Si su almacen vuelve
+   despues de la toma, su supervisor lee la epoca nueva y queda en espera;
+5. el silencio visto por este nodo llega a T_take (75 s por defecto), o el
+   operador dice `--powered-off`, o la `fence_command` acabo con 0;
+6. la `fence_command`, si la hay, acaba con 0 en 30 s (si no: `FENCE
+   COMMAND FAILED RC=n`; con `--powered-off` sigue, con un aviso);
+7. la calificacion del eco de las lecturas del lease: solo un aviso.
+
+Aceptada, el nodo arranca su servidor con la epoca siguiente (`from.how`
+`operator`, el operador, `powered_off`, `fenced` y el silencio en el
+registro) y dice `ETAPE HA: NODE b TAKES OVER EPOCH n FROM a (OPERATOR o,
+SILENT s S|POWERED OFF|FENCED)`; el servidor nuevo relee todo del disco,
+lee entero cada volumen que quedo MOUNTED, retiene los DIRTY y dice `ETAPE
+HA: NODE b SERVES EPOCH n (m VOLUMES OF EPOCH n-1 VERIFIED, k RETAINED)`
+(k: todos los retenidos al arrancar).  Las dos lineas van al diario de
+administracion (`ha.takeover`).  Los escritores que estaban en vuelo en el
+nodo muerto acaban con ERA 47 (sin repeticion) y su volumen queda retenido;
+los lectores vuelven solos.  `--powered-off` es una declaracion del
+operador: si la maquina solo estaba congelada y vuelve, su servidor cae al
+primer intento de escribir o al siguiente latido (salida 76, nada
+escrito), salvo una escritura que ya habia pasado su comprobacion antes de
+congelarse.
+
+**El contrato de `fence_command`** (`"ha": {"fence_command": ["programa",
+"arg", ...]}`, una lista de cadenas): ETAPE no trae ningun guion.
+
+- Lo ejecuta el nodo que toma el relevo, una vez, despues de las
+  comprobaciones 1-4 (o dentro de la 4, cuando la puerta del dueno contesta
+  `RESTARTING` y aun no han pasado T_take + 10 s: su 0 acaba ese veto),
+  con tres argumentos mas, en este orden: el nombre del nodo viejo, la
+  direccion de su puerta (`HOST:PORT`, la del registro; vacia si no la
+  tiene) y su epoca.  Sin entrada; su salida va al log de errores del nodo.
+- Tiene 30 s; si no acaba, se mata y cuenta como fallo.
+- **Salida 0 significa "el nodo viejo ya no puede escribir en el
+  almacen"**: su acceso a la carpeta compartida retirado en el NAS (la
+  cuenta o la direccion de esa maquina sin permiso en el recurso), o la
+  maquina apagada por su gestion (IPMI o el hipervisor).  Solo debe
+  devolver 0 cuando lo ha comprobado.  Cualquier otro codigo es un fallo.
+- Con ella la toma no espera T_take (comprobacion 5) y `take_seconds`
+  puede ser menor que T_stop + T_io + margen (el cargador lo admite solo
+  con una `fence_command`).  Con una `fence_command` que falla no hay toma
+  salvo `--powered-off`.
+- Debe ser idempotente: el operador puede pedir la toma otra vez.
+- Ejemplo (Windows, un NAS con SMB y SSH; los nombres son del cliente):
+  `"fence_command": ["powershell.exe", "-NoProfile", "-File",
+  "C:\\etape\\fence.ps1"]`, y `fence.ps1` quita a la maquina `$args[0]` el
+  acceso al recurso y comprueba que ya no lo tiene antes de `exit 0`.
+
+### 4.5 Proteger la conexion con z/OS
+
+ETP2, la conexion entre ETAPESRV y el servidor de cintas, lleva los datos de
+las cintas.  Hoy no tiene ni cifrado ni autenticacion propios: la protege la
+red (**nivel 1**, disponible ya).  El **nivel 2**, TLS con AT-TLS de z/OS,
+esta **previsto para despues de la beta**: lo que sigue de el es el diseno,
+y sus claves del servidor pueden cambiar antes de publicarse.
+
+#### 4.5.1 Nivel 1: la red y la lista de direcciones (disponible)
+
+**La red.**
+- Que al puerto ETP2 del servidor solo lleguen las LPAR de z/OS: un segmento
+  de red (o una VLAN) entre las OSA de z/OS y el servidor, y el cortafuegos
+  del servidor abriendo el puerto ETP2 solo a las direcciones de z/OS (las
+  ordenes de firewalld, ufw y netsh: `INSTALL.md`, 2.2; `NEXT_STEPS.txt`
+  de la instalacion guiada las trae rellenas).  Con dos nodos (4.4), el
+  puerto entre puertas solo al otro nodo.
+- `--host` con la direccion de la interfaz que da a z/OS, no `0.0.0.0` si la
+  maquina tiene otras redes.
+- La API y la web en `127.0.0.1`, o por HTTPS y con usuarios (7.1, 7.2).
+- **Los datos de las cintas viajan en claro.**  Que ETP2 no cruce redes en
+  las que no se confia; para un centro remoto, un tunel cifrado de la red
+  (del cliente) hasta que este el nivel 2.
+
+**La lista de direcciones por sistema.**  Con `systems` (4.2.1) cada sistema
+puede decir desde que direcciones o redes llega su HELO:
+
+```json
+"systems": {"SYSA": {"addresses": ["192.0.2.21"]},
+            "SYSB": {"addresses": ["192.0.2.0/28"]}}
+```
+
+- Un servidor de un solo z/OS tambien puede declararlo (`"systems":
+  {"SYSA": {"addresses": [...]}}`, con cada libreria `"systems": ["SYSA"]`):
+  el nombre es el que da ese z/OS en su HELO, su `SYSNAME` o el `SYSTEM=`
+  de su ETAPECFG (3.2).  **Sin `systems` el servidor no comprueba quien
+  conecta.**  La instalacion rapida (`tools/etape_setup.py`) pregunta el
+  nombre y las direcciones y escribe asi la configuracion, con `SYSTEM=` en
+  el ETAPECFG que genera; en Windows, la regla del cortafuegos solo desde
+  esas direcciones.
+- Un HELO de un sistema que llega de otra direccion se rechaza antes de
+  abrir la sesion.  En z/OS: `ETAP592E UNIT dddd HELO REFUSED ST=5 ADDRESS
+  NOT OF SYSTEM SYSA` (como mucho uno por minuto, y siempre el del
+  ACTIVATE) y, en el ACTIVATE, `ETAP013E SERVER NOT CONNECTED - ACTIVATE TO
+  RETRY`.  En el servidor, la linea del rechazo con la direccion.  `GET
+  /api/v1/systems` dice el ultimo HELO de cada sistema y de donde llego.
+- **Sus limites:** la direccion es la que ve TCP; detras de un rele, un NAT
+  con proxy o un balanceador es la de ellos (y la lista ya no distingue
+  sistemas).  Quien este en el mismo segmento puede usar una direccion
+  permitida.  La lista no cifra nada.
+
+#### 4.5.2 Nivel 2: TLS con AT-TLS (previsto tras la beta)
+
+**Lo que da.**  Cifrado e integridad de ETP2; autenticacion de los dos
+lados (z/OS comprueba el certificado del servidor y el servidor el de z/OS);
+y la identidad de cada sistema por su certificado (su CN es el nombre del
+sistema), que vale tambien detras de un NAT, un rele o un contenedor, donde
+la lista de direcciones no sirve.
+
+**Como.**  En z/OS, el TLS transparente de Communications Server (AT-TLS):
+una politica del Policy Agent cifra la conexion que ETAPESRV ya abre.
+ETAPESRV y ETAPECFG no cambian.  En el servidor, cada sistema dice su modo:
+
+| Modo | Admite |
+|---|---|
+| `off` (por defecto) | Solo ETP2 en claro, como hoy.  Una conexion TLS para ese sistema se rechaza: `TLS NOT ENABLED FOR SYSTEM n`. |
+| `optional` | En claro y TLS.  Para pasar de uno a otro sin cortar el servicio; no para produccion. |
+| `required` | Solo TLS con un certificado del sistema.  En claro: `TLS REQUIRED FOR SYSTEM n`; sin certificado: `CERTIFICATE REQUIRED FOR SYSTEM n`. |
+
+En cualquier modo, un certificado que es de otro sistema se rechaza
+(`CERTIFICATE NOT OF SYSTEM n`) y, si el sistema tiene `addresses`, la
+direccion se sigue comprobando.  Un solo puerto para todo: el servidor
+distingue una conexion TLS de una en claro por su primer byte.
+
+**Requisitos en z/OS.**
+- ICSF activo (los cifrados con curvas elipticas, AES-GCM y TLS 1.3 lo
+  necesitan) y, si la clase CSFSERV esta definida, READ del usuario de la STC
+  a CSF1DVK, CSF1GAV, CSF1GKP, CSF1PKS, CSF1PKV, CSF1SKD, CSF1SKE, CSF1TRC,
+  CSF1TRD y CSFOWH.  ICSF arranca antes que el Policy Agent.
+- El Policy Agent (`S PAGENT`; procedimiento de ejemplo EZAPAGSP de
+  SEZAINST) y syslogd, donde AT-TLS escribe sus mensajes.
+- `TCPCONFIG TTLS` en el perfil de TCP/IP y el perfil SERVAUTH
+  `EZB.INITSTACK.sysname.tcpname` con las aplicaciones de infraestructura
+  permitidas (ejemplo EZARACF de SEZAINST).  **No permitir a ETAPESRV**: asi
+  nunca conecta en claro antes de que la politica este cargada.  Activar
+  TTLS afecta a todas las aplicaciones de esa pila mientras el Policy Agent
+  no ha cargado la politica: planificarlo.
+- El usuario de la STC (el de la clase STARTED) es el dueno del anillo.
+
+**RACF** (TSO en lote; SYSA, ETAPESTC y ETAPRING son nombres de ejemplo):
+
+```
+/* 1. CA de ETAPE en z/OS: firma los certificados de cliente */
+RACDCERT CERTAUTH GENCERT -
+  SUBJECTSDN(CN('ETAPE ZOS CA') O('EMPRESA')) -
+  NISTECC SIZE(256) KEYUSAGE(CERTSIGN) -
+  NOTAFTER(DATE(2031-12-31)) WITHLABEL('ETAPEZOSCA')
+/* 2. Certificado de cliente de SYSA: CN = el nombre del sistema */
+RACDCERT ID(ETAPESTC) GENCERT -
+  SUBJECTSDN(CN('SYSA') O('EMPRESA')) -
+  NISTECC SIZE(256) KEYUSAGE(HANDSHAKE) -
+  NOTAFTER(DATE(2028-12-31)) WITHLABEL('ETAPESYSA') -
+  SIGNWITH(CERTAUTH LABEL('ETAPEZOSCA'))
+/* 3. La CA del certificado del servidor (PEM subido en texto) */
+RACDCERT CERTAUTH ADD('ETAPE.SRVCA.PEM') TRUST WITHLABEL('ETAPESRVCA')
+/* 4. El anillo de la STC */
+RACDCERT ID(ETAPESTC) ADDRING(ETAPRING)
+RACDCERT ID(ETAPESTC) CONNECT(ID(ETAPESTC) LABEL('ETAPESYSA') -
+  RING(ETAPRING) DEFAULT USAGE(PERSONAL))
+RACDCERT ID(ETAPESTC) CONNECT(CERTAUTH LABEL('ETAPEZOSCA') -
+  RING(ETAPRING) USAGE(CERTAUTH))
+RACDCERT ID(ETAPESTC) CONNECT(CERTAUTH LABEL('ETAPESRVCA') -
+  RING(ETAPRING) USAGE(CERTAUTH))
+/* 5. Que la STC lea su anillo */
+PERMIT IRR.DIGTCERT.LISTRING CLASS(FACILITY) ID(ETAPESTC) ACCESS(READ)
+SETROPTS RACLIST(FACILITY) REFRESH
+SETROPTS RACLIST(DIGTCERT DIGTRING) REFRESH
+/* 6. La CA de z/OS para el servidor */
+RACDCERT CERTAUTH EXPORT(LABEL('ETAPEZOSCA')) -
+  DSN('ETAPE.ZOSCA.PEM') FORMAT(CERTB64)
+```
+
+- Sin ICSF con PKCS #11, `RSA SIZE(2048)` en lugar de `NISTECC SIZE(256)`.
+- En lugar del paso 5 se puede dar READ a `ETAPESTC.ETAPRING.LST` en la
+  clase RDATALIB.
+- Con la PKI de la empresa, su CA raiz en lugar de las dos de este ejemplo.
+- El fichero del paso 6 se descarga en texto al servidor: es su CA de
+  clientes.
+
+**La politica de AT-TLS** (el fichero que nombra `TTLSConfig` en la
+configuracion de la imagen del Policy Agent; una regla por cada direccion
+del servidor, `SERVERIP` y, si la hay, `SERVERIP2`):
+
+```
+TTLSRule                       ETAPE_ETP2          # SERVERIP:SERVERPORT
+{
+  Jobname                      ETAPESRV
+  RemoteAddr                   192.0.2.10
+  RemotePortRange              3490
+  Direction                    Outbound
+  Priority                     255
+  TTLSGroupActionRef           ETAPE_GRP
+  TTLSEnvironmentActionRef     ETAPE_ENV
+}
+TTLSGroupAction                ETAPE_GRP
+{
+  TTLSEnabled                  On
+  Trace                        2                   # 6 mientras se prueba
+}
+TTLSEnvironmentAction          ETAPE_ENV
+{
+  HandshakeRole                Client
+  EnvironmentUserInstance      0                   # + 1 si cambia el anillo
+  TTLSKeyringParms
+  {
+    Keyring                    ETAPESTC/ETAPRING
+  }
+  TTLSEnvironmentAdvancedParms
+  {
+    SSLv3                      Off
+    TLSv1                      Off
+    TLSv1.1                    Off
+    TLSv1.2                    On
+    TLSv1.3                    On
+    CertificateLabel           ETAPESYSA
+    HandshakeTimeout           10
+  }
+  TTLSCipherParms
+  {
+    V3CipherSuites4Char        13021301C030C02FC02CC02B
+  }
+}
+```
+
+- `Jobname` es el nombre de trabajo de la STC.  TLS 1.2 viene desactivado
+  por defecto en AT-TLS: la politica lo enciende.  Sin lista de cifrados,
+  AT-TLS no ofrece ninguno.
+- Si el certificado del servidor lleva un nombre DNS,
+  `HostReferenceIdDNS nombre` en `TTLSEnvironmentAdvancedParms` hace que
+  z/OS compruebe tambien el nombre del servidor.
+
+**En el servidor (previsto).**  Por sistema, en `systems`:
+
+```json
+"systems": {"SYSA": {"tls": "required"},
+            "SYSB": {"tls": "optional", "tls_names": ["SYSB.EMPRESA.EXAMPLE"]}}
+```
+
+- `tls`: `off` (por defecto), `optional` o `required`.
+- `tls_names`: los nombres de certificado que valen para ese sistema (los
+  DNS de su SubjectAltName, o si no tiene, su CN); por defecto, el nombre
+  del sistema.
+- Y al arrancar, los ficheros PEM: `--etp2-tls-cert` (su certificado),
+  `--etp2-tls-key` (su clave) y `--etp2-tls-client-ca` (la CA de z/OS del
+  paso 6).  Un sistema con TLS sin ellos es un error de configuracion; el
+  servidor avisa 30 dias antes de que caduque su certificado o el de un
+  sistema.
+
+**Comprobar.**
+- `pasearch -t` (z/OS UNIX): la regla ETAPE_ETP2 cargada.
+- `D TCPIP,,NETSTAT,CONFIG`: AT-TLS activo en la pila.
+- `NETSTAT ALLCONN` (los connid de ETAPESRV) y `NETSTAT TTLS CONN connid
+  DETAIL`: la regla, la version y el cifrado de cada conexion;
+  `D TCPIP,,NETSTAT,TTLS`, los grupos.
+- syslogd con `Trace 6`: EZD1281I (la regla) y EZD1283I (el saludo TLS) por
+  conexion.
+- En el servidor: la linea de cada HELO con la version, el cifrado y el
+  certificado, y `GET /api/v1/systems` con cuantas sesiones de cada sistema
+  van en TLS y en claro.
+
+**Lo que ve el operador cuando algo no casa.**
+
+| En z/OS | Por que | Que hacer |
+|---|---|---|
+| `ETAP592E ... TLS REQUIRED FOR SYSTEM n` | El sistema es `required` y la conexion llego en claro: la politica de z/OS falta o no casa (Jobname, direccion, puerto). | Revisar la politica, `F PAGENT,REFRESH`, `F ETAPESRV,ACTIVATE`. |
+| `ETAP592E ... CERTIFICATE REQUIRED FOR SYSTEM n` | TLS sin certificado de cliente: el anillo no tiene el personal, o no es DEFAULT y la politica no dice `CertificateLabel`. | Conectar el certificado al anillo, `EnvironmentUserInstance` + 1, `F PAGENT,REFRESH`, ACTIVATE. |
+| `ETAP592E ... CERTIFICATE NOT OF SYSTEM n` | El certificado es de otro sistema (su CN o sus nombres DNS no son el sistema, ni estan en `tls_names`). | El certificado correcto en la politica, o `tls_names` en el servidor. |
+| `ETAP592E ... TLS NOT ENABLED FOR SYSTEM n` | z/OS cifra y el servidor tiene el sistema en `off`. | `optional` o `required` en el servidor, o quitar la regla. |
+| EZD1286I en syslogd (EZD1287I en el joblog de TCP/IP con `Trace 1`) con un RC, y `ETAP013E` | El saludo TLS fallo: certificado caducado (401), CA desconocida (435), sin version (412) o cifrado (402) en comun, ICSF parado (455), plazo (5004, 5005).  El servidor dice el motivo en su log. | Segun el RC: el certificado, la CA en el anillo (TRUST, `SETROPTS RACLIST(DIGTCERT DIGTRING) REFRESH`), la politica, ICSF. |
+| EZZ4248E y `ETAP013E` | TCP/IP espera la politica del Policy Agent (`TCPCONFIG TTLS`). | Arrancar el Policy Agent; con EZZ4250I, ACTIVATE. |
+
+Ninguno de estos rechazos deja una unidad inservible ni pide un IPL ni
+reiniciar ETAPESRV: un montaje que no consigue sesion se reintenta unos
+30 s (`ETAP460I`) y despues el trabajo acaba con su error de montaje y la
+unidad queda libre; arreglada la causa, el ACTIVATE (si fallo) y los
+montajes siguientes funcionan.
+
+**Pasar a TLS sin cortar el servicio.**
+1. Los certificados (RACF y el servidor) y la politica escrita, sin cargar.
+2. El servidor con el sistema en `optional` y sus tres ficheros.
+3. La politica en el Policy Agent (`F PAGENT,REFRESH`).  Las conexiones
+   nuevas ya van cifradas.
+4. Sin trabajos en marcha, `F ETAPESRV,DEACTIVATE` y `F ETAPESRV,ACTIVATE`
+   para que todas las sesiones se rehagan en TLS.
+5. `GET /api/v1/systems`: todas las sesiones del sistema en TLS y con su
+   certificado.
+6. El sistema en `required`.  `Trace` otra vez a 2.
+
+**Renovar un certificado de z/OS.**  El nuevo con `GENCERT` (otra etiqueta)
+y `CONNECT` al anillo; en la politica, `CertificateLabel` nuevo y
+`EnvironmentUserInstance` + 1; `F PAGENT,REFRESH`.  Las conexiones nuevas
+usan el nuevo y las abiertas siguen con el viejo hasta que se cierran;
+para cambiarlas todas, el paso 4 de arriba.
+
+**Volver atras.**  Primero el servidor a `optional`, despues la regla fuera
+de la politica (`F PAGENT,REFRESH`), despues `off`.  Nunca quitar la regla
+con el servidor en `required`: cada montaje acabaria en error.
+
+**Notas.**
+- Con dos nodos (4.4) los certificados de los dos nodos los firma una CA
+  que este en el anillo de z/OS, y la politica tiene una regla para cada
+  direccion.  Un fallo de TLS no hace cambiar de nodo: es un error de
+  configuracion, no una caida.
+- En un contenedor el TLS acaba en el propio servidor: los ficheros PEM
+  montados de solo lectura.  No se admite un rele o un balanceador que
+  acabe el TLS por el camino (uno que solo reenvie TCP, si).
+- La CPU del cifrado en z/OS va al espacio de direcciones de TCP/IP, no
+  solo a ETAPESRV: medir los dos.
+
+## 5. Ordenes de consola
+
+Todas con `F ETAPESRV,...`.  Las respuestas salen en la consola y en el
+JESMSGLG de la STC.
+
+| Orden | Que hace | Mensajes |
+|---|---|---|
+| `ACTIVATE` | Lee ETAPECFG, instala lo necesario, pone ONLINE sus unidades y conecta con el servidor; activo sin servidor, vuelve a conectar | `ETAP010I`; sin servidor `ETAP013E`; reintento `ETAP575I`; ya activo `ETAP081W`; rechazo `ETAP082E`/`ETAP083E`; P y S `ETAP576E` |
+| `DEACTIVATE` | Termina las E/S huerfanas, pone OFFLINE sus unidades libres y desinstala; rechazada con unidades asignadas.  Sin ACTIVATE en la STC, quita el gancho de STARTIO que ETAPE dejo puesto (2.2) si ninguna unidad suya esta asignada | `ETAP011I`; `ETAP515W`/`ETAP516W`; repetir si `ETAP537W`; no activo `ETAP084W`, o `ETAP096I` (gancho quitado) o `ETAP622W` (se queda) |
+| `STATUS` | El resumen: unidades y rangos, unidades por estado, conexion con el servidor y solo las unidades con un problema (las 32 primeras) | `ETAP020I` inactivo / `ETAP021I` activo (detras, `ETAP742W` si `EMULATOR=NO` y la maquina no es un 1090, 2.1; tambien con `DETAIL`), `ETAP556I`-`ETAP560I`, `ETAP057I`, `ETAP561I` al final |
+| `STATUS,UNIT=dddd` | Las lineas de esa unidad (recuperacion, montaje, cesion, progreso) | las de `STATUS,DETAIL` de esa unidad y `ETAP561I`; `ETAP543W`/`ETAP492W` si la unidad no vale |
+| `STATUS,DETAIL` | La salida entera de antes (unas 18 lineas por unidad: unas 4.650 con 256), para soporte y para las herramientas | termina en `ETAP068I` |
+| `FAIL,UNIT=dddd` | Termina con error (ERA 47) la E/S retenida de esa unidad; el trabajo acaba con su error de E/S | `ETAP314I`/`ETAP318I`; huerfana terminada `ETAP319I`; rechazada `ETAP321E`; sin E/S retenida `ETAP315W`; repetir si `ETAP320W`; unidad ajena `ETAP492W` |
+| `FAIL,UNIT=ALL` | Lo mismo en todas las unidades | `ETAP452I`; repetir si `ETAP453W` |
+| `RECOVER,UNIT=dddd` | Devuelve al servicio una unidad aislada (PH02); con ETAPE activo, tambien una fuera de linea, que pone en linea, y una que aun tiene el volumen de un trabajo que ya se fue: primero lo descarga y lo devuelve al servidor | `ETAP450I`, antes `ETAP631I` si descargo un volumen; el volumen no se pudo descargar `ETAP632E ... R=n` (1 z/OS no publico la unidad no preparada, 2 el servidor no lo devolvio o no contesto en 60 s, 3 el servidor fallo hace menos de 60 s: repetir despues o hacer un ciclo) y `ETAP272E R=4`; borrada pero sin poder ponerla en linea `ETAP602W` (el siguiente ACTIVATE la pone); aun asignada o con E/S de IOS `ETAP451E`; con ETAPE inactivo `ETAP446I`; rechazada `ETAP272E R=n` (abajo) |
+| `RECOVER,UNIT=ALL` | Lo mismo, una a una, para todas las unidades en PH02 | `ETAP596I RECOVER nnn CLEARED nnn REFUSED nnn OFFLINE`; `STATUS` dice cuales siguen en PH02.  Con muchas unidades fuera de linea el gestor espera mientras tanto (un VARY por unidad): mejor sin carga |
+| `RECOVER,READERS` | Quita los lectores sin dueno que un fallo dejo en las tablas de ETAPE: los que hacen que `DEACTIVATE` diga `ETAP299W`/`ETAP292W` sin trabajos de cinta, o `ACTIVATE` `ETAP582E` o `ETAP297E` (9.7).  Antes lo demuestra: ninguna unidad de ETAPE asignada, la entrada cerrada y cuatro segundos sin movimiento; con ETAPE activo pone sus unidades fuera de linea y otra vez en linea (unos segundos: mejor sin carga).  Sin nada que quitar responde enseguida y no toca nada | `ETAP731I` (nada que quitar); `ETAP732W` por unidad y `ETAP733W` el resumen; no hecha `ETAP734E R=n` (abajo); quedan lectores `ETAP735W` o `ETAP736W` (repetir sin cintas en uso); una unidad que no sale de linea `ETAP741W`; `ETAP737E`: seguir con `DEACTIVATE` |
+| `TRACE` | Vuelca el anillo de traza | `ETAP100I`-`ETAP103I` |
+| `TRACE,OCE=ON` / `OCE=OFF` | Mensajes de diagnostico de la salida OCE en cada OPEN, EOV y CLOSE (ACTIVATE los apaga) | `ETAP086I`/`ETAP087I` |
+| `TRACE,PERF=ON` / `PERF=OFF` | Mensajes de rendimiento del gestor: cada vaciado (`ETAP072I`), cada ventana de lectura (`ETAP079I`) y los contadores cada 256 sucesos (`ETAP820I`-`ETAP831I`); ACTIVATE los apaga | `ETAP547I`/`ETAP548I`; ETAPE inactivo `ETAP549W` |
+| `EVENTS,UNIT=dddd` | Vuelca el anillo de eventos de una unidad (para soporte) | - |
+| `SERVER` | Las dos direcciones del servidor, la que toman las conexiones nuevas, los cambios automaticos desde el ACTIVATE y la identidad del almacen | `ETAP616I SERVER PRIMARY a.b.c.d:p BACKUP e.f.g.h:q` (o `NONE`), `ETAP617I SERVER IN USE PRIMARY\|BACKUP SWITCHES nnnnn STORE` (32 hexadecimales o `NOT SEEN`); ETAPE inactivo `ETAP619W` |
+| `SERVER,PRIMARY` / `SERVER,BACKUP` | Las conexiones nuevas a `SERVERIP` o a `SERVERIP2` (las abiertas siguen por su linea); no cuenta como cambio | `ETAP614I SERVER PRIMARY\|BACKUP a.b.c.d:p FOR NEW CONNECTIONS`; `BACKUP` sin `SERVERIP2`: `ETAP615W` y nada cambia; ETAPE inactivo `ETAP619W` |
+
+`F ETAPESRV,SCRVOL,...` la usa la salida de RMM; no es para el operador.
+`CORE`, `SHADOW` y `TEST,...` son de diagnostico y laboratorio; las
+`TEST,...` solo actuan con `TESTULDW` en la ETAPECFG del ultimo ACTIVATE
+(sin ella responden `ETAP080W` o un mensaje que pide `TESTULDW`).  Las
+ordenes se reconocen por su texto exacto (`STATUSX` no es `STATUS`); una
+que no existe: `ETAP080W UNKNOWN COMMAND`.  Los errores de forma tienen su
+mensaje: `ETAP543W` (UNIT= sin cuatro digitos hexadecimales), `ETAP492W`
+(no es una unidad de ETAPE), `ETAP544W` (ETAPE no activo), `ETAP545W`
+(`CORE,UNIT=` sin `,NEW`), `ETAP546E` (EVENTS sin anillo valido).
+
+`ETAP272E RECOVERY REQUEST REJECTED R=n`: 1 UNIT= no hexadecimal, 2 ningun
+ACTIVATE desde el IPL o una tabla de otra version, 3 no es una unidad
+de ETAPECFG, 4 PH02 en linea rechazado, 5 PH02 rechazado con ETAPE
+inactivo, 6 la recuperacion de la unidad rechazada.  `ETAP252E RETAINED
+ROLLBACK NOT RELEASED R=n` (el DEACTIVATE que reintenta un ACTIVATE
+retenido): 1 el par name/token del ECT apunta a otra tabla, 2 un modulo retirado aun la posee,
+3 su SIOT no esta o no es de esta version, 4 fallo un paso (vease el
+mensaje anterior).
+
+`ETAP734E RECOVER,READERS NOT DONE R=n`: 1 ningun ACTIVATE desde el IPL o
+una tabla de otra version, 2 una unidad de ETAPE asignada (`ETAP515W` o
+`ETAP735W` dicen cual: esperar a que su trabajo acabe, o cancelarlo), 3 la
+entrada no se pudo cerrar, 4 ETAPE esta activo, pero no en esta STC (dar
+la orden en la STC activa), 5 algo se movio durante la comprobacion (una
+E/S en vuelo: repetir), 6 la consulta de las unidades de cinta fallo
+(repetir), 7 una cuenta no es valida (nada se toco: avisar a soporte), 8
+una unidad de ETAPE no salio de linea (`ETAP513W` y `ETAP741W` dicen
+cual: repetir cuando z/OS la deje salir; si nunca la deja, `C ETAPESRV`,
+`S ETAPESRV` y `RECOVER,READERS` en la STC nueva, que no cambia ninguna
+unidad de linea).
+
+Comprobaciones utiles de z/OS:
+
+| Orden | Que se ve |
+|---|---|
+| `D U,,,dddd,n` | `O-NRD` libre con ETAPE activo; `A` asignada; `OFFLINE` sin ETAPE |
+| `DS QT,dddd,n` | La identidad de las unidades (tipo y modelo de ETAPE) |
+| `D SMS,LIBRARY(nombre),DETAIL` y `D SMS,VOL(volser)` | La libreria y el volumen como los ve SMS |
+| `D PROG,EXIT,EXITNAME=OCE_VOLUMEMOUNT` | Un unico `IFG019VM` activo (tambien en `OCE_FILESTART` y `OCE_FILEEND`) |
+| `D PROG,EXIT,EXITNAME=EDG_EXIT200` | `ETAPUX20` activa |
+
+## 6. Volumenes
+
+### 6.1 Volumenes de una libreria
+
+Cada volumen existe en tres sitios, y en los tres con el mismo VOLSER: el
+servidor (su imagen, en `volumes` de su libreria), DFSMSrmm (con
+`LOCATION` = la libreria, su `MEDIATYPE`/`MEDIANAME` y, por el VLPOOL, el
+grupo de almacenamiento) y el catalogo de la libreria de OAM (lo da de alta
+el `RMM ADDVOLUME` con `LOCATION`).  Para anadir volumenes, primero el
+servidor (web o API: los crea con su VOL1) y despues RMM.  Un trabajo pide
+uno concreto con `VOL=SER=` (OAM no deja pedir por nombre uno scratch) o
+cualquier scratch sin el; ETAPE toma el scratch de los pools `SCRPOOL`.
+
+**Etiquetas: SL, y BLP para leer.**  ETAPE admite las etiquetas estandar
+de IBM (`LABEL=(n,SL)`, la opcion por omision de z/OS), con varios
+ficheros por volumen, varios volumenes por fichero, DISP=MOD y
+concatenacion.  **BLP para leer** (`LABEL=(n,BLP)`): el programa lee el
+grupo de etiquetas de cabecera como fichero 1 (VOL1, HDR1, HDR2), los
+datos como fichero 2 y las de cola como fichero 3 (EOF1, EOF2), tambien
+con el volumen retenido entre pasos; la clase de trabajo de JES2 debe
+tener `BLP=YES` (con `BLP=NO` JES2 lo trata como NL) y el usuario el
+permiso RACF de BLP (`ICHBLP` en FACILITY).  **No admite NL, AL (ANSI)
+ni NSL:** el servidor exige en el primer bloque de cada imagen la VOL1
+de IBM con su VOLSER (`require_vol1`), asi que z/OS rechaza el cartucho
+para una lectura NL (`IEC502E K ...,SL`) y lo vuelve a pedir
+(`IEC501A M ...,NL`), como con una libreria real, unas diez veces por
+segundo.  El servidor corta ese bucle (`remount_loop`, 4.2): tras cinco
+montajes seguidos del mismo volumen en la misma unidad que z/OS leyo y no
+acepto, rechaza el siguiente (`ETAP593W UNIT dddd MOUNT vvvvvv REFUSED ST=5
+REMOUNT LOOP: 5 REJECTIONS (NL LABEL?)`) y **el trabajo acaba solo**, en
+unos dos segundos, con IEC145I 413-08 y la unidad libre; **ese trabajo**
+sigue rechazado con ese volumen en esa unidad 30 segundos (otro trabajo
+que lo pida alli se sirve al momento: el trabajo corregido se puede lanzar
+enseguida).  Si no acabara (la guarda apagada o sin auditoria, abajo),
+**cancelarlo** (`C` trabajo); la unidad queda bien.
+
+La guarda sabe lo que hizo z/OS con cada montaje: al descargar la cinta,
+la STC le dice al servidor si z/OS la leyo y si la acepto (el mensaje de
+volumen aceptado que z/OS muestra en la unidad, el VOLSER fijo), y el log
+del servidor lo dice en cada descarga (`ETP2 UMNT device=dddd mount=n
+volume=vvvvvv read=Y|N verify=Y|N ...`).  Cuenta solo los montajes que
+z/OS leyo y no acepto, con cualquier tipo de etiqueta: un paso que solo
+asigna la cinta (IEFBR14 con la DD) no la lee, y un OPEN aceptado no es un
+rechazo; ninguno de los dos cuenta.  Ademas tienen que acabar sin abrir
+ningun fichero (sin su inicio en la auditoria, 8; como llega con hasta un
+segundo de retraso, el servidor lo espera hasta 1,5 s antes de rechazar).
+Si un trabajo SL entrara en un bucle asi (z/OS rechazando una y otra vez
+el volumen que pide), el motivo es `REMOUNT LOOP: 5 REJECTIONS BY Z/OS`.
+Sus limites:
+
+- **Necesita la auditoria.**  Sin diario de auditoria en el servidor (la
+  linea de arranque lo dice: `"remount_loop": {..., "refuses": false,
+  "because": "no audit journal"}`), o mientras ninguna sesion de ese
+  sistema tiene la auditoria negociada, o durante 75 s tras un envio de
+  auditoria (AUDT) que el servidor rechazo o contesto tarde (la STC para
+  entonces su auditoria 60 s, `ETAP483W AUDIT AUDT NOT SENT`), la guarda
+  **no rechaza nada**: sirve el montaje y lo dice en el log del servidor
+  (`remount loop not refused`); un trabajo NL se cancela entonces a mano.
+- **La STC y el servidor, al mismo nivel.**  El driver de z/OS y el
+  servidor de cintas tienen que estar siempre al mismo nivel: una
+  actualizacion o una vuelta atras cambian los dos a la vez (`INSTALL.md`,
+  7).  Con una STC de otro nivel, una anterior que no manda su palabra de
+  capacidades no conecta (`ETAP592E ... CAPABILITY WORD REQUIRED`) y una
+  que pide sus montajes de otra forma ve rechazado cada uno (`ETAP593W
+  ... INVALID MNTS`); una que no dice lo que hizo z/OS con cada montaje
+  se sirve, pero sus unidades van sin guarda, y el servidor lo dice una
+  vez por unidad (`ETP2 HELO device=dddd without CAP_VERIFY ...`).  Un
+  montaje rechazado por su forma lo dice el log del servidor en la linea
+  del montaje: `ETP2 MNTS device=dddd mount=n volume=vvvvvv mode=R|W
+  status=5 close=N cause=RequestError:INVALID MNTS length=32:
+  driver/server level mismatch, the STC is not at this server's level`.
+  `volume=` es el VOLSER pedido (`INVALID` si no se puede leer) y
+  `length=` la longitud de la peticion: 8 o 32 bytes, las formas de una
+  STC anterior (la de este nivel manda 33, o 7 al recuperar una lectura).
+  El volumen no se toca y no hay nada que recuperar en el: se arregla
+  poniendo la STC y el servidor al mismo nivel.
+- **Apagarla:** `"remount_loop": {"enabled": false}` en la configuracion
+  del servidor (4.2) y reiniciarlo; un trabajo NL hay entonces que
+  cancelarlo.
+
+Escribir con NL o BLP desde el principio
+de la cinta (sobre la VOL1) deja el volumen retenido en el cierre (6.5).
+Probado en z/OS: registros F, FB, V, VB y VBS,
+bloques de 1 byte a 32.760 (y hasta 65.535 en 3480/3490E y 262.144 en
+3590), lectura con longitud incorrecta, concatenacion con `UNIT=AFF`,
+IEBCOPY y el cambio de volumen por la guarda de bloques.
+
+### 6.2 La vuelta a scratch
+
+RMM devuelve los volumenes caducados a scratch con su proceso de
+caducidad (EXPROC del `EDGHSKP`).  `ETAPUX20` avisa en ese momento a
+ETAPESRV y este al servidor, que marca el volumen scratch.  Si la salida no
+estaba (tras un IPL hay que anadirla a mano, `INSTALL.md`) o la STC no
+estaba activa, el job `SCRDELTA` reenvia los volumenes vueltos a scratch en
+los ultimos 3 dias (`ETAP464I`; `ETAP465W` si ETAPESRV no esta): lanzarlo
+despues de cada EXPROC o a diario.  `SCRFULL` hace lo mismo sin ventana
+(tras dar de alta volumenes con `RMM AV`, que no avisa: hasta entonces el
+servidor los cuenta como UNKNOWN).
+
+### 6.3 Recuperacion de espacio y cuarentena
+
+Con `scratch_reclaim`, el servidor mueve a `quarantine/` la imagen de un
+volumen que lleva `grace_hours` en scratch y deja en su lugar una imagen
+vacia con las etiquetas del primer fichero (RMM las comprueba al montarla:
+EDG4026I).  Lo de la cuarentena se borra pasados `quarantine_days`.  Cada
+paso queda en sus diarios (4.3).  Mientras se mueve un volumen, un montaje
+de ese volumen espera.
+
+La recuperacion tiene dos llaves (`"confirm": "rmm"`, por defecto): antes
+de mover la imagen, el servidor pregunta a RMM por el volumen (por su
+agente de RMM, `rmm_agent`, que tiene que estar encendido; sin el no se
+recupera nada, y el log lo dice al arrancar) y solo lo recupera si RMM
+tambien lo da por scratch.  Si RMM dice que tiene datos (MASTER o USER),
+el volumen vuelve a PRIVATE en el servidor y no se toca; mientras RMM no
+contesta, espera a la pasada siguiente.  Con `"confirm": "none"` basta lo
+que sabe el servidor (el aviso de scratch que recibio).  La purga de la
+cuarentena no depende de esta clave.
+
+### 6.4 Unidades stand-alone
+
+Sin RMM ni OAM: el servidor guarda los volumenes y cuales son scratch.  Un
+trabajo pide uno concreto con `VOL=SER=` o cualquier scratch sin el (el
+servidor reserva uno: `ETAP523I`; sin scratch, `ETAP522E` y el trabajo
+acaba como sin scratch de RMM).  Si la peticion no encuentra sesion o la
+pierde mientras la sesion de control se rehace (un reinicio del servidor,
+el cambio a la segunda direccion del servidor), el montaje no se rechaza:
+espera, sin parar a las demas unidades, y se pide otra vez en cuanto esa
+sesion vuelve, durante unos 30 s (`ETAP620I UNIT dddd SCRATCH WAITS FOR
+THE SERVER`, solo en el log).  Si no vuelve a tiempo, `ETAP524W` y
+el montaje falla como antes (`ETAP213E`).  En z/OS: unidades sin MTL en
+el IODF, un esoterico propio que la ACS de SMS deja fuera de SMS, y una
+regla de RMM que ignore esos volumenes (OPENRULE o PRTITION con `IGNORE`
+para su prefijo).  En el servidor, una libreria con `"standalone": true`.
+
+**Con la clase TAPEVOL de RACF activa**, un fichero que se abre por
+volumen especifico (`DISP=MOD` de un fichero catalogado, o un fichero
+posterior al primero con `VOL=REF`) y pasa a otro volumen acaba
+`IEC029I 937-40` al montar el segundo.  Con `IGNORE`, en un OPEN de un
+volumen especifico RMM convierte en 0 el RC 4 de RACF; z/OS trata entonces
+el primer volumen como protegido y, en el fin de volumen, exige que el
+siguiente entre en su juego de volumenes de TAPEVOL, que no existe.  Pasa
+igual con unidades reales sin libreria; no depende de ETAPE.  Un fichero
+nuevo sobre un scratch, o una lectura, pasa a otro volumen sin problema.
+Remedios, de la instalacion: un perfil TAPEVOL del primer volumen
+(`RDEFINE TAPEVOL volser`; el fin de volumen anade los siguientes a su
+juego), TAPEVOL inactiva si no se usa, o volumenes gestionados por RMM.
+
+**Los trabajos nombran siempre el esoterico de ETAPE en `UNIT=`**, tambien
+al leer un fichero catalogado.  Quien elige la unidad es z/OS: sin
+`UNIT=`, de un fichero catalogado toma solo el tipo (3490, 3590...) y vale
+cualquier unidad en linea de ese tipo, tambien las que no son de ETAPE (en
+el laboratorio, otras 3490 del sistema, 0580-0584: el montaje se queda
+esperando a un operador, `IEF233A`).  Pasa igual con unidades reales sin
+libreria; las de una libreria SMS (MTL) no tienen el problema, porque z/OS
+solo lleva un volumen de libreria a las unidades de su libreria.  Un
+esoterico nuevo de ETAPE tambien va a la ACS de STORCLAS (que lo deje sin
+clase), o el trabajo pide `STORCLAS=` de una clase que la ACS anule.
+
+Las unidades pueden ser de 0001 a FFFF (sin la 0600), y un
+rango puede cruzar 7FFF/8000.
+
+Gestion, con la API (`tools/etape_standalone.py`, o la web):
+
+```
+python tools/etape_standalone.py add LIBSA SA0000 100        crea 100 volumenes scratch
+python tools/etape_standalone.py scratch LIBSA SA0005        devuelve uno escrito a scratch
+python tools/etape_standalone.py list LIBSA                  estado de todos
+python tools/etape_standalone.py replace LIBSA SA0005        sustituye uno DIRTY (se pierde lo escrito)
+```
+
+La herramienta toma la clave de `--token-file`, o la del estado de la
+libreria primaria de la configuracion del servidor (`--config FICHERO` o
+`ETAPE_CONFIG`; la instalacion guiada deja alli la clave del usuario
+`etape-tools`).  Sin ninguna de las dos lo dice y acaba con 2.
+
+**Devolver a scratch desde la web** (la pagina de la libreria, con el
+permiso de devolver a scratch): la web pide escribir el VOLSER de un
+volumen PRIVATE o UNKNOWN, porque puede tener datos.  Antes, descatalogar
+en z/OS los data sets que esten en esa cinta (por ejemplo `DELETE dsn
+NOSCRATCH` de IDCAMS): el catalogo seguiria apuntando a una cinta vacia.
+La imagen va a la cuarentena (la carpeta `quarantine` de la libreria) y
+se borra pasados los `quarantine_days` de `scratch_reclaim` (4.2); sin
+`scratch_reclaim` (la instalacion guiada no lo pone) se queda alli hasta
+que se borre a mano: vigilar el espacio en disco (4.3.1).
+
+**Aviso de pocas scratch.**  Como hace OAM con una libreria de SMS (el
+Scratch Threshold de cada tipo de medio en ISMF, `CBR3660A`), el servidor
+avisa antes de que un montaje scratch acabe con `ETAP522E`.  Cada 60 s
+cuenta, por cada medio de cada libreria stand-alone, los volumenes que un
+montaje scratch puede tomar (SCRATCH, sin reservar, sin montar y sin
+retener).  La primera cuenta llega 60 s despues de arrancar el servidor,
+no al arrancar (la instalacion guiada registra los volumenes de una
+libreria nueva justo despues de arrancarlo).  Ademas cuenta una libreria
+cada vez que la API la muestra y en cuanto la API cambia sus volumenes o
+su scratch (registrar volumenes, devolver uno a scratch, sustituirlo o
+liberarlo): la linea del log, el evento y el aviso salen entonces, sin
+esperar a la cuenta siguiente.  Un montaje scratch de una libreria
+stand-alone toma cualquiera de sus volumenes scratch, sea del medio que
+sea (z/OS no pide un medio): `ETAP522E` solo llega cuando no le queda
+ninguno en ningun medio.
+
+- Umbral: el `scratch_threshold` de la libreria para ese medio (4.2) o,
+  sin el, el 10 % de los volumenes del medio, redondeado hacia arriba (al
+  menos 2 si tiene dos o mas, para que pocos volumenes pasen por `low`
+  antes de `empty`; 1 si tiene uno; 0 si no tiene, salvo 1 para el primer
+  medio de una libreria sin ningun volumen, MEDIA1 o en 3590 MEDIA3, el
+  que toma un volumen sin lista de medio: una libreria nueva esta `empty`
+  hasta sus primeros volumenes).  0 lo apaga.
+- Estados de un medio: `ok`; `low`, por debajo del umbral (tambien a 0
+  mientras otro medio de la libreria tenga scratch: un montaje scratch
+  toma ese).  Como `CBR3660A`, un medio en `low` vuelve a `ok` solo por
+  encima del doble del umbral, para que una cifra que ronda el umbral no
+  escriba una linea cada minuto; si el doble del umbral pasa de sus
+  volumenes, con todos ellos en scratch (asi tambien vuelve un umbral de
+  mas de la mitad de los volumenes).  La libreria, y sus medios con
+  umbral, estan `empty` cuando no tiene ninguna scratch en ningun medio
+  (tambien una libreria sin ningun volumen): es cuando un montaje scratch
+  acaba con `ETAP522E`.  Con todos los umbrales de la libreria a 0 sigue
+  en `ok` y no se avisa.
+- Una linea en el log en cada cambio (ninguna en la primera cuenta si
+  esta bien).
+  Por medio, `ETAPE WARNING: LIBRARY LIBSA MEDIA1 SCRATCH LOW: 4 SCRATCH
+  VOLUMES, THRESHOLD 5 - ADD VOLUMES` (a 0, con `(SCRATCH MOUNTS TAKE THE
+  OTHER MEDIA OF THE LIBRARY)` al final) y `ETAPE: LIBRARY LIBSA MEDIA1
+  SCRATCH BACK TO OK: 11 SCRATCH VOLUMES, THRESHOLD 5`.  Sin scratch en
+  ningun medio, una sola linea para la libreria, `ETAPE ERROR: LIBRARY
+  LIBSA HAS NO SCRATCH VOLUMES - A SCRATCH MOUNT ENDS WITH ETAP522E`, y
+  otra cuando vuelve a tener, `ETAPE: LIBRARY LIBSA HAS SCRATCH VOLUMES
+  AGAIN: 3 SCRATCH VOLUMES`, seguida de la de cada medio que siga en
+  `low`.  En la salida estandar, un evento JSON `scratch_supply` por
+  linea (`medium` nulo en los de la libreria).
+- La API: en cada libreria de `GET /api/v1/libraries`, `scratch_media`
+  (por medio: el cartucho, los volumenes, los scratch, el umbral, si es
+  el de por defecto y el estado) y `scratch_state` (el peor); en
+  `GET /api/v1/status`, `scratch_supply` (el peor estado y el de cada
+  libreria).  En una libreria de SMS, `scratch_media` da solo las cifras
+  que conoce el servidor (su aviso es el de OAM).
+- La web: un aviso rojo (la libreria sin scratch en ningun medio) o
+  amarillo (pocas, o un medio a 0 con scratch en otro, que dice que un
+  montaje scratch toma los otros medios) en el Resumen y en la pagina de
+  la libreria, con un acceso directo a "Anadir
+  volumenes"; en Puesta en marcha avisa su paso de las librerias, con un
+  enlace a "Anadir volumenes" de esa libreria.  Solo avisa: no rechaza
+  nada.  Se arregla anadiendo volumenes o devolviendo a scratch los que ya
+  no hacen falta.
+
+### 6.5 Volumenes retenidos
+
+Si una escritura se corta (el servidor cae, la red se pierde), ETAPE no
+repite nada: el trabajo acaba con error y el volumen queda **retenido**
+(RECOVERY REQUIRED) en el servidor, que rechaza montarlo (estado 4).
+La STC lo aprende y no lo vuelve a elegir como scratch (`ETAP467I`).  Con
+`rmm_agent`, el servidor pide y ETAPESRV hace en RMM lo de una libreria real
+con un cartucho danado: un scratch pasa a `STATUS(USER) HOLD`, uno con
+datos a `HOLD` (`ETAP471I`/`ETAP472W`).  La web lo muestra en **Retenidos**;
+`GET /api/v1/retained` da de cada uno su diario (`ledger`): el estado, el
+resumen (`digest`) que nombra ese estado y lo que se puede hacer
+(`action`).
+
+| Estado | Que paso | Que hacer |
+|---|---|---|
+| `DIRTY` | Una escritura cortada (la sesion se perdio entre dos FSYN). | **Sustituir**: stand-alone, el operador (web o `replace`); de RMM, el flujo de RMM cuando RMM lo libera.  Lo escrito se pierde. |
+| `RECOVERY` | Un fallo que pudo cambiar la imagen o el diario (un disco lleno al escribir, un error al confirmar). | **Liberar** (`release`) si la imagen sigue siendo la ultima confirmada; si no, sustituir (stand-alone). |
+| `REJECTED` | El diario no se puede leer: una linea danada. | Danada solo la ultima linea: **liberar**; antes: sustituir (stand-alone). |
+| `MOUNTED`, `CLEAN` | La imagen no se pudo comprobar contra la ultima confirmada al acabar la sesion o al arrancar: no se pudo leer (un error pasajero: sin ficheros, un fichero ocupado), falta o no coincide. | **Liberar**: la lee entera y, si es la ultima confirmada, la devuelve tal cual (o el siguiente arranque). |
+
+Un error pasajero al **leer** (sin ficheros abiertos,
+un programa de copias o un antivirus con la imagen, un `EIO` de una
+unidad de red) falla esa peticion y su sesion, pero no retiene el
+volumen: al acabar la sesion se compara la imagen con su huella y queda
+`CLEAN`.  Una ultima linea del diario cortada por una caida (un registro
+que nunca se contesto) se descarta y se corta al escribir el siguiente;
+ya no rechaza el diario.
+
+**Liberar** (`python tools/etape_standalone.py release LIB VOLSER`, de
+cualquier libreria, tambien de RMM; o `POST
+/api/v1/libraries/LIB/volumes/VOLSER/release {"digest": ...}`, con el
+permiso de sustituir): el servidor lee la imagen entera y, si es
+exactamente la ultima confirmada, le da un diario nuevo `CLEAN`; no se
+pierde nada.  El diario viejo y los restos quedan en
+`quarantine/AAAAMMDD-HHMMSS-VOLSER-release/` y la liberacion en
+`etape-state/.etape-released.jsonl` y en el diario de administracion.  Si
+despues de esa confirmacion hubo escrituras que se cortaron (un `RECOVERY`
+que viene de un `DIRTY`), la liberacion las descarta y hay que decirlo
+(`--discard-uncommitted`, `"discard_uncommitted": true`) **cuando el
+trabajo que escribia ya ha acabado**: como en una unidad real, quedan los
+ficheros anteriores y el trabajo que escribia fallo.  Si la imagen no es
+la ultima confirmada (una cola de bytes, otro contenido), no se libera:
+se sustituye.
+
+**Sustituir** (stand-alone; web o `replace`, que tambien toma un
+`RECOVERY` o un diario rechazado): queda una imagen nueva y lo que tenia
+va a la cuarentena (se pierde para z/OS).
+
+**En la web** (Retenidos), cada volumen con su estado, el motivo y que
+hacer, en palabras: los da `GET /api/v1/retained`, que ademas del diario
+dice de cada uno `standalone` (si su libreria es stand-alone) y
+`reason_code`: `WRITE_CUT` (`DIRTY`), `COMMIT_FAILED` (`RECOVERY`),
+`LEDGER_DAMAGED` (`REJECTED`), `LEDGER_UNREADABLE` (el diario no se pudo
+leer), `SESSION_ENDED` (el servidor lo retuvo al perder la sesion que lo
+tenia montado),
+`IMAGE_NOT_VERIFIED` (`MOUNTED` o `CLEAN`: al arrancar, la imagen no se
+pudo comprobar contra la ultima confirmada, porque falta, no se pudo leer
+o no coincide; un `MOUNTED` es el de un servidor que paro con la cinta
+montada) u
+`OTHER`.  Los botones, con el permiso de sustituir: **Liberar**, cuando
+el servidor lo propone (`action` `release`; si hay escrituras sin
+confirmar, la web pide marcar que el trabajo que escribia ya acabo, que
+es `discard_uncommitted`), y **Sustituir**, en una libreria stand-alone
+cuando el servidor lo propone (`replace`; hay que escribir el VOLSER).
+Un volumen de una libreria de RMM que hay que sustituir lo sustituye el
+flujo de RMM cuando RMM lo libera.  Un enlace abre la auditoria de ese
+volumen.
+
+**Comprobar la imagen** (la lista de volumenes de una libreria, con el
+permiso `volume.verify`; `POST /api/v1/libraries/LIB/volumes/VOLSER/verify`):
+el servidor lee la imagen entera y la compara con la huella confirmada de
+su diario.  `ok`: coinciden.  `mismatch`: no coinciden; se anota en el
+log y en `etape-state/.etape-scrub-mismatch.jsonl`, y el siguiente
+montaje la rechaza (el volumen queda retenido, como una imagen danada).
+`skipped`: no se lee (montado, sin diario porque nunca se monto, no
+`CLEAN`, o cambiado mientras se leia).  No cambia la imagen ni el diario.
+
+**El repaso periodico** (`image_scrub`, 4.2; apagado si falta) hace esa
+misma comprobacion solo, sin que nadie la pida: un hilo para todas las
+librerias lee una a una las imagenes cuyo diario esta `CLEAN`, primero la
+que lleva mas tiempo sin repasar, sin pasar de `mb_per_second`, y vuelve a
+cada una pasados `days` dias.  Se salta un volumen montado, retenido o
+tomado por otra operacion del servidor, y descarta la lectura si la
+imagen cambia mientras la lee.  Una
+imagen que no coincide se anota en el log (`ETAPE image scrub: ... does
+not match its committed evidence`), en
+`etape-state/.etape-scrub-mismatch.jsonl` y como evento
+`image_scrub_mismatch` en la salida estandar, y el siguiente montaje la
+rechaza.  Lo ya repasado queda en `etape-state/.etape-scrub.json`: un
+reinicio sigue donde iba.  Nunca cambia una imagen ni un diario.
+
+### 6.6 Capacidad del cartucho
+
+La capacidad de un cartucho es el fin de cinta logico: desde ahi cada
+escritura acaba con Unit Exception y z/OS cambia de volumen como con una
+unidad real.  El fin fisico esta 1/16 mas alla, y al menos 8 MiB: ese es
+el sitio para lo que ya va de camino cuando llega el aviso, en una
+capacidad a medida pequena.  Un programa que ignora el
+aviso y llega ahi recibe un error de fin de cinta (`IEC215I 714-0C` en el
+CLOSE).  El fin de un cartucho cuenta todo lo que tiene, tambien lo de
+montajes anteriores (un DISP=MOD).  Esos 8 MiB son del
+fin que dice el servidor; ETAPESRV cuenta ademas cada montaje con su
+dieciseisavo.  Por eso una capacidad a medida no debe bajar de 16
+bloques maximos de la unidad (unos 1 MB en 3480 y 3490E, 4,2 MB en
+una 3590): con menos, un solo bloque puede pasar los dos fines a la
+vez y el trabajo acaba con error en vez de cambiar de volumen.
+
+Cada medio tiene la capacidad de la tabla de IBM (OAM, idao300 cap. 2),
+en bytes decimales como la escribe IBM:
+
+| Unidad (`drive_type`) | MEDIA1 (CST) | MEDIA2 (ECCST) | MEDIA3 (HPCT) | MEDIA4 (EHPCT) |
+|---|---|---|---|---|
+| 3480 | 200 MB | | | |
+| 3490E | 400 MB | 800 MB | | |
+| 3590 (la 3590-1) | | | 10 GB | 20 GB |
+
+Una libreria puede dar a un medio una capacidad a medida, como una libreria
+de cintas virtual presenta volumenes mayores que el cartucho: `"capacity": {"MEDIA2":
+4000000000}` (de 0, sin limite, a 4 TB).  z/OS sigue viendo el mismo
+medio.  `capacity_bytes` (4.2) es otra forma de dar la del medio base.
+
+El driver cuenta en 64 bits: una capacidad
+de hasta 4 TB vale tambien con compresion.
+
+## 7. API y web de administracion
+
+### 7.1 Acceso
+
+- Web: `http://127.0.0.1:3495/ui/` (o el puerto de `--api-port`), en
+  espanol e ingles.  API: `/api/v1/` en el mismo puerto.
+- Pantallas: Puesta en marcha (cada paso de la instalacion, comprobado),
+  Resumen, Librerias (y el detalle de cada una con sus volumenes),
+  Unidades, Retenidos, Auditoria, Cambios (el diario de administracion),
+  Configuracion, Sistemas, Usuarios, Servidores y Acerca de.
+- La web va ya construida (`web/dist`) y la sirve el propio servidor: no
+  hace falta Node.js ni otro servidor web.  Solo quien la cambia la vuelve
+  a construir (`npm ci && npm run build` en `web/`).
+- Desde otra maquina: un tunel SSH o la API en la red con TLS
+  (`INSTALL.md`, 5.1; 7.4).
+- `GET /api/v1/status` dice, ademas del estado de las librerias, las
+  sesiones y el disco: `listener`, donde escucha ETP2 (`host`, `port` y
+  `loopback_only`, cierto si solo escucha en el loopback y z/OS no puede
+  conectar nunca; `null` antes de que escuche); en `systems`, las
+  `addresses` de cada sistema; `restart_commands`, las ordenes de
+  reinicio de esta instalacion (`service`, 4.2; `[]` sin ellas);
+  `scratch_supply`, el aviso de pocas scratch (6.4); y `store_id`, la
+  identidad del almacen de este servidor: los mismos 32 hexadecimales
+  que z/OS dice en `ETAP617I ... STORE` (`F ETAPESRV,SERVER`, 5), para
+  comprobar que la STC habla con este almacen y no con otro.
+- De diagnostico, en cada libreria de `GET /api/v1/libraries` (contadores
+  desde el arranque del servidor, para soporte; pueden cambiar de una
+  version a otra): `mount_hash`, los montajes de escritura que tomaron la
+  huella guardada de la imagen (`kept`) o tuvieron que leerla (`read`); y
+  `fsyn`, con `sync.write_through`, las confirmaciones de escritura
+  anexadas a la imagen (`append`) o hechas en una imagen nueva
+  (`candidate`) y los bytes escritos segun llegaban
+  (`write_through_bytes`).
+- `GET /api/v1/setup` (permiso de ver): lo que el instalador dejo en la
+  carpeta `zos` junto a `etape.json`.  `zos_folder` (la carpeta, o `null`
+  si no existe), `files` (el texto de `ETAPECFG.txt` y `ETAPTEST.jcl`,
+  si son ficheros ASCII de 16 KB como mucho) y `present` (los nombres de
+  los ficheros de la carpeta).  La pagina Puesta en marcha ensena asi el
+  ETAPECFG que escribio el instalador y su trabajo de prueba.  Nunca da un
+  error: sin carpeta, `null`, `{}` y `[]`.
+- Sin token, para la supervision: `GET /api/v1/health` (el proceso
+  contesta: vivo) y `GET /api/v1/ready`, que da 200 `{"status": "ready"}`
+  solo cuando el servidor puede servir cintas ya (ETP2 escucha, las
+  librerias estan abiertas y, con `ha`, este nodo tiene la epoca en HELD,
+  su permiso de escritura vivo y ningun drenaje) y si no 503
+  `{"status": "not ready", "reasons": [...]}`.  Un balanceador o un
+  orquestador manda el trafico por `/ready` y reinicia por `/health`: un
+  nodo en espera esta vivo pero no listo.  La API de un nodo de alta
+  disponibilidad (`--ha-port`) tambien contesta `/api/v1/ready`, 200 solo
+  en el nodo que sirve.  `python tools/etape_health.py` (o `--ready`) las
+  pregunta y acaba con 0 o 1; la imagen de Docker la usa como
+  HEALTHCHECK.
+- La interfaz usa Carbon, el sistema de diseno de IBM ("IBM's
+  enterprise-ready, open-source design system, shaped by the IBM Design
+  Language", carbondesignsystem.com; licencia Apache 2.0): el lenguaje
+  visual de las herramientas de IBM Z, pensado para aplicaciones
+  empresariales, y la imagen profesional que buscamos para el producto.
+  Usarlo no implica que ETAPE sea un producto de IBM ni que IBM lo
+  respalde.
+
+### 7.2 Modos de autenticacion
+
+- **Token** (mientras no hay usuarios): la API pide `Bearer` con el
+  contenido de `.etape-api-token` y ese token tiene todos los permisos.
+  Solo para una instalacion local de una persona.
+- **Usuarios** (desde el primero): cada persona entra con su usuario y
+  contrasena (minimo 12 caracteres); la sesion caduca a los 30 minutos sin
+  actividad del usuario o a las 12 horas; 5 intentos fallidos seguidos
+  desde una direccion bloquean el usuario desde ella 15 minutos (lo guarda
+  el servidor en marcha), y 50 desde cualquiera, para todas, 5 minutos;
+  "Desbloquear" en Usuarios quita los dos.  Las herramientas usan **claves
+  de servicio**.
+
+**La inactividad.**  La web pide datos cada pocos segundos, pero eso no es
+actividad.  El navegador mide la del usuario (teclado, raton, rueda,
+pantalla tactil) y cierra la sesion, tambien en el servidor, poco antes
+de que el servidor la acabe: a los 28:50 de la ultima entrada.  2 minutos
+antes (a los 26:50) avisa, con un boton para seguir; lo que no se haya
+guardado en un dialogo abierto se pierde.  Una entrada tras mas de un
+minuto sin una peticion que renueve la sesion manda una enseguida (un
+`GET /api/v1/me`), para que una tecla seguida de ocultar la pestana
+tambien la renueve.  Las pestanas del mismo
+navegador con la misma sesion (una pestana duplicada) comparten la
+actividad: la que se usa no deja que otra la cierre.  El servidor sigue
+mandando: un GET que la web manda sin actividad del usuario en el ultimo
+minuto lleva la cabecera `X-ETAPE-Background: 1`, y entonces no renueva
+la sesion; una peticion del usuario si la renueva.  La cabecera solo vale
+en un GET y solo para una sesion: una clave de API no caduca por
+inactividad y su ultimo uso se anota siempre.  Las 12 horas de una
+sesion la acaban aunque este en uso, sin aviso antes: el usuario vuelve
+a entrar.
+
+La API valida cada operacion por el rol, llegue de la web o de un programa:
+lo que el rol no permite se rechaza (403) y queda en el diario.
+
+### 7.3 Roles
+
+| Rol | Puede |
+|---|---|
+| `consulta` (Consulta, en la web) | Ver todo lo que no es auditoria ni diario de cambios |
+| `operador` (Operador) | Ver, leer la auditoria, devolver volumenes a scratch (stand-alone), aprobar sustituciones, liberar y sustituir volumenes retenidos y comprobar una imagen |
+| `admin-librerias` (Administrador de librerias) | Ver, auditoria y diario, anadir volumenes, crear, modificar y eliminar librerias y comprobar una imagen |
+| `admin-seguridad` (Administrador de seguridad) | Ver, diario, gestionar usuarios y servidores registrados (no toca ninguna cinta: para trabajar con cintas, otro usuario con `operador` y `admin-librerias`) |
+| `auditor` (Auditor) | Ver, auditoria y diario de cambios y comprobar una imagen |
+
+Cuando a un usuario le falta un permiso, la web dice que rol hace falta
+para esa accion; la API rechaza la peticion (403) aunque se mande a mano.
+
+### 7.4 Usuarios
+
+Se gestionan en la maquina del servidor con `tools/etape_users.py`, que
+trabaja sobre el fichero de usuarios (es tambien el acceso de emergencia;
+la configuracion, `--config FICHERO` o la variable `ETAPE_CONFIG`; `--role` se repite para dar varios roles y `--password-stdin`
+lee la contrasena de la entrada):
+
+```
+python tools/etape_users.py --config FICHERO add NOMBRE --role admin-seguridad     el primero: pide la contrasena dos veces
+python tools/etape_users.py --config FICHERO key NOMBRE --file <fichero del token> clave de servicio para las herramientas
+python tools/etape_users.py --config FICHERO list | roles | passwd | disable | enable | unlock | revoke-keys
+```
+
+Sin `--config` ni `ETAPE_CONFIG` la herramienta lo dice en una linea y
+acaba con el codigo 2.  Como root en Linux, sobre una instalacion cuyos
+datos son de otro usuario (la cuenta `etape` del servicio de systemd), lo
+que crea (la base de usuarios y sus diarios, el diario de administracion,
+un fichero de clave) pasa al dueno de la carpeta, para que el servidor lo
+pueda seguir escribiendo.
+
+El primer `add` pasa la API a modo usuarios y el token deja de valer: las
+herramientas siguen funcionando cuando `key` escribe una clave de servicio
+en el fichero del token.  Despues, el `admin-seguridad` da de alta a los
+demas desde la web (Usuarios).
+
+**Los usuarios de la instalacion guiada** (`INSTALL.md`, instalacion
+rapida):
+
+- El administrador (`admin` por defecto): solo `admin-seguridad`, que no
+  toca cintas (separacion de funciones).
+- El de operacion, si se pidio (`operador` por defecto, o `operator` en
+  una instalacion en ingles): `operador` y `admin-librerias`, el que
+  trabaja con librerias y cintas.  Si no se hizo, el administrador lo crea
+  en la web: Usuarios, Nuevo usuario (la pagina Puesta en marcha lo
+  recuerda en su paso "Usuario para operar").
+- `etape-tools`, la cuenta de las herramientas del servidor
+  (`etape_standalone.py`, `etape_diag.py`...): `operador` y
+  `admin-librerias`, sin contrasena de uso; entra solo con su clave de
+  servicio, que no caduca, en el fichero del token.  La web la marca como
+  "Herramientas del servidor" y avisa antes de desactivarla o de revocar sus
+  claves: las herramientas recibirian 401 hasta darle otra en la maquina
+  del servidor (`python tools/etape_users.py --config FICHERO key
+  etape-tools --file <fichero del token>`).
+
+Acceso desde otras maquinas:
+
+- Un tunel SSH, sin cambiar nada: `ssh -L 3495:127.0.0.1:3495
+  usuario@servidor` desde el PC del administrador y
+  `http://127.0.0.1:3495/ui/` en su navegador (el instalador da la orden
+  rellena).
+- La API en la red: `--api-host` con la direccion, `--api-tls-cert` y
+  `--api-tls-key`, y al menos un usuario (sin eso la API no arranca en otra
+  direccion: `ETAPE: MANAGEMENT API NOT STARTED`, y el servicio de cintas
+  sigue, 4.1).  En el servicio instalado: `INSTALL.md`, 5.1 (systemd) y
+  5.3 (Windows).  El puerto de la API, en el cortafuegos, solo para los PC
+  de los administradores.
+
+#### 7.4.1 Mis claves de API
+
+Cada usuario se hace sus propias claves para sus scripts y herramientas en
+la web, **Mis claves de API** (el icono de la cabecera junto a la
+contrasena), sin que nadie reparta la clave del servidor:
+
+- Una clave entra en la API con los mismos roles que su usuario.
+- Tiene un nombre (para que es) y caduca a los 30, 90 (por defecto), 180 o
+  365 dias.  Una clave caducada se rechaza (401) y sigue en la lista hasta
+  que se revoca.
+- Se muestra **una sola vez**, al crearla: el servidor guarda solo su
+  resumen SHA-256.  Si se pierde, se revoca y se crea otra.
+- Solo se crea desde una sesion de la web (usuario y contrasena), nunca con
+  otra clave, y pide otra vez la contrasena (una sesion abierta un momento
+  no basta para sacar una clave de un ano); como mucho 10 claves vigentes
+  por usuario.
+- Cambiar la propia contrasena no anula las claves (son de los scripts);
+  una contrasena nueva puesta por el `admin-seguridad` (Usuarios) si las
+  anula, porque puede conocerla otro.
+- La lista dice cuando se creo, su ultimo uso y cuando caduca; **Revocar**
+  la anula al momento.
+- Crear y revocar quedan en el diario de administracion (sin la clave).
+
+Un script la manda en cada peticion: `Authorization: Bearer <la clave>`.
+La API: `GET /api/v1/me/keys`, `POST /api/v1/me/keys` (`{"name", "days",
+"password"}`; una contrasena equivocada, 403)
+y `DELETE /api/v1/me/keys/{id}`.  El `admin-seguridad` puede revocar todas
+las de un usuario (Usuarios, Revocar las claves).  Las claves de
+`etape_users.py key` no caducan: son para las herramientas del propio
+servidor.
+
+Una entrada rechazada por demasiados intentos (423 para el usuario, 429
+para la direccion) dice en la cabecera `Retry-After` cuantos segundos
+esperar; un 423 dice en `lock` cual: `address` (bloqueado desde esa
+direccion) o `user` (para todas).  `GET /api/v1/users` da de cada usuario
+`locked`, `lock` y `locked_addresses`, y `PATCH /api/v1/users/NOMBRE
+{"unlock": true}` (Desbloquear en Usuarios) quita los dos.  La orden
+`etape_users.py unlock` de la maquina del servidor solo quita el de todas:
+el de una direccion lo guarda el servidor en marcha.
+
+### 7.5 Varios servidores
+
+Cada servidor es autonomo con su web.  En **Servidores**, el
+`admin-seguridad` registra otros servidores (HTTPS, salvo en la misma
+maquina) y la web muestra el conjunto; cada servidor sigue validando sus
+propias operaciones con sus usuarios.
+
+### 7.6 Diario de administracion
+
+Toda operacion que cambia algo (por la web, la API o `etape_users.py`)
+queda en `admin/etape-admin-AAAAMM.jsonl` con quien, desde donde, que y el
+resultado.  Si el diario no se puede escribir, el cambio se rechaza (503).
+Con usuarios, una peticion rechazada antes de saber quien es (sin
+credencial, una credencial mala o caducada, un inicio de sesion fallido)
+queda una vez por cliente y minuto, y el resto se cuenta en una linea por
+minuto (`(refused requests)`, con los clientes, los estados y los usuarios
+probados): un escaner o una pestana con la sesion caducada ya no
+llenan el disco de las cintas.
+
+## 8. Auditoria y registros
+
+- **Log del servidor** (salida de error): una linea por suceso de cada
+  sesion.  Las de montaje:
+  - `ETP2 MNTS device=0802 mount=2 volume=ET9038 mode=W status=0 ...
+    job=... jobid=... user=...`: el montaje y su resultado (status 0 bien;
+    1 en uso; 2 no existe; 3 solo lectura; 4 RECOVERY REQUIRED; 5 peticion
+    no valida).
+  - `ETP2 MOUNT device=0802 ... open=OUTPUT job=... step=... dsn=...
+    file=1`: el trabajo, el paso y el fichero que pidieron el montaje.
+  - `ETP2 AUDT ...`: cada registro de auditoria recibido.
+- **Diario de auditoria** (`audit/etape-audit-AAAAMM.jsonl` de la libreria
+  principal): por cada fichero abierto y cerrado en una unidad de ETAPE, el
+  trabajo, JOBID, usuario, paso, DSN, numero de fichero, volumen, modo y, al
+  cerrar, los bloques o el ABEND.  Solo anexar, cada linea encadenada con
+  SHA-256 a la anterior.  Comprobar la cadena y consultar, desde
+  `python_server`:
+  `python per_drive_audit.py verify tapes` ("N records, chain OK") y
+  `python per_drive_audit.py show [--job J] [--volume V] tapes`; tambien la
+  pantalla Auditoria.  Si el servidor no recoge a tiempo los registros, el
+  diario recibe un GAP con los perdidos, nunca un hueco callado.
+- **Diario de administracion**: 7.6.
+- **Eventos de diagnostico**: `--diagnostic-events` (4.1), para soporte.
+- **El log en un fichero**, rotado: `--log-file` (4.1).
+
+### 8.1 Que mandar a soporte: el paquete de diagnostico
+
+```
+python tools/etape_diag.py --config CONFIGURACION.json [--log FICHERO]
+```
+
+deja en la carpeta actual `etape-diag-AAAAMMDD-hhmmss.zip` (`--output`
+para otro nombre; nunca sobrescribe uno que existe): un solo fichero para
+mandar a soporte.  Funciona tambien con el servidor parado: lo que no puede
+preguntar lo dice en el zip.
+
+| En el zip | Que es |
+|---|---|
+| `MANIFEST.txt` | Lo que lleva, lo que no y por que, y las notas de esta ejecucion. |
+| `version.txt`, `system.json` | La version, Python, el sistema operativo, la hora, las variables `ETAPE_*` (las secretas como `<redacted>`) y, en Linux, la linea de ordenes del servidor. |
+| `config.json` | El fichero de configuracion con todo lo que parece un secreto (token, contrasena, clave, credencial) cambiado por `<redacted>`; la ruta de un fichero de clave se queda, nunca su contenido.  De `fence_command`, solo el programa. |
+| `api/*.json` | `health` y `ready` y, con el token, `status`, `libraries`, `devices` y `retained`. |
+| `disk.json` | El espacio libre de la carpeta de cada libreria, y cuantas imagenes tiene y cuanto ocupan (sin nombres). |
+| `logs/*.tail.txt` | Las ultimas 2.000 lineas (`--lines`) de cada log (con sus rotados si hace falta): el vivo, como lo toma el servidor (el `--log-file` de su linea de ordenes o de su unidad de systemd, `/var/log/etape` en la disposicion del instalador; si no, el `file` de `logging`), y cada `--log`.  Un `file` de `logging` que la linea de ordenes sustituye no se toma (no es el log vivo) y se dice. |
+| `journals/*.tail.txt` | Las ultimas 500 lineas (`--journal-lines`) del diario de administracion y del de auditoria. |
+| `state/LIBRERIA.txt` | Los ficheros del `etape-state` de cada libreria: nombre, tamano y fecha, nunca su contenido. |
+
+Nunca lleva imagenes de cinta (`*.aws`), la base de usuarios
+(`etape-users.db*`), el token de la API (`.etape-api-token`,
+`ETAPE_API_TOKEN`) ni otro fichero de token, ni claves o certificados TLS.
+De las lineas del log y de los diarios se quita lo que parece un token
+`Bearer`, una contrasena o un secreto.  Revisar el zip antes de enviarlo:
+el log y los diarios nombran trabajos, usuarios de z/OS, ficheros y
+volumenes.
+
+El token de la API: `--token-file`, la variable `ETAPE_API_TOKEN` o el
+`.etape-api-token` de la libreria principal (con usuarios, una clave de
+servicio en un fichero, 7.4); solo se usa para esas lecturas y no se
+guarda.  Solo se manda por https con el certificado comprobado (las CA del
+sistema o `--cafile`) o al loopback de la maquina; por https al loopback
+con un certificado autofirmado, `--insecure-loopback` (nunca a otra
+direccion).  Por http a otra maquina no se manda (esas lecturas se saltan
+y se dice).  La API: `--url`, `ETAPE_API_URL` o la de la linea de ordenes
+de un servidor que corre con el mismo usuario o root (Linux; nunca el
+proceso de otro usuario); si no, `http://127.0.0.1:3495`.  En Docker:
+`docker exec -w /data etape-server python /app/tools/etape_diag.py` y
+despues `docker cp etape-server:/data/etape-diag-....zip .`.
+
+## 9. Recuperacion sin IPL
+
+ETAPE se disena para que **ningun error de cinta necesite un IPL**: un
+trabajo pillado en una unidad siempre se puede terminar y la unidad vuelve
+a servir.  Ante la duda ETAPE termina la E/S con error (el trabajo acaba
+mal) antes que perderla; nunca repite escrituras inciertas.
+
+### 9.1 Un trabajo pillado en una unidad
+
+En orden:
+
+1. **CANCEL del trabajo** (`C nombre`): termina en segundos (S222) y la
+   unidad queda libre y se reutiliza.  ETAPE termina sola en ~1 minuto
+   una E/S que ya no tiene dueno (`ETAP325W ORPHAN I/O ENDED`).
+2. Si la E/S esta retenida esperando al servidor: `F ETAPESRV,FAIL,UNIT=dddd`;
+   el trabajo recibe `IOS000I dddd,...,FEN,...` (ERA 47) en el mismo
+   segundo y termina con su error de E/S.
+3. Un trabajo con FORCE: su E/S la libera el barrido de ETAPE
+   (`ETAP350W REQUESTER GONE - RETAINED I/O FREED`).
+4. Si z/OS muestra `IOS003A dddd,INTERVENTION REQUIRED`, la espera ya es de
+   IOS, no de ETAPE: cancelar el trabajo.  Si no hay ninguna instancia de
+   ETAPE activa (ETAPESRV acabo con el trabajo escribiendo), ETAPE acaba igualmente con error la E/S de la unidad
+   asignada: no aparece
+   IOS003A y el trabajo termina solo con su error de E/S, o con el CANCEL.
+
+### 9.2 El servidor no contesta durante una lectura
+
+La lectura del trabajo queda retenida (el trabajo espera, como con una
+unidad que no responde) y ETAPE reconecta esa unidad, vuelve a montar el
+volumen y repite la lectura por su posicion.  Las demas unidades siguen.
+`ETAP310W ... SERVER SESSION LOST - READ WAITING` (cada minuto),
+`ETAP311I ... READ RESUMED` al volver; `ETAP312E ... READ RECOVERY FAILED`
+si no se puede: `F ETAPESRV,FAIL,UNIT=dddd` acaba esa lectura con ERA 47
+(`ETAP313I`), y tambien cada E/S siguiente del volumen hasta que se
+descarga, como un volumen cercado de una 3490E; el trabajo termina solo con
+su error de E/S (o cancelarlo).  La unidad queda cercada para esa
+lectura hasta que se descarga: cuando z/OS la descarga (el CANCEL, la
+desasignacion), ETAPE suelta el cerco solo, `ETAP621I UNIT dddd READ FENCE
+RELEASED AT ITS UNLOAD`, y la unidad vuelve a servir sin ninguna orden.
+
+### 9.3 El servidor cae a mitad de una escritura
+
+El trabajo acaba con error (`ETAP226E`) y el volumen queda retenido (6.5); la unidad sigue sirviendo.
+Al volver el servidor, los trabajos siguientes montan con normalidad.  Un
+trabajo que espera su montaje mientras tanto se trata como en 2.3
+(cancelarlo o `FAIL,UNIT=`).
+
+### 9.4 La STC muere o no se puede parar
+
+- Parada ordenada con E/S retenidas: `F ETAPESRV,FAIL,UNIT=ALL`, despues
+  `DEACTIVATE` y `P`.
+- Si ETAPESRV muere de todos modos (CANCEL, ABEND): `S ETAPESRV` y
+  `F ETAPESRV,ACTIVATE`.  La nueva STC reclama la anterior y libera los
+  trabajos que esperaban.  Una unidad que no puede probar queda aislada
+  (`ETAP307W`/`ETAP308I`, o `ETAP454W DEAD INSTANCE ABANDONED`): vuelve con
+  `F ETAPESRV,RECOVER,UNIT=dddd` (o todas con `RECOVER,UNIT=ALL`) cuando
+  z/OS la tenga libre (`ETAP450I`; `ETAP451E`: aun asignada, esperar o
+  cancelar el trabajo).  Con ETAPE activo vale tambien para una unidad
+  fuera de linea: el RECOVER la pone en linea (si el VARY no puede,
+  `ETAP602W` y la pone el siguiente ACTIVATE).  `ETAP308I` dice el paso
+  segun el estado: con ETAPE activo, RECOVER en linea; con ETAPE
+  inactivo, RECOVER y despues ACTIVATE.
+- La reclamacion deja el gancho de ETAPE en el
+  camino de la E/S hasta que la nueva STC instala el suyo: un trabajo que
+  aun tiene una unidad y hace E/S en ese momento termina con su error de
+  E/S, sin `IOS003A`.  Si el ACTIVATE falla despues de la reclamacion, el
+  gancho se queda (2.2): `F ETAPESRV,DEACTIVATE` sin unidades asignadas lo
+  quita, o el siguiente ACTIVATE lo sustituye.
+- Un trabajo que hace E/S en una unidad de ETAPE
+  con la STC muerta (o en la ventana de la reclamacion) recibe el error de
+  E/S de una unidad de cinta real y termina solo, como con un error
+  permanente: `IOS000I dddd,...,FEN` (3480), `...,EQC` (3490E) o
+  `...,IOE` (3590), y su error de OPEN/CLOSE o de escritura (por ejemplo
+  `IEC212I 414-08`); no espera hasta un CANCEL ni pide `IOS003A`.  El
+  volumen que escribia queda como cualquier escritura cortada (retenido).
+- **Una STC muerta y una version nueva.**  Lo que ETAPE deja en el camino
+  de la E/S cuando la STC muere (el punto anterior) solo lo reclama o lo
+  quita una version compatible con la que murio.  Una version que cambia
+  esa parte la rechaza: su ACTIVATE responde `ETAP297E OWNER RECLAIM
+  RETAINED` y `ETAP082E`, o `ETAP713E ANOTHER STARTIO HOOK`, y su
+  `F ETAPESRV,DEACTIVATE` sin ACTIVATE `ETAP084W NOT ACTIVE - IGNORED`.
+  Por eso, al actualizar (INSTALL.md, seccion 7, "Guardar la biblioteca
+  anterior") se guarda la biblioteca de carga anterior hasta que la nueva
+  haya hecho un DEACTIVATE normal; y si la STC murio, primero un ciclo con
+  la version que murio (`S`, `ACTIVATE`, `DEACTIVATE`, `P`; o su
+  `F ETAPESRV,DEACTIVATE` sin ACTIVATE, sin unidades asignadas) y despues
+  la nueva.  Mientras tanto ningun trabajo espera: la E/S de una unidad de
+  ETAPE asignada acaba con su error de E/S.  Sin la biblioteca anterior la
+  unica salida seria un IPL.
+- `ETAP550W UNIT dddd ONLINE BUT READY`: el VARY de ETAPE la dejo
+  preparada y sus montajes fallarian; `V dddd,OFFLINE` y el siguiente
+  ciclo la pone ONLINE no preparada.
+
+### 9.5 Un CANCEL dentro del OPEN, el CLOSE o el EOV (limitacion conocida)
+
+Un trabajo cancelado mientras su OPEN, CLOSE o EOV espera una E/S que
+ETAPE retiene (lo mas frecuente: un trabajo que espera su montaje) termina
+con normalidad (S222) y la unidad queda libre y se reutiliza.  Pero la
+peticion de esa E/S no se puede terminar sin riesgo: la recuperacion de
+OPEN/CLOSE/EOV de z/OS ya la ha dado por acabada, y a veces ya ha liberado
+su memoria, cuando ETAPE ve el fin de la tarea.  ETAPE no la toca y lo
+dice: `ETAP628W U=dddd RETAINED I/O NOT PURGED R=1`.
+
+Queda un resto pequeno en la memoria comun de z/OS por cada suceso: una
+celda de 136 bytes en la SQA (por debajo de la linea de 16 MB) y cuatro de
+1 KB en la ESQA; si el OPEN era de ADRDSSU (DFSMSdss), tambien una pagina
+fija del iniciador, una por pagina y no por suceso.  **No hace falta un
+IPL:** el resto pertenece al address space del iniciador y z/OS lo libera
+cuando ese address space termina (medido el 18-11 con la celda de la SQA).
+Si hay muchos `ETAP628W ... R=1` desde el ultimo IPL, se limpia parando y
+arrancando el iniciador en un momento sin trabajos:
+
+1. `$D I` y `D A,INIT`: el iniciador (JES2 dice su ASID en `$HASP892`).
+2. `$P Inn`: acaba el trabajo en curso y despues el address space del
+   iniciador (sale de `D A,INIT`).
+3. `$S Inn`: lo vuelve a arrancar.
+
+Un iniciador de WLM acaba solo cuando WLM lo retira; por la misma razon
+deberia liberar su resto entonces (no medido).
+
+### 9.6 Lo que no hay que hacer
+
+FORCE de ETAPESRV, VARY ONLINE a mano de sus unidades con la STC activa,
+o un IPL "para limpiar": no hacen falta y algunos dejan las unidades peor.
+
+### 9.7 Un DEACTIVATE o un ACTIVATE rechazados por lectores que no salen
+
+Cada E/S y cada OPEN, CLOSE o EOV de cinta se cuenta en las tablas de
+ETAPE mientras pasa por el (un "lector").  Si una de esas operaciones
+acaba con un error del sistema en mal sitio, su cuenta se queda puesta
+sin dueno.  ETAPE sigue sirviendo, pero:
+
+- `F ETAPESRV,DEACTIVATE` responde `ETAP299W OCE GATE READERS ACTIVE` y
+  `ETAP292W` una y otra vez, **sin ningun trabajo de cinta en marcha**;
+- tras una STC muerta, el ACTIVATE de la nueva responde `ETAP297E OWNER
+  RECLAIM RETAINED`; o un ACTIVATE responde `ETAP582E`, siempre;
+- `RECOVER,UNIT=dddd` de una unidad aislada responde `ETAP448E` sin que
+  nadie la use.
+
+No hace falta un IPL:
+
+1. Esperar a que ningun trabajo tenga una unidad de ETAPE (`D U,,ALLOC`);
+   si hay E/S retenidas, `FAIL,UNIT=ALL`.
+2. `F ETAPESRV,RECOVER,READERS`.  ETAPE comprueba por si mismo que nadie
+   usa sus unidades, cierra su entrada, mira cuatro segundos que nada se
+   mueve y entonces quita las cuentas sin dueno: `ETAP732W UNIT dddd
+   STRANDED LEASE RELEASED` por unidad y `ETAP733W STRANDED READERS
+   RELEASED: UNITS nnn GATE nnn, GATE READERS LEFT nnn`.  Con ETAPE
+   activo sus unidades salen de linea y vuelven (`ETAP512I`, `ETAP510I`);
+   vuelven todas, tambien una que ya estaba fuera de linea antes de la
+   orden.  Mientras tanto (cinco segundos o mas), la E/S que z/OS mande a
+   una unidad de ETAPE libre (un `DS P`, un VARY) va a la rutina de IBM,
+   como durante un DEACTIVATE.
+3. Si quedan (`LEFT` distinto de 000) con `ETAP735W TAPE UNIT dddd
+   ALLOCATED`: lo que queda podria ser de un trabajo que usa otra unidad
+   de cinta del sistema; repetir la orden cuando ninguna
+   unidad de cinta este asignada.  Con `ETAP736W`: el trabajo de esa
+   unidad fue cancelado en su CLOSE y ETAPE soltara lo suyo cuando su
+   iniciador acabe (9.5: `$P Inn` y `$S Inn`).
+4. Repetir lo que se rechazaba: el DEACTIVATE, el RECOVER,UNIT= o el
+   ACTIVATE (tras `ETAP297E`, otra vez `F ETAPESRV,ACTIVATE` en la STC
+   nueva: ahora reclama la anterior).
+   Si el DEACTIVATE dice ahora `ETAP300W`, queda el final pendiente de
+   una E/S: `C ETAPESRV`, `S ETAPESRV` y `ACTIVATE` (9.4).
+
+`ETAP731I NO STRANDED READER`: no habia ninguna cuenta puesta y la orden
+no hizo nada (ni cerro la entrada ni saco unidades de linea).  Un
+trabajo que tiene una unidad de ETAPE no es esto: la orden responde
+`ETAP515W` y `ETAP734E R=2`.  `ETAP734E ... R=n`: la orden no se hizo y
+nada cambio (seccion 5).  La orden no toca ningun
+trabajo ni ningun volumen.  Avisar a soporte con el log: una cuenta sin
+dueno es siempre el rastro de un error anterior.
+
+## 10. Mensajes
+
+`ETAPE_MESSAGES.md` es el catalogo completo (se genera de los fuentes).  El sufijo: `ETAPnnnI` informacion, `W` aviso, `E` error.
+
+Casi todos los mensajes llevan solo la ruta 11 (tambien `ETAP010I` y
+`ETAP082E`): la consola que deba verlos necesita la ruta 11.  Los que piden
+algo al operador sobre una unidad (por ejemplo `ETAP307W`, `ETAP553E`, `ETAP578E`) llevan ademas la 2.  `ETAP441I` sale en cada
+montaje; `ETAP071I`, `ETAP094I`, `ETAP097I`, `ETAP144I` y `ETAP158I`, solo
+con `DEBUG=YES` (seccion 2).
+
+### 10.1 Los mensajes de desmontaje que se acumulan (AMRF)
+
+Con unidades stand-alone o de una MTL, los mensajes de desmontaje de z/OS
+(`IEF234E` de la asignacion, `IEC502E` de OPEN/EOV) se quedan retenidos en
+la AMRF: en SDSF SR suben los EM (en una prueba, 5.957).  Causa: nada de
+z/OS los borra con ningun suceso de la unidad, tampoco con unidades reales
+(OPEN/EOV borra solo los de montaje, `IEF233A` e `IEC501A`; IOS, lo que
+registra en UCBWTOID); en una libreria automatica o virtual solo van al
+log.  ETAPE se comporta
+como el hardware que declara; quien los "contesta" en una sala real es el
+operador, y en ETAPE el operador es ETAPE, que no los reconoce.
+
+- **Borrarlos** (desde una consola que los reciba): `D R,E` para ver los
+  identificadores y `K C,E,id-id` en rangos de 1000 como mucho.  `K C,E`
+  borra solo los de accion eventual (descriptor 3): ni las WTOR (RM) ni los
+  inmediatos (IM).  Siguen en el SYSLOG.  No usar `K C,A`.
+- **Que no vuelvan** (la PARMLIB es de la instalacion): en MPFLSTxx
+  `IEF234E,RETAIN(NO)` e `IEC502E,RETAIN(NO)` y `SET MPF=xx`.  Vale para
+  todas las cintas del sistema.
+- **El arreglo exacto** (pendiente):
+  una salida de WTO de ETAPE que marque `CTXTRNRT` solo para las unidades de
+  ETAPE, o que pase el identificador del DOM a la STC para borrar el
+  mensaje cuando la descarga se ha hecho de verdad.  Pide un diseno propio.
+- Si la AMRF se llena: `IEA359E` (80 %), `IEA360A` (100 %: los eventuales
+  ya no se retienen) e `IEA362E`; las WTOR verdaderas se pierden entre
+  miles de lineas del panel SR.
+
+Para automatizar la consola, los que piden atencion del operador:
+
+- ACTIVATE rechazado: `ETAP082E`/`ETAP083E`, `ETAP565E` (version de z/OS
+  no admitida), `ETAP716E` (tipo de maquina distinto de 1090 con
+  `EMULATOR=YES`, 2.1), `ETAP529E`/`ETAP530E` (ETAPECFG), `ETAP104E`, `ETAP504E`,
+  `ETAP507E` y `ETAP571E` (recargar las salidas OCE: INSTALL.md, 7),
+  `ETAP713E` (otro producto cambio el vector de STARTIO),
+  `ETAP444E` (lo
+  cambio mientras ETAPE se instalaba; ETAPE no lo toca: repetir el
+  ACTIVATE cuando ese producto se haya ido), `ETAP582E` (los
+  lectores de STARTIO no salieron: repetir el ACTIVATE; si se repite,
+  `F ETAPESRV,RECOVER,READERS`, 9.7, y avisar a soporte).
+- Servidor: `ETAP013E` (sin conexion: otro ACTIVATE), `ETAP576E` (P y S),
+  `ETAP577W` (el cierre de la conexion no acabo), `ETAP310W`/`ETAP312E`
+  (lectura esperando o sin recuperar), `ETAP226E` (fallo de la
+  conexion en una escritura o en un posicionamiento: cada E/S siguiente
+  del volumen acaba con error y la unidad se retira al descargar).
+- Unidades: `ETAP515W`/`ETAP516W` (DEACTIVATE con unidades asignadas),
+  `ETAP307W`/`ETAP454W` (unidades aisladas), `ETAP355E` (lectura cercada:
+  `FAIL,UNIT=`; con `ETAP226E` no hace falta, la E/S siguiente acaba
+  sola con error), `ETAP550W` (unidad que sigue preparada).
+- `ETAP728E UNIT dddd CLOSE BSF NOT CONFIRMED - FILEEND FAILED`: el BSF
+  con que el CLOSE de un fichero de salida coloca la cinta acabo con
+  error; el CLOSE acaba con error (`ETAP073E` y el ABEND U0326 del
+  trabajo) en vez de esperar.  Si antes salio `ETAP355E` para esa unidad
+  (lectura cercada), el CLOSE acaba cuando la valla se va: tras el
+  `F ETAPESRV,FAIL,UNIT=dddd` que `ETAP355E` pide (si la valla aun tenia
+  una peticion, hacen falta dos) o el CANCEL del trabajo.  Tambien sale,
+  sin BSF, si la unidad ya no tiene cartucho: no hay nada que descargar.
+  La unidad sirve al trabajo siguiente; repetir el trabajo.
+- `ETAP729W UNIT dddd CLOSE BSF NOT CONFIRMED - UNLOAD GOES ON`: la
+  descarga de una unidad cuyo CLOSE no confirmo su BSF (un trabajo
+  cancelado en su CLOSE) sigue sin esa prueba, como en una unidad real:
+  la unidad queda libre sin ciclo.  Sin accion.
+- `ETAP622W ETAPE INACTIVE, ITS STARTIO HOOK STAYS R=n` (2.2): el
+  gancho de ETAPE sigue en el camino de la E/S sin ninguna instancia
+  activa; R=1 `F ETAPESRV,DEACTIVATE` lo quita (sin unidades asignadas),
+  R=2 el siguiente ACTIVATE reclama la instancia muerta, R=3 no se pudo
+  probar el vector de IBM o una unidad: un ACTIVATE lo sustituye.
+- `ETAP578E`: una peticion acabo con equipment check porque la tabla de
+  STARTIO de ETAPE no sirve (una vez por unidad mientras sea la misma
+  tabla); la unidad queda aislada (PH02).  `ETAP579E STARTIO TABLE INVALID
+  - RESTART ETAPESRV`: esa tabla no es valida: `C ETAPESRV`,
+  `S ETAPESRV` y `F ETAPESRV,ACTIVATE`; la sucesora la sustituye por una
+  nueva (`ETAP595W`), sin IPL, y las unidades quedan en PH02:
+  `RECOVER,UNIT=ALL`.
+- `ETAP599W nnn UNITS IN PH02 - F ETAPESRV,RECOVER,UNIT=ALL` (o, con ETAPE
+  inactivo, `RECOVER,UNIT=ALL, ACTIVATE`): con mas de 8 unidades en PH02,
+  un resumen en lugar de las tres lineas por unidad (`ETAP307W` y
+  `ETAP308I`); `STATUS` dice cuales.
+- `ETAP594W STARTIO SIOT COPY DIFFERS - ECT COPY USED` (DEACTIVATE o
+  STOP): la copia del vector de STARTIO de IBM que guarda la tabla de
+  ETAPE no coincide con la del ECT (algo escribio en la memoria comun de
+  ETAPE).  ETAPE puso la del ECT, la buena, y el sistema sigue sin IPL;
+  avisar a soporte con el log.
+- Trabajos cancelados en CLOSE: `ETAP583W` (cancelado o terminado con
+  error mientras esperaba el vaciado de su cinta) y `ETAP584W` (su espacio
+  de direcciones termino, un FORCE): ETAPE ya solto lo que el trabajo
+  tenia; nada que hacer.  `ETAP585W`: esa espera no se pudo proteger; si
+  el trabajo se cancelara justo entonces, avisar a soporte.
+- `ETAP592E UNIT dddd HELO REFUSED ST=n texto`: el servidor rechazo la
+  sesion de esa unidad (el texto es el suyo); en un ACTIVATE, antes de un
+  `ETAP013E`; despues, en las reconexiones, como mucho uno por minuto (un
+  `DEVICE IN USE`, estado 1, no se dice: se arregla solo).  Con
+  `SYSTEM IDENTITY REQUIRED`, `INVALID SYSTEM IDENTITY` o `UNKNOWN SYSTEM
+  nombre`, el servidor nombra sistemas y no acepta este: corregir
+  `SYSTEM=` (o la configuracion del servidor) y otro ACTIVATE.  Con
+  `CAPABILITY WORD REQUIRED`, la STC es de un nivel anterior al del
+  servidor: poner los dos al mismo nivel (`INSTALL.md`, 7).
+- Segunda direccion (3.2): `ETAP610I` la nombra al
+  conectar; `ETAP611W SERVER a.b.c.d:p UNREACHABLE - USING e.f.g.h:q`:
+  las conexiones nuevas van por la segunda linea (una vez; vuelven en el
+  siguiente ACTIVATE o con `SERVER,PRIMARY`): revisar la red de la
+  primera.  `ETAP612E SERVER a.b.c.d:p HAS ANOTHER STORE - REFUSED`: esa
+  direccion lleva a otro almacen (configuracion equivocada): corregir
+  `SERVERIP2` o el servidor; ninguna sesion se abre alli.  `ETAP613E
+  ... GIVES NO STORE ID - REFUSED`: con `SERVERIP2`, un servidor sin
+  identidad de almacen (actualizarlo).  `ETAP618E`: falta la otra clave
+  (ACTIVATE rechazado).  `ETAP614I`, `ETAP615W`, `ETAP616I`, `ETAP617I` y
+  `ETAP619W`: la orden `SERVER` (seccion 5).
+- `ETAP593W UNIT dddd MOUNT vvvvvv REFUSED ST=n motivo`: el servidor
+  rechazo ese montaje; un volumen pedido por su nombre acaba S413 (IEC145I
+  413-08) y un candidato scratch se cambia por otro.  El motivo es el del
+  servidor: `VOLUME OF ANOTHER SYSTEM` (el volumen es de otro sistema),
+  `IN USE BY SYSTEM nombre UNIT dddd` (una libreria
+  compartida: lo tiene otro sistema; lanzar el trabajo otra vez cuando lo
+  descargue), `INELIGIBLE DEVICE OR VOLUME` (no es de las librerias de esa
+  unidad), `REMOUNT LOOP: n REJECTIONS (NL LABEL?)` (z/OS rechazo ese
+  cartucho n veces seguidas y lo pedia otra vez: lo normal es un trabajo
+  con `LABEL=(,NL)`, que ETAPE no admite; corregir el JCL.  El servidor
+  rechaza a ese trabajo ese volumen en esa unidad durante `cooldown_s`, 30
+  segundos por omision; otro trabajo se sirve.  Si el trabajo no pedia NL,
+  los limites de la guarda en 6.1; `remount_loop` en 4.2), `REMOUNT LOOP:
+  n REJECTIONS BY Z/OS` (lo mismo con un volumen pedido con etiqueta SL:
+  z/OS lo leyo n veces seguidas sin aceptarlo; mirar los mensajes de z/OS
+  y de DFSMSrmm de antes del rechazo) y los demas.
+- `ETAP590W`: el final de una E/S de esa unidad (Post Status) no encontro
+  su recibo; ETAPE solto lo que tenia (la cesion de la unidad y el lector)
+  y la E/S acabo como siempre: nada que hacer, avisar a soporte.  Con
+  `TESTULDW=11` (solo laboratorio) sale una vez por ACTIVATE a proposito.
+- `ETAP742W MACHINE TYPE tttt - EMULATOR=NO: NOT SUPPORTED IN THE BETA,
+  AT YOUR OWN RISK`: ETAPE se activo en una maquina que no es de tipo
+  1090 porque ETAPECFG dice `EMULATOR=NO` (2.1 y 3.2).  Sale en cada
+  ACTIVATE, y en `STATUS` y `STATUS,DETAIL` (no en `STATUS,UNIT=`)
+  mientras ETAPE este activo.  Sin soporte en la beta: si no es
+  deliberado, quitar la linea con la STC parada (el ACTIVATE siguiente
+  vuelve a negarse con `ETAP716E`).
+- `ETAP731I`-`ETAP737E` y `ETAP741W`: la orden `RECOVER,READERS`
+  (seccion 5 y 9.7).
+  `ETAP732W` y `ETAP733W` dicen lo que quito; guardarlos para soporte.
+- Scratch: `ETAP553E` (RMM sin scratch para la libreria), `ETAP554E`
+  (candidato rechazado por RMM), `ETAP522E` (sin scratch stand-alone),
+  `ETAP564E` (la busqueda en RMM no acabo: el RC y la razon de EDGXCI,
+  tablas de IBM), `ETAP465W` (avisos de scratch sin enviar).
+- CSA: `ETAP573W` (mas de 1 MB de bloques de paso: planificar un
+  IPL; INSTALL.md, 2.1).
+
+## 11. Version del producto
+
+ETAPE se numera 0.MENOR.PARCHE (hoy **0.1.0**) y lo seguira siendo hasta
+su lanzamiento publico: los builds de desarrollo no cambian la version.
+Desde entonces el MENOR subira con cada hito que cambie el comportamiento
+y el PARCHE con cada arreglo; 1.0.0 llegara cuando el producto cumpla sus
+criterios de estabilidad.  Una sola
+fuente, el fichero `VERSION`: la STC la dice al
+arrancar (`ETAP001I ETAPE 0.1.0 STARTED`), en el ACTIVATE y el DEACTIVATE
+(`ETAP010I`, `ETAP011I`) y al acabar (`ETAP099I`); el servidor al arrancar
+(`"product"` en su linea de escucha) y la API en `GET /api/v1/status`
+(`product`), que la web muestra en el Resumen.  No es la version del
+protocolo ETP2 (`protocol`, 2), que es la del contrato entre z/OS y el
+servidor.

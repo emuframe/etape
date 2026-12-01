@@ -1,0 +1,2713 @@
+{
+  "$schema": "http://cyclonedx.org/schema/bom-1.5.schema.json",
+  "bomFormat": "CycloneDX",
+  "specVersion": "1.5",
+  "serialNumber": "urn:uuid:c0a80169-ec04-4183-820f-d0b4bc4a9395",
+  "version": 1,
+  "metadata": {
+    "timestamp": "2026-12-01T22:24:24.902Z",
+    "lifecycles": [
+      {
+        "phase": "build"
+      }
+    ],
+    "tools": [
+      {
+        "vendor": "npm",
+        "name": "cli",
+        "version": "11.20.0"
+      }
+    ],
+    "component": {
+      "bom-ref": "etape-web@0.1.0",
+      "type": "library",
+      "name": "web",
+      "version": "0.1.0",
+      "scope": "required",
+      "description": "ETAPE: web de administracion (disenos 74 y 76)",
+      "purl": "pkg:npm/etape-web@0.1.0",
+      "properties": [
+        {
+          "name": "cdx:npm:package:private",
+          "value": "true"
+        }
+      ],
+      "externalReferences": []
+    }
+  },
+  "components": [
+    {
+      "bom-ref": "@babel/runtime@8.0.8",
+      "type": "library",
+      "name": "@babel/runtime",
+      "version": "8.0.8",
+      "scope": "required",
+      "author": "The Babel Team (https://babel.dev/team)",
+      "description": "babel's modular runtime helpers",
+      "purl": "pkg:npm/%40babel/runtime@8.0.8",
+      "properties": [],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://registry.npmjs.org/@babel/runtime/-/runtime-8.0.8.tgz"
+        },
+        {
+          "type": "vcs",
+          "url": "https://github.com/babel/babel.git"
+        },
+        {
+          "type": "website",
+          "url": "https://babel.dev/docs/en/next/babel-runtime"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "744bbc9c6951aa3b09b2fbe2514a1231f7111e9c28982891957b1cda63df27bf7e7df4e90e6f89b5f52d4cccd4aea080a474270ac54f0f7813d594fc46005109"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "@carbon/colors@11.61.0",
+      "type": "library",
+      "name": "@carbon/colors",
+      "version": "11.61.0",
+      "scope": "required",
+      "description": "Colors for digital and software products using the Carbon Design System",
+      "purl": "pkg:npm/%40carbon/colors@11.61.0",
+      "properties": [],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://registry.npmjs.org/@carbon/colors/-/colors-11.61.0.tgz"
+        },
+        {
+          "type": "vcs",
+          "url": "https://github.com/carbon-design-system/carbon.git"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "a440ed6748cf1b28dbc5c9f3071142201d39a082526df4f613ecfd4d8fadc6a45f1e65def900840c3e1f40f685931abad13a09eca59f09bfd28e7845e7f6aaf0"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "@carbon/feature-flags@1.11.0",
+      "type": "library",
+      "name": "@carbon/feature-flags",
+      "version": "1.11.0",
+      "scope": "required",
+      "description": "Build with feature flags in Carbon",
+      "purl": "pkg:npm/%40carbon/feature-flags@1.11.0",
+      "properties": [],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://registry.npmjs.org/@carbon/feature-flags/-/feature-flags-1.11.0.tgz"
+        },
+        {
+          "type": "vcs",
+          "url": "https://github.com/carbon-design-system/carbon.git"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "1cdf1bcc8c0fb9b1b9df14a53991857028212f7ceca63fcbcc0f8b39f9282f0a5a81822966c39d769bea982a4e87724eba635be42c6af6a9a324bf7212255834"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "@carbon/grid@11.65.0",
+      "type": "library",
+      "name": "@carbon/grid",
+      "version": "11.65.0",
+      "scope": "required",
+      "description": "Grid for digital and software products using the Carbon Design System",
+      "purl": "pkg:npm/%40carbon/grid@11.65.0",
+      "properties": [],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://registry.npmjs.org/@carbon/grid/-/grid-11.65.0.tgz"
+        },
+        {
+          "type": "vcs",
+          "url": "https://github.com/carbon-design-system/carbon.git"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "cee1ecf680d877f80c6503ca5746bf3cd2572bf89a6269cc16a73081b9b8cd82773270f79168092a8a854923c6ba4b3cc4aae0ef6d9ec45616e320ddc089880d"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "@carbon/icon-helpers@10.84.0",
+      "type": "library",
+      "name": "@carbon/icon-helpers",
+      "version": "10.84.0",
+      "scope": "required",
+      "description": "Helpers used alongside icons for digital and software products using the Carbon Design System",
+      "purl": "pkg:npm/%40carbon/icon-helpers@10.84.0",
+      "properties": [],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://registry.npmjs.org/@carbon/icon-helpers/-/icon-helpers-10.84.0.tgz"
+        },
+        {
+          "type": "vcs",
+          "url": "https://github.com/carbon-design-system/carbon.git"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "1be2d5478db9ebc09b96e073bbbb95f99326239b53da88e758299180307c677c4a96cd43e4353a7d01f2880835d098cba3ecc11948a1e9e115482aaaf685e413"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "@carbon/icons-react@11.91.0",
+      "type": "library",
+      "name": "@carbon/icons-react",
+      "version": "11.91.0",
+      "scope": "required",
+      "description": "React components for icons in digital and software products using the Carbon Design System",
+      "purl": "pkg:npm/%40carbon/icons-react@11.91.0",
+      "properties": [],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://registry.npmjs.org/@carbon/icons-react/-/icons-react-11.91.0.tgz"
+        },
+        {
+          "type": "vcs",
+          "url": "https://github.com/carbon-design-system/carbon.git"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "91a6147b5ad00a6609b305c19e25c32699c2a3bb7b205d2e70a7740669783b7a3239dcca98d1d809a01b69896afb7fd5cd432cb5cee595f11b3f23ec00a9ed56"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "@carbon/layout@11.62.0",
+      "type": "library",
+      "name": "@carbon/layout",
+      "version": "11.62.0",
+      "scope": "required",
+      "description": "Layout helpers for digital and software products using the Carbon Design System",
+      "purl": "pkg:npm/%40carbon/layout@11.62.0",
+      "properties": [],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://registry.npmjs.org/@carbon/layout/-/layout-11.62.0.tgz"
+        },
+        {
+          "type": "vcs",
+          "url": "https://github.com/carbon-design-system/carbon.git"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "3015e3c41918f4335b7439923e13c5e6dfab05425f7f193f8652e54dac17f74d57f3804504a56d6c2632fd47c5979232b4237c9975ee09d389deb3ce130117d5"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "@carbon/motion@11.55.0",
+      "type": "library",
+      "name": "@carbon/motion",
+      "version": "11.55.0",
+      "scope": "required",
+      "description": "Motion helpers for digital and software products using the Carbon Design System",
+      "purl": "pkg:npm/%40carbon/motion@11.55.0",
+      "properties": [],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://registry.npmjs.org/@carbon/motion/-/motion-11.55.0.tgz"
+        },
+        {
+          "type": "vcs",
+          "url": "https://github.com/carbon-design-system/carbon.git"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "8c18cb6a09be0ef14f715a59518b92fa5637164656a2503af5aa4a7be3a1f04cee966dd0d4340c906f4acbe54e6b4ae9b601539da7cfe8beb2f2f999dcb25ae6"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "@carbon/react@1.119.0",
+      "type": "library",
+      "name": "@carbon/react",
+      "version": "1.119.0",
+      "scope": "required",
+      "description": "React components for the Carbon Design System",
+      "purl": "pkg:npm/%40carbon/react@1.119.0",
+      "properties": [],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://registry.npmjs.org/@carbon/react/-/react-1.119.0.tgz"
+        },
+        {
+          "type": "vcs",
+          "url": "https://github.com/carbon-design-system/carbon.git"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "9c492ff4ed4a7dfd658a87b6c8fc0c0a91e797eeccffc8cd4e7b447f0dda9585dc10a3ae191ec0b7c055eddeeae85b2807f949874504fe4adda8d2d436fbd03b"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "@carbon/styles@1.118.0",
+      "type": "library",
+      "name": "@carbon/styles",
+      "version": "1.118.0",
+      "scope": "required",
+      "description": "Styles for the Carbon Design System",
+      "purl": "pkg:npm/%40carbon/styles@1.118.0",
+      "properties": [],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://registry.npmjs.org/@carbon/styles/-/styles-1.118.0.tgz"
+        },
+        {
+          "type": "vcs",
+          "url": "https://github.com/carbon-design-system/carbon.git"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "fdae4592d456900b6b5a658c3cef6da5cf86297f7575cb5d29714bfe9934d81260e3b359c61182c050494c319e2efb8466796461a3799d4257062eaf8f8a0a8d"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "@carbon/themes@11.84.0",
+      "type": "library",
+      "name": "@carbon/themes",
+      "version": "11.84.0",
+      "scope": "required",
+      "description": "Themes for applying color in the Carbon Design System",
+      "purl": "pkg:npm/%40carbon/themes@11.84.0",
+      "properties": [],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://registry.npmjs.org/@carbon/themes/-/themes-11.84.0.tgz"
+        },
+        {
+          "type": "vcs",
+          "url": "https://github.com/carbon-design-system/carbon.git"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "49023666aedb442f7e54e23ac0fa6822dfa4da7bb3ab8ee8afbebbe3d87cc594e48c861530f2948783ad518234f9564adcae1a6de1c2b947b1412aa801be781a"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "@carbon/type@11.70.0",
+      "type": "library",
+      "name": "@carbon/type",
+      "version": "11.70.0",
+      "scope": "required",
+      "description": "Typography for digital and software products using the Carbon Design System",
+      "purl": "pkg:npm/%40carbon/type@11.70.0",
+      "properties": [],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://registry.npmjs.org/@carbon/type/-/type-11.70.0.tgz"
+        },
+        {
+          "type": "vcs",
+          "url": "https://github.com/carbon-design-system/carbon.git"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "726c70c219550fff0bfc9ea4d4de3f53a02136576ba4bca7090e3e67bc127863ba2a2d3013521ccf36bc3c03dad9e328230edfaf3935abc8ebc27234cc705fb7"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "@carbon/utilities@0.28.0",
+      "type": "library",
+      "name": "@carbon/utilities",
+      "version": "0.28.0",
+      "scope": "required",
+      "description": "Utilities and helpers to drive consistency across software products using the Carbon Design System",
+      "purl": "pkg:npm/%40carbon/utilities@0.28.0",
+      "properties": [],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://registry.npmjs.org/@carbon/utilities/-/utilities-0.28.0.tgz"
+        },
+        {
+          "type": "vcs",
+          "url": "https://github.com/carbon-design-system/carbon.git"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "236e0a374e8f2cd011d6419a8b1c15ab7789d019200be286578c13d6834d0243f9d7deda2233e5519ad82ef84b3845cb047d012f1edc52016bf2945ac245d873"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "@floating-ui/core@1.8.0",
+      "type": "library",
+      "name": "@floating-ui/core",
+      "version": "1.8.0",
+      "scope": "required",
+      "author": "atomiks",
+      "description": "Positioning library for floating elements: tooltips, popovers, dropdowns, and more",
+      "purl": "pkg:npm/%40floating-ui/core@1.8.0",
+      "properties": [],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://registry.npmjs.org/@floating-ui/core/-/core-1.8.0.tgz"
+        },
+        {
+          "type": "vcs",
+          "url": "https://github.com/floating-ui/floating-ui.git"
+        },
+        {
+          "type": "website",
+          "url": "https://floating-ui.com"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "d02219e62b69b3ff31ec11bc744221b39dc1bc2507d8f0a8a20b5a930453badf80ae6e7cb09a2827402e6612f0d87258211e5c30b34f0524bbdbcb0f868da485"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "@floating-ui/dom@1.8.0",
+      "type": "library",
+      "name": "@floating-ui/dom",
+      "version": "1.8.0",
+      "scope": "required",
+      "author": "atomiks",
+      "description": "Floating UI for the web",
+      "purl": "pkg:npm/%40floating-ui/dom@1.8.0",
+      "properties": [],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://registry.npmjs.org/@floating-ui/dom/-/dom-1.8.0.tgz"
+        },
+        {
+          "type": "vcs",
+          "url": "https://github.com/floating-ui/floating-ui.git"
+        },
+        {
+          "type": "website",
+          "url": "https://floating-ui.com"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "c974abcde1d905365a74b3a57f28429091cd78b2671d19d1227c1d678d0bed989a02dac1c28625b03ad7defe7307552d93b08b7f370e5675555a85c4932ec27a"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "@floating-ui/react@0.27.20",
+      "type": "library",
+      "name": "@floating-ui/react",
+      "version": "0.27.20",
+      "scope": "required",
+      "author": "atomiks",
+      "description": "Floating UI for React",
+      "purl": "pkg:npm/%40floating-ui/react@0.27.20",
+      "properties": [],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://registry.npmjs.org/@floating-ui/react/-/react-0.27.20.tgz"
+        },
+        {
+          "type": "vcs",
+          "url": "https://github.com/floating-ui/floating-ui.git"
+        },
+        {
+          "type": "website",
+          "url": "https://floating-ui.com/docs/react"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "08ca8ccbb39a5e5f56d1eab5532ecbee2d98fda9cfbc798598449dd82130d2de58bd985c5427a8e0c05ebc09acc119655fb63674489d038a3318fba72d24d0a7"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "@floating-ui/react-dom@2.1.9",
+      "type": "library",
+      "name": "@floating-ui/react-dom",
+      "version": "2.1.9",
+      "scope": "required",
+      "author": "atomiks",
+      "description": "Floating UI for React DOM",
+      "purl": "pkg:npm/%40floating-ui/react-dom@2.1.9",
+      "properties": [],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://registry.npmjs.org/@floating-ui/react-dom/-/react-dom-2.1.9.tgz"
+        },
+        {
+          "type": "vcs",
+          "url": "https://github.com/floating-ui/floating-ui.git"
+        },
+        {
+          "type": "website",
+          "url": "https://floating-ui.com/docs/react-dom"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "2438c41460a9226c43080ec924abe203433df91b6625d8f49bf35553920c8012be026668b80410efffb618b1f41975d8d18330f685cf07c84a75b3d883940b62"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "@floating-ui/utils@0.2.12",
+      "type": "library",
+      "name": "@floating-ui/utils",
+      "version": "0.2.12",
+      "scope": "required",
+      "author": "atomiks",
+      "description": "Utilities for Floating UI",
+      "purl": "pkg:npm/%40floating-ui/utils@0.2.12",
+      "properties": [],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://registry.npmjs.org/@floating-ui/utils/-/utils-0.2.12.tgz"
+        },
+        {
+          "type": "vcs",
+          "url": "https://github.com/floating-ui/floating-ui.git"
+        },
+        {
+          "type": "website",
+          "url": "https://floating-ui.com"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "1e90a8f2d996ccb55a779b36775f44840cf9ceaaeb43ab3af6a77a9a83cc42f90eb92c034f562045f59256e7387a79eaae0bf7387a6988e18c43ba02d77c88c3"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "@ibm/plex@6.4.1",
+      "type": "library",
+      "name": "@ibm/plex",
+      "version": "6.4.1",
+      "scope": "required",
+      "description": "The package of IBM’s typeface, IBM Plex",
+      "purl": "pkg:npm/%40ibm/plex@6.4.1",
+      "properties": [],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://registry.npmjs.org/@ibm/plex/-/plex-6.4.1.tgz"
+        },
+        {
+          "type": "issue-tracker",
+          "url": "https://github.com/ibm/plex/issues"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "7e7b22a50cb01eddf35afb2797260a32291c548ec4d9f130a623e720716a95b0725d57d07c034001e264d4857898d9f1869a542039615344f3c18c0bfbe467da"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "id": "OFL-1.1"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "@ibm/plex-mono@2.5.0",
+      "type": "library",
+      "name": "@ibm/plex-mono",
+      "version": "2.5.0",
+      "scope": "required",
+      "description": "The package of IBM’s typeface, IBM Plex Mono",
+      "purl": "pkg:npm/%40ibm/plex-mono@2.5.0",
+      "properties": [],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://registry.npmjs.org/@ibm/plex-mono/-/plex-mono-2.5.0.tgz"
+        },
+        {
+          "type": "issue-tracker",
+          "url": "https://github.com/ibm/plex/issues"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "49304920fc4fa263983e604c3bbcf94ca3c9528b4017dbb780052e993a9583082b00ef8ae0544d87432586ca098ca8492ac31b049475d3f6e4e229e48ffc1cd7"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "id": "OFL-1.1"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "@ibm/plex-sans@1.1.0",
+      "type": "library",
+      "name": "@ibm/plex-sans",
+      "version": "1.1.0",
+      "scope": "required",
+      "description": "The package of IBM’s typeface, IBM Plex Sans",
+      "purl": "pkg:npm/%40ibm/plex-sans@1.1.0",
+      "properties": [],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://registry.npmjs.org/@ibm/plex-sans/-/plex-sans-1.1.0.tgz"
+        },
+        {
+          "type": "issue-tracker",
+          "url": "https://github.com/ibm/plex/issues"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "58f82f3ba61f8f6c3961b87202bd6dbfde51533e0b44996a37e0a662f06095a6d7b5eb9f3f50f513d04004c75ef9920a7516c5243a0a179790cdf8699db81971"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "id": "OFL-1.1"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "@ibm/plex-sans-arabic@1.1.0",
+      "type": "library",
+      "name": "@ibm/plex-sans-arabic",
+      "version": "1.1.0",
+      "scope": "required",
+      "description": "The package of IBM’s typeface, IBM Plex Sans Arabic",
+      "purl": "pkg:npm/%40ibm/plex-sans-arabic@1.1.0",
+      "properties": [],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://registry.npmjs.org/@ibm/plex-sans-arabic/-/plex-sans-arabic-1.1.0.tgz"
+        },
+        {
+          "type": "issue-tracker",
+          "url": "https://github.com/ibm/plex/issues"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "bbcc084bab332c0385be5063085666b69288a9b86e22e9e21b637427eb22a3cbd5e88347e7c84fd2dd10358ad297d499b42bf61706f8a101ae649637909e3e40"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "id": "OFL-1.1"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "@ibm/plex-sans-devanagari@1.1.0",
+      "type": "library",
+      "name": "@ibm/plex-sans-devanagari",
+      "version": "1.1.0",
+      "scope": "required",
+      "description": "The package of IBM’s typeface, IBM Plex Sans Devanagari",
+      "purl": "pkg:npm/%40ibm/plex-sans-devanagari@1.1.0",
+      "properties": [],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://registry.npmjs.org/@ibm/plex-sans-devanagari/-/plex-sans-devanagari-1.1.0.tgz"
+        },
+        {
+          "type": "issue-tracker",
+          "url": "https://github.com/ibm/plex/issues"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "215355f4dc57643cdc19945aa3fc63fa4885c2474b91cc39bcd88ac18f30133ce4a630295c99cf849d1aee620a34087ca0869d4c817af3e886b7344a2b79d701"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "id": "OFL-1.1"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "@ibm/plex-sans-hebrew@1.1.0",
+      "type": "library",
+      "name": "@ibm/plex-sans-hebrew",
+      "version": "1.1.0",
+      "scope": "required",
+      "description": "The package of IBM’s typeface, IBM Plex Sans Hebrew",
+      "purl": "pkg:npm/%40ibm/plex-sans-hebrew@1.1.0",
+      "properties": [],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://registry.npmjs.org/@ibm/plex-sans-hebrew/-/plex-sans-hebrew-1.1.0.tgz"
+        },
+        {
+          "type": "issue-tracker",
+          "url": "https://github.com/ibm/plex/issues"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "8a2c74acba540f413c744f2afbfb7707bbb5a2bee1ea0133a32e932bd3703f8d40377d56139e5fd9c1704005e89810f0af43b373db07632f7b36eb44ba4657cd"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "id": "OFL-1.1"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "@ibm/plex-sans-thai@1.1.0",
+      "type": "library",
+      "name": "@ibm/plex-sans-thai",
+      "version": "1.1.0",
+      "scope": "required",
+      "description": "The package of IBM’s typeface, IBM Plex Sans Thai",
+      "purl": "pkg:npm/%40ibm/plex-sans-thai@1.1.0",
+      "properties": [],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://registry.npmjs.org/@ibm/plex-sans-thai/-/plex-sans-thai-1.1.0.tgz"
+        },
+        {
+          "type": "issue-tracker",
+          "url": "https://github.com/ibm/plex/issues"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "be4ec8ae374eebd784125269141a690a16bfc2f538f0317256e0dec1c7c87f92fa675d6cd2f6d1380342bca8a954f454cf52c4e2ba27f0aa22b5619c9770257c"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "id": "OFL-1.1"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "@ibm/plex-sans-thai-looped@1.1.0",
+      "type": "library",
+      "name": "@ibm/plex-sans-thai-looped",
+      "version": "1.1.0",
+      "scope": "required",
+      "description": "The package of IBM’s typeface, IBM Plex Sans Thai Looped",
+      "purl": "pkg:npm/%40ibm/plex-sans-thai-looped@1.1.0",
+      "properties": [],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://registry.npmjs.org/@ibm/plex-sans-thai-looped/-/plex-sans-thai-looped-1.1.0.tgz"
+        },
+        {
+          "type": "issue-tracker",
+          "url": "https://github.com/ibm/plex/issues"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "f736c31b39adb1c1e00514c5f3ccb7ffddb3431ea598a8f3e59c6181c9638a5c0ea63d3c040cad0dcde6cd497d5c6521f8398e325d10975964e9e72c118620db"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "id": "OFL-1.1"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "@ibm/plex-serif@2.0.0",
+      "type": "library",
+      "name": "@ibm/plex-serif",
+      "version": "2.0.0",
+      "scope": "required",
+      "description": "The package of IBM’s typeface, IBM Plex Serif",
+      "purl": "pkg:npm/%40ibm/plex-serif@2.0.0",
+      "properties": [],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://registry.npmjs.org/@ibm/plex-serif/-/plex-serif-2.0.0.tgz"
+        },
+        {
+          "type": "issue-tracker",
+          "url": "https://github.com/ibm/plex/issues"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "c55bbd26c0b5f2d068405d8ce9fa1fa6c5ab1e3e5af78b1ac653996d8997a02d04dd47e3812d499626e0ae76942639e42e51320a93202363dd8640f18a3c3480"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "id": "OFL-1.1"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "@ibm/telemetry-js@1.12.0",
+      "type": "library",
+      "name": "@ibm/telemetry-js",
+      "version": "1.12.0",
+      "scope": "required",
+      "author": "IBM",
+      "description": "JavaScript telemetry tooling for open/inner source projects",
+      "purl": "pkg:npm/%40ibm/telemetry-js@1.12.0",
+      "properties": [],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://registry.npmjs.org/@ibm/telemetry-js/-/telemetry-js-1.12.0.tgz"
+        },
+        {
+          "type": "vcs",
+          "url": "git+ssh://git@github.com/ibm-telemetry/telemetry-js.git"
+        },
+        {
+          "type": "website",
+          "url": "https://github.com/ibm-telemetry/telemetry-js#readme"
+        },
+        {
+          "type": "issue-tracker",
+          "url": "https://github.com/ibm-telemetry/telemetry-js/issues"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "b4d82693693c9683434e73c89e5bbbc8c3fd60e0abf543304a75cded2084b06215f311df4dac215e50e7a753d5d0b6effb61a82d02928244a19497863e2e234e"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "@internationalized/number@3.6.9",
+      "type": "library",
+      "name": "@internationalized/number",
+      "version": "3.6.9",
+      "scope": "required",
+      "description": "Internationalized number formatting and parsing utilities",
+      "purl": "pkg:npm/%40internationalized/number@3.6.9",
+      "properties": [],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://registry.npmjs.org/@internationalized/number/-/number-3.6.9.tgz"
+        },
+        {
+          "type": "vcs",
+          "url": "https://github.com/adobe/react-spectrum"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "1a05b2d9c68effe855f6c4ffa024d6187bdb8e624c3d3f64917ce82912e7904abb69d821851ed4a6b86f63db17aca7eba7735c0df845e904075d1d4a7d06c1f2"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "@swc/helpers@0.5.23",
+      "type": "library",
+      "name": "@swc/helpers",
+      "version": "0.5.23",
+      "scope": "required",
+      "author": "강동윤 <kdy1997.dev@gmail.com>",
+      "description": "External helpers for the swc project.",
+      "purl": "pkg:npm/%40swc/helpers@0.5.23",
+      "properties": [],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://registry.npmjs.org/@swc/helpers/-/helpers-0.5.23.tgz"
+        },
+        {
+          "type": "vcs",
+          "url": "git+https://github.com/swc-project/swc.git"
+        },
+        {
+          "type": "website",
+          "url": "https://swc.rs"
+        },
+        {
+          "type": "issue-tracker",
+          "url": "https://github.com/swc-project/swc/issues"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "e654ac30e4d751178f8250dfbee01052a9067a4f47836924b0e61acb69b4f9747ef9bd8d5982ffe2c5b2baf54122cf282a725ac64762f7085a2ffb2a375dda7f"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "classnames@2.5.1",
+      "type": "library",
+      "name": "classnames",
+      "version": "2.5.1",
+      "scope": "required",
+      "author": "Jed Watson",
+      "description": "A simple utility for conditionally joining classNames together",
+      "purl": "pkg:npm/classnames@2.5.1",
+      "properties": [],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://registry.npmjs.org/classnames/-/classnames-2.5.1.tgz"
+        },
+        {
+          "type": "vcs",
+          "url": "git+https://github.com/JedWatson/classnames.git"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "b1a1d83b384842ceb0cb6b15c5333a6d40ec40ee05e7457d450db6a81a447425be23efd69a47b61ce97a952e9d4e97715616fcf3f23af87b3ee37f1cde57d4a3"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "color@4.2.3",
+      "type": "library",
+      "name": "color",
+      "version": "4.2.3",
+      "scope": "required",
+      "description": "Color conversion and manipulation with CSS string support",
+      "purl": "pkg:npm/color@4.2.3",
+      "properties": [],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://registry.npmjs.org/color/-/color-4.2.3.tgz"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "d6b5deb94522186af2921f8278176ee487bb389c229c28106346dcec6091c72e71547cbe9a86aa9292ff8ea42ad0cb5039e61caea133e1a6dce5fd0ab54ed6e0"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "color-convert@2.0.1",
+      "type": "library",
+      "name": "color-convert",
+      "version": "2.0.1",
+      "scope": "required",
+      "author": "Heather Arthur <fayearthur@gmail.com>",
+      "description": "Plain color conversion functions",
+      "purl": "pkg:npm/color-convert@2.0.1",
+      "properties": [],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://registry.npmjs.org/color-convert/-/color-convert-2.0.1.tgz"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "4511023ec8fb8aeff16f9a0a61cb051d2a6914d9ec8ffe763954d129be333f9a275f0545df3566993a0d70e7c60be0910e97cafd4e7ce1f320dfc64709a12529"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "color-name@1.1.4",
+      "type": "library",
+      "name": "color-name",
+      "version": "1.1.4",
+      "scope": "required",
+      "author": "DY <dfcreative@gmail.com>",
+      "description": "A list of color names and its values",
+      "purl": "pkg:npm/color-name@1.1.4",
+      "properties": [],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://registry.npmjs.org/color-name/-/color-name-1.1.4.tgz"
+        },
+        {
+          "type": "vcs",
+          "url": "git@github.com:colorjs/color-name.git"
+        },
+        {
+          "type": "website",
+          "url": "https://github.com/colorjs/color-name"
+        },
+        {
+          "type": "issue-tracker",
+          "url": "https://github.com/colorjs/color-name/issues"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "74ecbedc0b96ddadb035b64722e319a537208c6b8b53fb812ffb9b71917d3976c3a3c7dfe0ef32569e417f479f4bcb84a18a39ab8171edd63d3a04065e002c40"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "color-string@1.9.1",
+      "type": "library",
+      "name": "color-string",
+      "version": "1.9.1",
+      "scope": "required",
+      "author": "Heather Arthur <fayearthur@gmail.com>",
+      "description": "Parser and generator for CSS color strings",
+      "purl": "pkg:npm/color-string@1.9.1",
+      "properties": [],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://registry.npmjs.org/color-string/-/color-string-1.9.1.tgz"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "b21ad56b0405a239d9bfac4ce346a7c780a4a033fe7d9b30fd97ab10cb16fe9cb3b116c4969b0bfc30555bbab7131c70bac74d5c8de55e9ba1119933b3ca7912"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "compute-scroll-into-view@3.1.1",
+      "type": "library",
+      "name": "compute-scroll-into-view",
+      "version": "3.1.1",
+      "scope": "required",
+      "author": "Cody Olsen",
+      "description": "The engine that powers scroll-into-view-if-needed",
+      "purl": "pkg:npm/compute-scroll-into-view@3.1.1",
+      "properties": [],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://registry.npmjs.org/compute-scroll-into-view/-/compute-scroll-into-view-3.1.1.tgz"
+        },
+        {
+          "type": "vcs",
+          "url": "git+https://github.com/scroll-into-view/compute-scroll-into-view.git"
+        },
+        {
+          "type": "website",
+          "url": "https://scroll-into-view.dev"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "55186e1ce2e82983b2e146e294b6d4cdb620f775cb8efd8f9dc242e7412e4d63c0de06a36b552306c50ffc3ffdfe3b95def405afa5c11339fd282007754bce1f"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "copy-to-clipboard@4.0.2",
+      "type": "library",
+      "name": "copy-to-clipboard",
+      "version": "4.0.2",
+      "scope": "required",
+      "author": "sudodoki <smd.deluzion@gmail.com>",
+      "description": "Copy stuff into clipboard using JS with fallbacks",
+      "purl": "pkg:npm/copy-to-clipboard@4.0.2",
+      "properties": [],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://registry.npmjs.org/copy-to-clipboard/-/copy-to-clipboard-4.0.2.tgz"
+        },
+        {
+          "type": "vcs",
+          "url": "git+https://github.com/sudodoki/copy-to-clipboard.git"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "8249527edec8ba1ae264a1caa6ea00d5fa4948b3cd82f50c58ca390659f30099b4ccd2a7ce7a12bf6dc88ed36a725c7c78a8ba65c76f145cd810447ff94d4ba1"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "downshift@9.4.0",
+      "type": "library",
+      "name": "downshift",
+      "version": "9.4.0",
+      "scope": "required",
+      "author": "Kent C. Dodds <kent@doddsfamily.us> (http://kentcdodds.com/)",
+      "description": "🏎 A set of primitives to build simple, flexible, WAI-ARIA compliant React autocomplete, combobox or select dropdown components.",
+      "purl": "pkg:npm/downshift@9.4.0",
+      "properties": [],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://registry.npmjs.org/downshift/-/downshift-9.4.0.tgz"
+        },
+        {
+          "type": "vcs",
+          "url": "https://github.com/downshift-js/downshift.git"
+        },
+        {
+          "type": "website",
+          "url": "https://downshift-js.com"
+        },
+        {
+          "type": "issue-tracker",
+          "url": "https://github.com/downshift-js/downshift/issues"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "c88c32cd1633c9c2b031986f39a86c9f806646be057e2d09ca67563ad4c3851f8b1831170991d37308146cd042fe864b4fa62b478ea2c097bf06b4144b90a541"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "@babel/runtime@7.29.10",
+      "type": "library",
+      "name": "@babel/runtime",
+      "version": "7.29.10",
+      "scope": "required",
+      "author": "The Babel Team (https://babel.dev/team)",
+      "description": "babel's modular runtime helpers",
+      "purl": "pkg:npm/%40babel/runtime@7.29.10",
+      "properties": [],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://registry.npmjs.org/@babel/runtime/-/runtime-7.29.10.tgz"
+        },
+        {
+          "type": "vcs",
+          "url": "https://github.com/babel/babel.git"
+        },
+        {
+          "type": "website",
+          "url": "https://babel.dev/docs/en/next/babel-runtime"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "369ba04f36ca806acd7b8e548b7d9c37cbc214533156d3fff6bb5fc2fd273f91510c08ef601c4970b569600f66af58f13fa727213ef1f4b533b834db59860d44"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "react-is@18.3.1",
+      "type": "library",
+      "name": "react-is",
+      "version": "18.3.1",
+      "scope": "required",
+      "description": "Brand checking of React Elements.",
+      "purl": "pkg:npm/react-is@18.3.1",
+      "properties": [],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://registry.npmjs.org/react-is/-/react-is-18.3.1.tgz"
+        },
+        {
+          "type": "vcs",
+          "url": "https://github.com/facebook/react.git"
+        },
+        {
+          "type": "website",
+          "url": "https://reactjs.org/"
+        },
+        {
+          "type": "issue-tracker",
+          "url": "https://github.com/facebook/react/issues"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "fcb2cc5726acd258e302da1888fa9888bf15597cd451d4e1ae6539fa7db40d9bfe6be0a54687af533c3927153e21e879fdcf3bcada13055f46d4588a7cd25d9a"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "es-toolkit@1.53.0",
+      "type": "library",
+      "name": "es-toolkit",
+      "version": "1.53.0",
+      "scope": "required",
+      "description": "A state-of-the-art, high-performance JavaScript utility library with a small bundle size and strong type annotations.",
+      "purl": "pkg:npm/es-toolkit@1.53.0",
+      "properties": [],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://registry.npmjs.org/es-toolkit/-/es-toolkit-1.53.0.tgz"
+        },
+        {
+          "type": "vcs",
+          "url": "https://github.com/toss/es-toolkit.git"
+        },
+        {
+          "type": "website",
+          "url": "https://es-toolkit.dev"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "dfe0185e9f5f989fd484704c623dbf53e45a528b8c0fdd12ce822dc83381d996bb5ba741edf400a451a764f976305e8af3f4efd64a21d49ca2ad2c7f923bba3f"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "flatpickr@4.6.13",
+      "type": "library",
+      "name": "flatpickr",
+      "version": "4.6.13",
+      "scope": "required",
+      "author": "Gregory <gregory.mkv@gmail.com>",
+      "description": "A lightweight, powerful javascript datetime picker",
+      "purl": "pkg:npm/flatpickr@4.6.13",
+      "properties": [],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://registry.npmjs.org/flatpickr/-/flatpickr-4.6.13.tgz"
+        },
+        {
+          "type": "vcs",
+          "url": "git+https://github.com/chmln/flatpickr.git"
+        },
+        {
+          "type": "website",
+          "url": "https://flatpickr.js.org"
+        },
+        {
+          "type": "issue-tracker",
+          "url": "https://github.com/chmln/flatpickr/issues"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "f7b3cc1bf6b2c2862907822f6ef5098b44508bcbde6abbd4d28a2fd565b79345993c132b4d056a7a4497e428d21bf3384378ba03fd052970bb4720280145123f"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "framer-motion@13.5.1",
+      "type": "library",
+      "name": "framer-motion",
+      "version": "13.5.1",
+      "scope": "required",
+      "author": "Matt Perry",
+      "description": "A simple and powerful JavaScript animation library",
+      "purl": "pkg:npm/framer-motion@13.5.1",
+      "properties": [],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://registry.npmjs.org/framer-motion/-/framer-motion-13.5.1.tgz"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "1de58e69e1c3de4c9348810c4fafa7c3b7c19f8b1a21fc7169b6720084dbc9c025e31af5933189288bc6b7f3968214a5bc803da939d9d734c67a51c07ba4bc0c"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "invariant@2.2.4",
+      "type": "library",
+      "name": "invariant",
+      "version": "2.2.4",
+      "scope": "required",
+      "author": "Andres Suarez <zertosh@gmail.com>",
+      "description": "invariant",
+      "purl": "pkg:npm/invariant@2.2.4",
+      "properties": [],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://registry.npmjs.org/invariant/-/invariant-2.2.4.tgz"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "a6125f41506e689339ada3a926349f9220fa0696c213836cfff2da5e5eb0198b54058f379d64ba45ff6d5e6d9ef1568aeb42448d895d6cf89ffc0d81d42da034"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "is-arrayish@0.3.4",
+      "type": "library",
+      "name": "is-arrayish",
+      "version": "0.3.4",
+      "scope": "required",
+      "author": "Qix (http://github.com/qix-)",
+      "description": "Determines if an object can be used as an array",
+      "purl": "pkg:npm/is-arrayish@0.3.4",
+      "properties": [],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://registry.npmjs.org/is-arrayish/-/is-arrayish-0.3.4.tgz"
+        },
+        {
+          "type": "vcs",
+          "url": "https://github.com/qix-/node-is-arrayish.git"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "9ba52b8331555186b0181875754b164793360a5aa273d4555c2ffd7fc71e365bf621c3bd8fd27fcfc52808b3eab6c3c114dcc4a5f477c5fb6885b7ea0f1f0440"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "js-tokens@4.0.0",
+      "type": "library",
+      "name": "js-tokens",
+      "version": "4.0.0",
+      "scope": "required",
+      "author": "Simon Lydell",
+      "description": "A regex that tokenizes JavaScript.",
+      "purl": "pkg:npm/js-tokens@4.0.0",
+      "properties": [],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://registry.npmjs.org/js-tokens/-/js-tokens-4.0.0.tgz"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "45d2547e5704ddc5332a232a420b02bb4e853eef5474824ed1b7986cf84737893a6a9809b627dca02b53f5b7313a9601b690f690233a49bce0e026aeb16fcf29"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "loose-envify@1.4.0",
+      "type": "library",
+      "name": "loose-envify",
+      "version": "1.4.0",
+      "scope": "required",
+      "author": "Andres Suarez <zertosh@gmail.com>",
+      "description": "Fast (and loose) selective `process.env` replacer using js-tokens instead of an AST",
+      "purl": "pkg:npm/loose-envify@1.4.0",
+      "properties": [],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://registry.npmjs.org/loose-envify/-/loose-envify-1.4.0.tgz"
+        },
+        {
+          "type": "vcs",
+          "url": "git://github.com/zertosh/loose-envify.git"
+        },
+        {
+          "type": "website",
+          "url": "https://github.com/zertosh/loose-envify"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "972bb13c6aff59f86b95e9b608bfd472751cd7372a280226043cee918ed8e45ff242235d928ebe7d12debe5c351e03324b0edfeb5d54218e34f04b71452a0add"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "motion@13.5.1",
+      "type": "library",
+      "name": "motion",
+      "version": "13.5.1",
+      "scope": "required",
+      "author": "Matt Perry",
+      "description": "An animation library for JavaScript and React.",
+      "purl": "pkg:npm/motion@13.5.1",
+      "properties": [],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://registry.npmjs.org/motion/-/motion-13.5.1.tgz"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "795f5251e9ba2a7cc46bdf9e4fe75505e0e5872e534dd9f4f58591d56854b0aa190893f0fe7e137188636f1ab61b2e4f4f00ebfffe07debe6fc647199cd9ced7"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "motion-dom@13.5.1",
+      "type": "library",
+      "name": "motion-dom",
+      "version": "13.5.1",
+      "scope": "required",
+      "author": "Matt Perry",
+      "purl": "pkg:npm/motion-dom@13.5.1",
+      "properties": [],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://registry.npmjs.org/motion-dom/-/motion-dom-13.5.1.tgz"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "ffb095083db4333d4aa1b92da2ba5d82fa30574578d49ed4c6a13ea964b71a4489aab46be5fb7ed91968398b442affb0bc1a7725a48505c961c6de236bca2f1e"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "motion-utils@13.5.0",
+      "type": "library",
+      "name": "motion-utils",
+      "version": "13.5.0",
+      "scope": "required",
+      "author": "Matt Perry",
+      "purl": "pkg:npm/motion-utils@13.5.0",
+      "properties": [],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://registry.npmjs.org/motion-utils/-/motion-utils-13.5.0.tgz"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "1ea7bfb2a8c82a588f660f2c56358091dc920cf24d21e287f9eb95903386f2b8b70d4514ed98e77661ec1aa10fcf6887a62c95695e48db68a0b8230753685ef9"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "object-assign@4.1.1",
+      "type": "library",
+      "name": "object-assign",
+      "version": "4.1.1",
+      "scope": "required",
+      "author": "Sindre Sorhus",
+      "description": "ES2015 `Object.assign()` ponyfill",
+      "purl": "pkg:npm/object-assign@4.1.1",
+      "properties": [],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://registry.npmjs.org/object-assign/-/object-assign-4.1.1.tgz"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "ac98134279149c7d6c170f324fa552537cc3dec5a6bbab19848b1e63c557f8646edcfe85ec5bbe24d0e85df9251256cb2529dcdc55101d57b8714e618fe05c52"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "prop-types@15.8.1",
+      "type": "library",
+      "name": "prop-types",
+      "version": "15.8.1",
+      "scope": "required",
+      "description": "Runtime type checking for React props and similar objects.",
+      "purl": "pkg:npm/prop-types@15.8.1",
+      "properties": [],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://registry.npmjs.org/prop-types/-/prop-types-15.8.1.tgz"
+        },
+        {
+          "type": "website",
+          "url": "https://facebook.github.io/react/"
+        },
+        {
+          "type": "issue-tracker",
+          "url": "https://github.com/facebook/prop-types/issues"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "a23f3b0a064809dba5528868815011ec08e50b4df6ed4e1e9782fa780bcea827ae74c0d553435384d695f9bf437f87578123f58173139cf7617deff6a831f972"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "react-is@16.13.1",
+      "type": "library",
+      "name": "react-is",
+      "version": "16.13.1",
+      "scope": "required",
+      "description": "Brand checking of React Elements.",
+      "purl": "pkg:npm/react-is@16.13.1",
+      "properties": [],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://registry.npmjs.org/react-is/-/react-is-16.13.1.tgz"
+        },
+        {
+          "type": "vcs",
+          "url": "https://github.com/facebook/react.git"
+        },
+        {
+          "type": "website",
+          "url": "https://reactjs.org/"
+        },
+        {
+          "type": "issue-tracker",
+          "url": "https://github.com/facebook/react/issues"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "db87baca71361fe38ab7892ab0ebcd77c901a55eb9ce8c5b038055b04381dc0455590922fc31f3694a02e4ab8e37f06271c0da0824d906e39c7d9b3bd2447c6d"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "react@19.3.1",
+      "type": "library",
+      "name": "react",
+      "version": "19.3.1",
+      "scope": "required",
+      "description": "React is a JavaScript library for building user interfaces.",
+      "purl": "pkg:npm/react@19.3.1",
+      "properties": [],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://registry.npmjs.org/react/-/react-19.3.1.tgz"
+        },
+        {
+          "type": "vcs",
+          "url": "https://github.com/react/react.git"
+        },
+        {
+          "type": "website",
+          "url": "https://react.dev/"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "40d85676dee7ae05565901b9f10b86b004778efdc76dee266f8bf3ef0d9cb271dabdc89926075ad423cd6a5745e9e571bfdd2e7778d45e92a51cbebd80edfccb"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "react-dom@19.3.1",
+      "type": "library",
+      "name": "react-dom",
+      "version": "19.3.1",
+      "scope": "required",
+      "description": "React package for working with the DOM.",
+      "purl": "pkg:npm/react-dom@19.3.1",
+      "properties": [],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://registry.npmjs.org/react-dom/-/react-dom-19.3.1.tgz"
+        },
+        {
+          "type": "vcs",
+          "url": "https://github.com/react/react.git"
+        },
+        {
+          "type": "website",
+          "url": "https://react.dev/"
+        },
+        {
+          "type": "issue-tracker",
+          "url": "https://github.com/react/react/issues"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "6346c0473e77961102d4d302012b34fe3f9f681ff3aaddd1f21a6f8357bcfbad59549e142f451d0b87016d77d931c22e86b7e07882d32def9978109abd03ed29"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "react-fast-compare@3.2.2",
+      "type": "library",
+      "name": "react-fast-compare",
+      "version": "3.2.2",
+      "scope": "required",
+      "author": "Chris Bolin",
+      "description": "Fastest deep equal comparison for React. Great for React.memo & shouldComponentUpdate. Also really fast general-purpose deep comparison.",
+      "purl": "pkg:npm/react-fast-compare@3.2.2",
+      "properties": [],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://registry.npmjs.org/react-fast-compare/-/react-fast-compare-3.2.2.tgz"
+        },
+        {
+          "type": "vcs",
+          "url": "https://github.com/FormidableLabs/react-fast-compare"
+        },
+        {
+          "type": "website",
+          "url": "https://github.com/FormidableLabs/react-fast-compare"
+        },
+        {
+          "type": "issue-tracker",
+          "url": "https://github.com/FormidableLabs/react-fast-compare/issues"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "9ec3be292360a3549b26a24461113d111ce8ed8b586e8bbf3aa8d240ac55ee370aa31efebac8945593800be5e70ce0015e08104e7a346350a9567b9611cd5ba1"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "react-is@19.3.1",
+      "type": "library",
+      "name": "react-is",
+      "version": "19.3.1",
+      "scope": "required",
+      "description": "Brand checking of React Elements.",
+      "purl": "pkg:npm/react-is@19.3.1",
+      "properties": [],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://registry.npmjs.org/react-is/-/react-is-19.3.1.tgz"
+        },
+        {
+          "type": "vcs",
+          "url": "https://github.com/react/react.git"
+        },
+        {
+          "type": "website",
+          "url": "https://react.dev/"
+        },
+        {
+          "type": "issue-tracker",
+          "url": "https://github.com/react/react/issues"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "45189e17a232c5006470aea93fcc4e1e9acb4cf5ba4234646c67489ada8d99efbf85857009990b40b7656463a152a5f0912f481329da1af3c9b6fe9707f733d1"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "scheduler@0.28.0",
+      "type": "library",
+      "name": "scheduler",
+      "version": "0.28.0",
+      "scope": "required",
+      "description": "Cooperative scheduler for the browser environment.",
+      "purl": "pkg:npm/scheduler@0.28.0",
+      "properties": [],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://registry.npmjs.org/scheduler/-/scheduler-0.28.0.tgz"
+        },
+        {
+          "type": "vcs",
+          "url": "https://github.com/react/react.git"
+        },
+        {
+          "type": "website",
+          "url": "https://react.dev/"
+        },
+        {
+          "type": "issue-tracker",
+          "url": "https://github.com/react/react/issues"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "8eea2b7c2988908c3cb53fa9e415d29ba3c98d017fc9c11898acb3511088b7f45a64884bf8fba56d0f58bb6cf51dd3890dda834e5c40d7ec4a0661d726c73303"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "simple-swizzle@0.2.4",
+      "type": "library",
+      "name": "simple-swizzle",
+      "version": "0.2.4",
+      "scope": "required",
+      "author": "Qix (http://github.com/qix-)",
+      "description": "Simply swizzle your arguments",
+      "purl": "pkg:npm/simple-swizzle@0.2.4",
+      "properties": [],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://registry.npmjs.org/simple-swizzle/-/simple-swizzle-0.2.4.tgz"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "9c0bb55853d048c36bd999fd3c64992bd0069f8b7fcbdee5126f8c5d3b540f07cfd24b00217e273beeabb83f49c2eb780b8f520755acf9f6d7b26ff249c58e1f"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "tabbable@6.5.1",
+      "type": "library",
+      "name": "tabbable",
+      "version": "6.5.1",
+      "scope": "required",
+      "author": "David Clark",
+      "description": "Returns an array of all tabbable DOM nodes within a containing node.",
+      "purl": "pkg:npm/tabbable@6.5.1",
+      "properties": [],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://registry.npmjs.org/tabbable/-/tabbable-6.5.1.tgz"
+        },
+        {
+          "type": "vcs",
+          "url": "git+https://github.com/focus-trap/tabbable.git"
+        },
+        {
+          "type": "website",
+          "url": "https://github.com/focus-trap/tabbable#readme"
+        },
+        {
+          "type": "issue-tracker",
+          "url": "https://github.com/focus-trap/tabbable/issues"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "74c0aec03518e8da33df354a2de7c10b8c2af9a255db4c9ceef5a633bb93346c2d412145e645fb394214b31b956a3cff6ddb795ea75a877ff434b8ed87e70ce4"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "temporal-polyfill@1.0.6",
+      "type": "library",
+      "name": "temporal-polyfill",
+      "version": "1.0.6",
+      "scope": "required",
+      "author": "Adam Shaw",
+      "description": "A lightweight polyfill for Temporal, successor to the JavaScript Date object",
+      "purl": "pkg:npm/temporal-polyfill@1.0.6",
+      "properties": [],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://registry.npmjs.org/temporal-polyfill/-/temporal-polyfill-1.0.6.tgz"
+        },
+        {
+          "type": "vcs",
+          "url": "https://github.com/fullcalendar/temporal-polyfill.git"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "b58c84af2d472c65036e6db7e7a5b78980f4399768eeb94fee1f7c66bfc49e3a8b650c1301f7010d4bc99c96df035e6ffef41a779ee125949c1b93b45b6a0a10"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "temporal-spec@1.0.1",
+      "type": "library",
+      "name": "temporal-spec",
+      "version": "1.0.1",
+      "scope": "required",
+      "author": "Adam Shaw",
+      "purl": "pkg:npm/temporal-spec@1.0.1",
+      "properties": [],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://registry.npmjs.org/temporal-spec/-/temporal-spec-1.0.1.tgz"
+        },
+        {
+          "type": "vcs",
+          "url": "https://github.com/fullcalendar/temporal-polyfill.git"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "c315686a798379abd789ed6fbb625a4375887372599d600e60506c272013695b17b3270a6147e51acc819ab4529e80a9649a703f2af7f15a60494950f026c5c6"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "temporal-utils@1.0.3",
+      "type": "library",
+      "name": "temporal-utils",
+      "version": "1.0.3",
+      "scope": "required",
+      "author": "Adam Shaw",
+      "description": "Convenience helpers for native Temporal objects",
+      "purl": "pkg:npm/temporal-utils@1.0.3",
+      "properties": [],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://registry.npmjs.org/temporal-utils/-/temporal-utils-1.0.3.tgz"
+        },
+        {
+          "type": "vcs",
+          "url": "https://github.com/fullcalendar/temporal-polyfill.git"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "f636d3497dc7be4396bc3a4da45cf05ff7759a40ab8108302e65533848aea1c646287b2b409b6db466459b26c9db360fe7309266e539672792f3e78e10f00189"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ]
+    },
+    {
+      "bom-ref": "tslib@2.8.1",
+      "type": "library",
+      "name": "tslib",
+      "version": "2.8.1",
+      "scope": "required",
+      "author": "Microsoft Corp.",
+      "description": "Runtime library for TypeScript helper functions",
+      "purl": "pkg:npm/tslib@2.8.1",
+      "properties": [],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://registry.npmjs.org/tslib/-/tslib-2.8.1.tgz"
+        },
+        {
+          "type": "vcs",
+          "url": "https://github.com/Microsoft/tslib.git"
+        },
+        {
+          "type": "website",
+          "url": "https://www.typescriptlang.org/"
+        },
+        {
+          "type": "issue-tracker",
+          "url": "https://github.com/Microsoft/TypeScript/issues"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-512",
+          "content": "a0916ef781d06fe29576e49440bef09e99aa9df98bb0e03f9c087a6fa107d30084a0ad3f98f79753a737c0a0d5f373243ae1cf447b525ca294f7d2016b34bfdb"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "id": "0BSD"
+          }
+        }
+      ]
+    }
+  ],
+  "dependencies": [
+    {
+      "ref": "etape-web@0.1.0",
+      "dependsOn": [
+        "@carbon/icons-react@11.91.0",
+        "@carbon/react@1.119.0",
+        "@ibm/plex-mono@2.5.0",
+        "@ibm/plex-sans@1.1.0",
+        "react@19.3.1",
+        "react-dom@19.3.1"
+      ]
+    },
+    {
+      "ref": "@babel/runtime@8.0.8",
+      "dependsOn": []
+    },
+    {
+      "ref": "@carbon/colors@11.61.0",
+      "dependsOn": [
+        "@ibm/telemetry-js@1.12.0"
+      ]
+    },
+    {
+      "ref": "@carbon/feature-flags@1.11.0",
+      "dependsOn": [
+        "@ibm/telemetry-js@1.12.0"
+      ]
+    },
+    {
+      "ref": "@carbon/grid@11.65.0",
+      "dependsOn": [
+        "@carbon/layout@11.62.0",
+        "@ibm/telemetry-js@1.12.0"
+      ]
+    },
+    {
+      "ref": "@carbon/icon-helpers@10.84.0",
+      "dependsOn": [
+        "@ibm/telemetry-js@1.12.0"
+      ]
+    },
+    {
+      "ref": "@carbon/icons-react@11.91.0",
+      "dependsOn": [
+        "react@19.3.1",
+        "@carbon/icon-helpers@10.84.0",
+        "@ibm/telemetry-js@1.12.0",
+        "prop-types@15.8.1"
+      ]
+    },
+    {
+      "ref": "@carbon/layout@11.62.0",
+      "dependsOn": [
+        "@ibm/telemetry-js@1.12.0"
+      ]
+    },
+    {
+      "ref": "@carbon/motion@11.55.0",
+      "dependsOn": [
+        "@ibm/telemetry-js@1.12.0"
+      ]
+    },
+    {
+      "ref": "@carbon/react@1.119.0",
+      "dependsOn": [
+        "react@19.3.1",
+        "react-dom@19.3.1",
+        "react-is@19.3.1",
+        "@babel/runtime@8.0.8",
+        "@carbon/feature-flags@1.11.0",
+        "@carbon/icons-react@11.91.0",
+        "@carbon/layout@11.62.0",
+        "@carbon/motion@11.55.0",
+        "@carbon/styles@1.118.0",
+        "@carbon/utilities@0.28.0",
+        "@floating-ui/react@0.27.20",
+        "@ibm/telemetry-js@1.12.0",
+        "classnames@2.5.1",
+        "copy-to-clipboard@4.0.2",
+        "downshift@9.4.0",
+        "es-toolkit@1.53.0",
+        "flatpickr@4.6.13",
+        "invariant@2.2.4",
+        "motion@13.5.1",
+        "prop-types@15.8.1",
+        "react-fast-compare@3.2.2",
+        "tabbable@6.5.1"
+      ]
+    },
+    {
+      "ref": "@carbon/styles@1.118.0",
+      "dependsOn": [
+        "@carbon/colors@11.61.0",
+        "@carbon/feature-flags@1.11.0",
+        "@carbon/grid@11.65.0",
+        "@carbon/layout@11.62.0",
+        "@carbon/motion@11.55.0",
+        "@carbon/themes@11.84.0",
+        "@carbon/type@11.70.0",
+        "@ibm/plex@6.4.1",
+        "@ibm/plex-mono@2.5.0",
+        "@ibm/plex-sans@1.1.0",
+        "@ibm/plex-sans-arabic@1.1.0",
+        "@ibm/plex-sans-devanagari@1.1.0",
+        "@ibm/plex-sans-hebrew@1.1.0",
+        "@ibm/plex-sans-thai@1.1.0",
+        "@ibm/plex-sans-thai-looped@1.1.0",
+        "@ibm/plex-serif@2.0.0",
+        "@ibm/telemetry-js@1.12.0"
+      ]
+    },
+    {
+      "ref": "@carbon/themes@11.84.0",
+      "dependsOn": [
+        "@carbon/colors@11.61.0",
+        "@carbon/layout@11.62.0",
+        "@carbon/type@11.70.0",
+        "@ibm/telemetry-js@1.12.0",
+        "color@4.2.3"
+      ]
+    },
+    {
+      "ref": "@carbon/type@11.70.0",
+      "dependsOn": [
+        "@carbon/grid@11.65.0",
+        "@carbon/layout@11.62.0",
+        "@ibm/telemetry-js@1.12.0"
+      ]
+    },
+    {
+      "ref": "@carbon/utilities@0.28.0",
+      "dependsOn": [
+        "@ibm/telemetry-js@1.12.0",
+        "@internationalized/number@3.6.9",
+        "temporal-polyfill@1.0.6"
+      ]
+    },
+    {
+      "ref": "@floating-ui/core@1.8.0",
+      "dependsOn": [
+        "@floating-ui/utils@0.2.12"
+      ]
+    },
+    {
+      "ref": "@floating-ui/dom@1.8.0",
+      "dependsOn": [
+        "@floating-ui/core@1.8.0",
+        "@floating-ui/utils@0.2.12"
+      ]
+    },
+    {
+      "ref": "@floating-ui/react@0.27.20",
+      "dependsOn": [
+        "react@19.3.1",
+        "react-dom@19.3.1",
+        "tabbable@6.5.1",
+        "@floating-ui/react-dom@2.1.9",
+        "@floating-ui/utils@0.2.12"
+      ]
+    },
+    {
+      "ref": "@floating-ui/react-dom@2.1.9",
+      "dependsOn": [
+        "react@19.3.1",
+        "react-dom@19.3.1",
+        "@floating-ui/dom@1.8.0"
+      ]
+    },
+    {
+      "ref": "@floating-ui/utils@0.2.12",
+      "dependsOn": []
+    },
+    {
+      "ref": "@ibm/plex@6.4.1",
+      "dependsOn": [
+        "@ibm/telemetry-js@1.12.0"
+      ]
+    },
+    {
+      "ref": "@ibm/plex-mono@2.5.0",
+      "dependsOn": [
+        "@ibm/telemetry-js@1.12.0"
+      ]
+    },
+    {
+      "ref": "@ibm/plex-sans@1.1.0",
+      "dependsOn": [
+        "@ibm/telemetry-js@1.12.0"
+      ]
+    },
+    {
+      "ref": "@ibm/plex-sans-arabic@1.1.0",
+      "dependsOn": [
+        "@ibm/telemetry-js@1.12.0"
+      ]
+    },
+    {
+      "ref": "@ibm/plex-sans-devanagari@1.1.0",
+      "dependsOn": [
+        "@ibm/telemetry-js@1.12.0"
+      ]
+    },
+    {
+      "ref": "@ibm/plex-sans-hebrew@1.1.0",
+      "dependsOn": [
+        "@ibm/telemetry-js@1.12.0"
+      ]
+    },
+    {
+      "ref": "@ibm/plex-sans-thai@1.1.0",
+      "dependsOn": [
+        "@ibm/telemetry-js@1.12.0"
+      ]
+    },
+    {
+      "ref": "@ibm/plex-sans-thai-looped@1.1.0",
+      "dependsOn": [
+        "@ibm/telemetry-js@1.12.0"
+      ]
+    },
+    {
+      "ref": "@ibm/plex-serif@2.0.0",
+      "dependsOn": [
+        "@ibm/telemetry-js@1.12.0"
+      ]
+    },
+    {
+      "ref": "@ibm/telemetry-js@1.12.0",
+      "dependsOn": []
+    },
+    {
+      "ref": "@internationalized/number@3.6.9",
+      "dependsOn": [
+        "@swc/helpers@0.5.23"
+      ]
+    },
+    {
+      "ref": "@swc/helpers@0.5.23",
+      "dependsOn": [
+        "tslib@2.8.1"
+      ]
+    },
+    {
+      "ref": "classnames@2.5.1",
+      "dependsOn": []
+    },
+    {
+      "ref": "color@4.2.3",
+      "dependsOn": [
+        "color-convert@2.0.1",
+        "color-string@1.9.1"
+      ]
+    },
+    {
+      "ref": "color-convert@2.0.1",
+      "dependsOn": [
+        "color-name@1.1.4"
+      ]
+    },
+    {
+      "ref": "color-name@1.1.4",
+      "dependsOn": []
+    },
+    {
+      "ref": "color-string@1.9.1",
+      "dependsOn": [
+        "color-name@1.1.4",
+        "simple-swizzle@0.2.4"
+      ]
+    },
+    {
+      "ref": "compute-scroll-into-view@3.1.1",
+      "dependsOn": []
+    },
+    {
+      "ref": "copy-to-clipboard@4.0.2",
+      "dependsOn": []
+    },
+    {
+      "ref": "downshift@9.4.0",
+      "dependsOn": [
+        "react@19.3.1",
+        "@babel/runtime@7.29.10",
+        "compute-scroll-into-view@3.1.1",
+        "prop-types@15.8.1",
+        "react-is@18.3.1",
+        "tslib@2.8.1"
+      ]
+    },
+    {
+      "ref": "@babel/runtime@7.29.10",
+      "dependsOn": []
+    },
+    {
+      "ref": "react-is@18.3.1",
+      "dependsOn": []
+    },
+    {
+      "ref": "es-toolkit@1.53.0",
+      "dependsOn": []
+    },
+    {
+      "ref": "flatpickr@4.6.13",
+      "dependsOn": []
+    },
+    {
+      "ref": "framer-motion@13.5.1",
+      "dependsOn": [
+        "react@19.3.1",
+        "react-dom@19.3.1",
+        "motion-dom@13.5.1",
+        "motion-utils@13.5.0",
+        "tslib@2.8.1"
+      ]
+    },
+    {
+      "ref": "invariant@2.2.4",
+      "dependsOn": [
+        "loose-envify@1.4.0"
+      ]
+    },
+    {
+      "ref": "is-arrayish@0.3.4",
+      "dependsOn": []
+    },
+    {
+      "ref": "js-tokens@4.0.0",
+      "dependsOn": []
+    },
+    {
+      "ref": "loose-envify@1.4.0",
+      "dependsOn": [
+        "js-tokens@4.0.0"
+      ]
+    },
+    {
+      "ref": "motion@13.5.1",
+      "dependsOn": [
+        "react@19.3.1",
+        "react-dom@19.3.1",
+        "framer-motion@13.5.1",
+        "tslib@2.8.1"
+      ]
+    },
+    {
+      "ref": "motion-dom@13.5.1",
+      "dependsOn": [
+        "motion-utils@13.5.0"
+      ]
+    },
+    {
+      "ref": "motion-utils@13.5.0",
+      "dependsOn": []
+    },
+    {
+      "ref": "object-assign@4.1.1",
+      "dependsOn": []
+    },
+    {
+      "ref": "prop-types@15.8.1",
+      "dependsOn": [
+        "loose-envify@1.4.0",
+        "object-assign@4.1.1",
+        "react-is@16.13.1"
+      ]
+    },
+    {
+      "ref": "react-is@16.13.1",
+      "dependsOn": []
+    },
+    {
+      "ref": "react@19.3.1",
+      "dependsOn": []
+    },
+    {
+      "ref": "react-dom@19.3.1",
+      "dependsOn": [
+        "react@19.3.1",
+        "scheduler@0.28.0"
+      ]
+    },
+    {
+      "ref": "react-fast-compare@3.2.2",
+      "dependsOn": []
+    },
+    {
+      "ref": "react-is@19.3.1",
+      "dependsOn": []
+    },
+    {
+      "ref": "scheduler@0.28.0",
+      "dependsOn": []
+    },
+    {
+      "ref": "simple-swizzle@0.2.4",
+      "dependsOn": [
+        "is-arrayish@0.3.4"
+      ]
+    },
+    {
+      "ref": "tabbable@6.5.1",
+      "dependsOn": []
+    },
+    {
+      "ref": "temporal-polyfill@1.0.6",
+      "dependsOn": [
+        "temporal-spec@1.0.1",
+        "temporal-utils@1.0.3"
+      ]
+    },
+    {
+      "ref": "temporal-spec@1.0.1",
+      "dependsOn": []
+    },
+    {
+      "ref": "temporal-utils@1.0.3",
+      "dependsOn": []
+    },
+    {
+      "ref": "tslib@2.8.1",
+      "dependsOn": []
+    }
+  ]
+}

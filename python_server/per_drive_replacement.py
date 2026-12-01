@@ -1,0 +1,360 @@
+"""P14b (design 24): replace approved DIRTY volumes at server startup and,
+32e-3, while it runs (HotReplacement).
+
+A DIRTY volume keeps the image of its last FSYN, but the server refuses it
+for good: after a restart ETAPESRV remounts and FSYNs, so handing back that
+image could hide a lost write from a job still waiting.  The server's RMM
+agent (per_drive_rmmflow) approves a replacement only when no data on
+the volume can be needed any more: it came from scratch, or RMM itself
+released it with the REPLACE action (every data set on it expired).  The
+approval names the exact DIRTY record (the ledger digest), so it can never
+replace a later DIRTY of the same volser.
+
+Here, holding the folder lock and before any request is admitted, the
+server moves the volume's image, ledger and leftover candidates into
+quarantine/<stamp>-<volser>/ (nothing is deleted), writes a new canonical
+SL image (VOL1, as initialize_scratch does) and lets the normal startup
+recovery root a CLEAN ledger on it.  Each replacement is journalled.
+"""
+import hashlib
+import json
+import logging
+import threading
+import time
+from pathlib import Path
+
+import per_drive_fence as fence
+import tape_init
+from per_drive_durability import (Ledger, RecoveryRequired, committed_prefix, leftover,
+                                  replace_file, sync_directory, validate_volume)
+from per_drive_layout import ledger_path, state_path
+
+APPROVALS = '.etape-replace-approvals.jsonl'
+REPLACED = '.etape-replaced.jsonl'
+QUARANTINE = 'quarantine'
+
+
+def _lines(path):
+    try:
+        text = Path(path).read_text(encoding='utf-8')
+    except FileNotFoundError:
+        return []
+    return [json.loads(line) for line in text.splitlines() if line.strip()]
+
+
+def approvals(directory):
+    """The latest approval of each volume: {volume: {digest, basis, t}}."""
+    out = {}
+    for record in _lines(state_path(directory, APPROVALS)):
+        out[record['volume']] = record
+    return out
+
+
+def replaced(directory):
+    """Every (volume, digest) already replaced."""
+    return {(r['volume'], r['digest']) for r in _lines(state_path(directory, REPLACED))}
+
+
+def append(path, record):
+    fence.make_dir(Path(path).parent, exist_ok=True)
+    fence.append_record(path, (json.dumps(record, sort_keys=True) + '\n').encode('utf-8'))
+
+
+def _sha256(path):
+    digest = hashlib.sha256()
+    with open(path, 'rb') as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b''):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def volume_files(directory, volume):
+    """The image, the ledger and leftover candidates of one volume
+    (09-10: the ledger and its staged copies in etape-state)."""
+    directory = Path(directory)
+    pattern = leftover(volume)
+    ledger = ledger_path(directory, volume)
+    files = [p for p in (directory / f'{volume}.aws', ledger) if p.exists()]
+    for folder in (directory, ledger.parent):
+        if folder.is_dir():
+            files += sorted(p for p in folder.iterdir() if pattern.fullmatch(p.name))
+    for path in files:
+        if path.is_symlink() or not path.is_file():
+            raise RecoveryRequired(f'RECOVERY REQUIRED: unsafe path {path.name}')
+    return files
+
+
+def pending_template(directory, volume, kind):
+    """D100 (#362): where a replacement ('replace') or a stand-alone
+    return to scratch ('return') keeps the volume's new template until its
+    moves are done, as D64's reclaim keeps its stub (a name volume_files
+    does not take)."""
+    return Path(directory) / f'.{volume}.etape-{kind}-template'
+
+
+def write_pending_template(directory, volume, kind):
+    """The new template, synced, beside the image (a leftover of a cut
+    before the moves is written again)."""
+    pending = pending_template(directory, volume, kind)
+    tape_init.write_scratch_tape(pending, volume, overwrite=True)     # fsynced
+    return pending
+
+
+def install_template(directory, volume, pending):
+    """The pending template in the image's place in one rename, the
+    directory synced, and the CLEAN ledger rooted (startup recovery skips a
+    volume without one)."""
+    image = Path(directory) / f'{volume}.aws'
+    replace_file(pending, image, attempts=1)
+    sync_directory(image.parent)
+    Ledger(directory, volume).recover()
+    return image
+
+
+def cut_after_moves(directory, volume, kind):
+    """D100: a replacement or a return cut after (some of) its moves: no
+    image, and the pending template there."""
+    directory = Path(directory)
+    return (not (directory / f'{volume}.aws').exists()
+            and pending_template(directory, volume, kind).exists())
+
+
+def finish_cut(directory, volume, kind, suffix, now=None):
+    """D100: finish one cut_after_moves: what is left of the volume (its
+    ledger, a leftover) joins its newest quarantine folder ending in
+    -VOLUME+suffix, or a new one; the pending template becomes the image;
+    a fresh ledger.  Returns (folder, moved, image); moved is read from the
+    folder (the cut lost the digests the first pass had taken)."""
+    directory = Path(directory)
+    folders = sorted((directory / QUARANTINE).glob(f'*-{volume}{suffix}'))
+    if folders:
+        target = folders[-1]
+    else:
+        stamp = time.strftime('%Y%m%d-%H%M%S', time.localtime(now))
+        target = directory / QUARANTINE / f'{stamp}-{volume}{suffix}'
+        fence.make_dir(target, parents=True, exist_ok=False)
+    for path in volume_files(directory, volume):
+        replace_file(path, target / path.name, attempts=1)
+    image = install_template(directory, volume, pending_template(directory, volume, kind))
+    moved = {path.name: {'size': path.stat().st_size, 'sha256': _sha256(path), 'from': 'read'}
+             for path in sorted(target.iterdir()) if path.is_file()}
+    return target, moved, image
+
+
+def journal_installed(directory, volume, approval, now=None):
+    """P3-4 (REV5-1111): a replacement cut after its template took the
+    image's place (install_template) and before its journal record.  A
+    folder of the volume in quarantine (-VOLUME, the newest first) holds
+    the approved DIRTY ledger (its last record's digest is the approval's),
+    and the volume is the template with a CLEAN ledger, or none yet (cut
+    before install_template rooted it: rooted now).  Without the record
+    the RMM flow's approve -> confirm-replace / return-scratch never ran,
+    and RMM kept the volume held or pending replacement.  The record,
+    marked resumed, or None when no folder holds the approved ledger."""
+    directory = Path(directory)
+    image = directory / f'{volume}.aws'
+    if not image.exists():
+        return None
+    name = ledger_path(directory, volume).name
+    for folder in sorted((directory / QUARANTINE).glob(f'*-{volume}'), reverse=True):
+        try:
+            last = _lines(folder / name)[-1]
+        except (OSError, ValueError, IndexError):
+            continue
+        if isinstance(last, dict) and last.get('sha256') == approval['digest']:
+            break
+    else:
+        return None
+    if Ledger(directory, volume).latest is None:
+        Ledger(directory, volume).recover()
+    moved = {path.name: {'size': path.stat().st_size, 'sha256': _sha256(path), 'from': 'read'}
+             for path in sorted(folder.iterdir()) if path.is_file()}
+    record = {'volume': volume, 'digest': approval['digest'], 'basis': approval.get('basis'),
+              't': time.strftime('%Y-%m-%dT%H:%M:%S', time.localtime(now)),
+              'quarantine': str(folder.relative_to(directory)), 'moved': moved,
+              'last_record': last.get('record'), 'committed_prefix': None, 'resumed': True,
+              'new_image': {'size': image.stat().st_size, 'sha256': _sha256(image)}}
+    append(state_path(directory, REPLACED), record)
+    logging.warning('ETAPE replacement of %s journalled after a cut (quarantine %s)',
+                    volume, record['quarantine'])
+    return record
+
+
+def replace_one(directory, volume, approval, now=None):
+    """Replace one approved volume; the journal record, or None when skipped.
+    D100 (#362): D64's order: the new template synced under a pending name
+    first, then the moves, then one rename; a pass after a cut that left
+    no image (and so no ledger) finishes it (finish_cut), and P3-4 one cut
+    after the rename and before the record (journal_installed)."""
+    directory = Path(directory)
+    validate_volume(volume)
+    if cut_after_moves(directory, volume, 'replace'):
+        target, moved, image = finish_cut(directory, volume, 'replace', '', now)
+        record = {'volume': volume, 'digest': approval['digest'], 'basis': approval.get('basis'),
+                  't': time.strftime('%Y-%m-%dT%H:%M:%S', time.localtime(now)),
+                  'quarantine': str(target.relative_to(directory)), 'moved': moved,
+                  'last_record': None, 'committed_prefix': None, 'resumed': True,
+                  'new_image': {'size': image.stat().st_size, 'sha256': _sha256(image)}}
+        append(state_path(directory, REPLACED), record)
+        logging.warning('ETAPE replacement of %s finished after a cut (quarantine %s)',
+                        volume, record['quarantine'])
+        return record
+    try:
+        ledger = Ledger(directory, volume)      # RecoveryRequired if unreadable
+    except RecoveryRequired:
+        # D131 (#405): a ledger the server rejects is replaced only by an
+        # approval of exactly that file (its SHA-256: the operator's, design
+        # 69; RMM's flow approves DIRTY records only).
+        ledger = Ledger.scan(directory, volume)
+        if ledger.damage is None and ledger.latest is not None:
+            raise
+        if ledger.file_sha256 != approval['digest']:
+            return None                         # approved another state
+    else:
+        if ledger.latest is None or ledger.latest['state'] == 'CLEAN':
+            return journal_installed(directory, volume, approval, now)
+        # D131: RECOVERY too (the operator's replacement of a stand-alone
+        # volume whose image is not its last commit).
+        if ledger.latest['state'] not in ('DIRTY', 'RECOVERY'):
+            return None                         # nothing (or no longer) retained
+        if ledger.digest != approval['digest']:
+            return None                         # approved a different DIRTY
+    stamp = time.strftime('%Y%m%d-%H%M%S', time.localtime(now))
+    target = directory / QUARANTINE / f'{stamp}-{volume}'
+    files = volume_files(directory, volume)
+    # P21-4 (design 35.3 point 5): the image of the last FSYN is the first
+    # `size` bytes of VOLSER.aws; an append cut short leaves a tail after
+    # them, kept in quarantine (evidence), never trimmed here.
+    prefix = (committed_prefix(directory, volume, ledger.latest['image'])
+              if ledger.latest is not None else {'prefix': 'no ledger record', 'tail_bytes': 0})
+    if prefix['prefix'] not in ('ok', 'not published'):
+        logging.warning('ETAPE replacement of %s: committed image prefix %s', volume, prefix['prefix'])
+    pending = write_pending_template(directory, volume, 'replace')
+    fence.make_dir(target, parents=True, exist_ok=False)
+    moved = {}
+    for path in files:
+        moved[path.name] = {'size': path.stat().st_size, 'sha256': _sha256(path)}
+        replace_file(path, target / path.name, attempts=1)
+    # Root the CLEAN ledger now (install_template): startup recovery skips a
+    # volume without one (ledgers are made at first mount), and the guard
+    # confirms in RMM only a CLEAN ledger, which RMM would never mount: a
+    # deadlock (07-10, ET0KXM).
+    install_template(directory, volume, pending)
+    record = {'volume': volume, 'digest': approval['digest'], 'basis': approval.get('basis'),
+              't': time.strftime('%Y-%m-%dT%H:%M:%S', time.localtime(now)),
+              'quarantine': str(target.relative_to(directory)), 'moved': moved,
+              'last_record': ledger.latest, 'committed_prefix': prefix,
+              'new_image': {'size': (directory / f'{volume}.aws').stat().st_size,
+                            'sha256': _sha256(directory / f'{volume}.aws')}}
+    append(state_path(directory, REPLACED), record)
+    return record
+
+
+def replace_approved(directory, volumes=None):
+    """At startup, before recovery: every approved, still-matching DIRTY.
+    Returns the journal records; a failure on one volume is logged and the
+    others go on (it stays retained, as before)."""
+    done = replaced(directory)
+    out = []
+    for volume, approval in sorted(approvals(directory).items()):
+        if volumes is not None and volume not in volumes:
+            continue
+        if (volume, approval['digest']) in done:
+            # Replaced by a build that left the ledger to the first mount:
+            # root it now (idempotent; nothing else is touched).
+            if not ledger_path(directory, volume).exists() and \
+                    (Path(directory) / f'{volume}.aws').exists():
+                try:
+                    Ledger(directory, volume).recover()
+                    logging.warning('ETAPE rooted the CLEAN ledger of replaced volume %s', volume)
+                except (RecoveryRequired, OSError, ValueError) as exc:
+                    logging.error('ETAPE ledger of replaced volume %s not rooted: %s', volume, exc)
+            continue
+        try:
+            record = replace_one(directory, volume, approval)
+        except (RecoveryRequired, OSError, ValueError) as exc:
+            logging.error('ETAPE replacement of %s not done: %s', volume, exc)
+            continue
+        if record is not None:
+            logging.warning('ETAPE replaced DIRTY volume %s (quarantine %s)', volume, record['quarantine'])
+            out.append(record)
+    return out
+
+
+class HotReplacement:
+    """32e-3 (design 32.11): replace approved DIRTY volumes while the server
+    runs, not only at startup (a DIRTY waited for the next restart).
+
+    Every `interval` seconds, each approval not yet replaced: the catalog
+    reserves the volume (hold_retained: retained, its session gone, or a
+    startup refusal; a MNTS of it waits), nothing in memory holds it
+    (busy), replace_one does what startup does (quarantine, a new SL image,
+    a CLEAN ledger, the journal), and the volume leaves retention (the
+    catalog entry, the monitor's startup entry).  The approval names the
+    exact DIRTY record, so nothing newer is ever replaced; a failure leaves
+    the volume retained and is tried again on a later pass.
+    """
+
+    def __init__(self, directory, catalog, monitor=None, volumes=None, busy=None, emit=None,
+                 interval=60.0):
+        self.directory = Path(directory)
+        self.catalog, self.monitor, self.volumes = catalog, monitor, volumes
+        self.busy = busy or (lambda volume: False)
+        self.emit = emit or (lambda event: None)
+        self.interval = interval
+        self._stop = threading.Event()
+        self._thread = None
+
+    def run_once(self):
+        """One pass; the journal records of the volumes replaced."""
+        done = replaced(self.directory)
+        out = []
+        for volume, approval in sorted(approvals(self.directory).items()):
+            if self._stop.is_set():
+                break
+            if self.volumes is not None and volume not in self.volumes:
+                continue
+            if (volume, approval['digest']) in done:
+                continue
+            if self.busy(volume) or not self.catalog.hold_retained(volume):
+                continue                        # in use: a later pass
+            record = None
+            try:
+                if not self.busy(volume):
+                    record = replace_one(self.directory, volume, approval)
+            except fence.Fenced:
+                raise                           # HA2 2.2: the pass ends
+            except (RecoveryRequired, OSError, ValueError) as exc:
+                logging.error('ETAPE hot replacement of %s not done: %s', volume, exc)
+            finally:
+                self.catalog.end_retained(volume, record is not None)
+            if record is None:
+                continue
+            if self.monitor is not None:
+                self.monitor.forget(volume)
+            logging.warning('ETAPE replaced DIRTY volume %s while running (quarantine %s)',
+                            volume, record['quarantine'])
+            self.emit({'event': 'volume_replaced', 'volume': volume, 'hot': True,
+                       'quarantine': record['quarantine'], 'moved': sorted(record['moved'])})
+            out.append(record)
+        return out
+
+    def _run(self):
+        while not self._stop.wait(self.interval):
+            try:
+                self.run_once()
+            except fence.Fenced as exc:          # HA2 2.2: no write permit
+                logging.error('ETAPE hot replacement ends: %s', exc)
+                return
+            except Exception:
+                logging.exception('ETAPE hot replacement pass failed')
+
+    def start(self):
+        self._thread = threading.Thread(target=self._run, name='etape-hot-replacement', daemon=True)
+        self._thread.start()
+        return self
+
+    def close(self, timeout=60.0):
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout)

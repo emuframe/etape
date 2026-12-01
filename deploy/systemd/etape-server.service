@@ -1,0 +1,88 @@
+# ETAPE tape server (Emuframe Tape Server) as a systemd service.
+#
+# An example: adjust the paths and the server's options, then
+#
+#   sudo useradd --system --home-dir /srv/etape --shell /usr/sbin/nologin etape
+#   sudo chown -R etape:etape /srv/etape          # the configuration and the libraries
+#   sudo cp deploy/systemd/etape-server.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now etape-server
+#   systemctl status etape-server
+#   python3 /opt/etape/tools/etape_health.py --ready
+#
+# Layout assumed here: Python 3.11 or later as /usr/bin/python3 (else its
+# path in ExecStart); the repository (python_server/, tools/, web/dist)
+# in /opt/etape, read only; the configuration /srv/etape/etape.json and
+# one folder per library under /srv/etape (a local file system: ext4 or
+# xfs); the log in /var/log/etape (systemd makes it, LogsDirectory=).
+#
+# The server's log goes to /var/log/etape/etape-server.log, rotated by the
+# server itself (--log-max-bytes, --log-backups: no logrotate needed); its
+# JSON event lines (standard output) and its one-line start errors
+# (standard error) go to the journal: journalctl -u etape-server.
+#
+# Stop: systemctl stop sends SIGTERM, the server's orderly stop (its
+# sessions and volumes closed).  Restart=on-failure restarts it after a
+# crash, never after exit status 2 (its configuration or its start was
+# refused: fix it, then systemctl restart) nor 75 (another server holds
+# the lease of its store).
+#
+# A node of a high-availability installation runs per_drive_node.py
+# instead (its own unit, the same hardening): the node starts the server.
+
+[Unit]
+Description=ETAPE tape server (Emuframe Tape Server)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=600
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=etape
+Group=etape
+WorkingDirectory=/opt/etape
+Environment=PYTHONUNBUFFERED=1
+Environment=ETAPE_CONFIG=/srv/etape/etape.json
+ExecStart=/usr/bin/python3 -u /opt/etape/python_server/per_drive_server.py /srv/etape/etape.json \
+    --host 0.0.0.0 --port 3490 --api-port 3495 \
+    --log-file /var/log/etape/etape-server.log --log-max-bytes 52428800 --log-backups 10
+KillSignal=SIGTERM
+TimeoutStopSec=120
+Restart=on-failure
+RestartSec=10
+RestartPreventExitStatus=2 75
+# Two files per unit and some more (INSTALL.md, 2.2); the server raises its
+# soft limit to this hard one.
+LimitNOFILE=16384
+UMask=0077
+LogsDirectory=etape
+LogsDirectoryMode=0750
+
+# Hardening: nothing but its data and its log is writable.
+NoNewPrivileges=yes
+ProtectSystem=strict
+# The configuration's folder and every library's folder (the server writes
+# the configuration too, from the API): a library elsewhere goes here too.
+ReadWritePaths=/srv/etape
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RemoveIPC=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target
