@@ -21,7 +21,7 @@ con una libreria real, con DFSMSrmm y OAM.
 > en su release.  Las condiciones completas estan en [`LICENSE`](LICENSE)
 > (traduccion en [`LICENCIA.md`](LICENCIA.md)).
 
-English: `README.md`.
+English: [`README.md`](README.md).
 
 ## Que hace hoy
 
@@ -63,7 +63,7 @@ ETAPE es una beta: no es para produccion.  El binario de z/OS solo se
 activa, por defecto, en IBM Z Development and Test Environment o en un
 entorno equivalente que z/OS identifique como tipo de maquina 1090; `EMULATOR=NO` en ETAPECFG lo desbloquea por cuenta y
 riesgo de quien lo use, sin soporte en la beta.
-Lo que todavia no hace y lo que no esta medido: `ETAPE_BETA_LIMITS.md`.
+Lo que todavia no hace y lo que no esta medido: [`ETAPE_BETA_LIMITS.md`](ETAPE_BETA_LIMITS.md).
 ETAPE no es un producto de IBM; IBM no lo soporta ni lo respalda.
 
 ## Descarga
@@ -76,38 +76,38 @@ Cada version es una release de GitHub con:
 - el servidor de cintas y la web, que son tambien este repositorio;
 - `SHA256SUMS` y una atestacion de procedencia por fichero.
 
-Como comprobar la descarga y como instalar: `INSTALL.md`.
+Como comprobar la descarga y como instalar: [`INSTALL.md`](INSTALL.md).
 
 ## Documentacion
 
 | Documento | Para que |
 |---|---|
-| `INSTALL.md` | Requisitos, descarga y verificacion, instalacion en z/OS y del servidor, el primer trabajo y que hacer si z/OS no conecta, actualizar los dos lados a la vez, y copia de seguridad y restauracion; en ingles, `INSTALL.en.md` |
-| `ETAPE_WEB_GUIDE.md` | Primeros pasos con la web de administracion, con capturas; en ingles, `ETAPE_WEB_GUIDE.en.md` |
-| `ETAPE_ADMIN_GUIDE.md` | Configuracion (ETAPECFG y servidor), ordenes, volumenes, web y roles, auditoria, recuperacion sin IPL; en ingles, `ETAPE_ADMIN_GUIDE.en.md` |
-| `ETAPE_ZOS_INTERFACES.md` | Que usa ETAPE de z/OS (interfaces documentadas y las que no lo son), por que entra por STARTIO, sus salvaguardas y la declaracion de soporte; en ingles, `ETAPE_ZOS_INTERFACES.en.md` |
-| `ETAPE_BETA_LIMITS.md` | Limites conocidos de la beta; en ingles, `ETAPE_BETA_LIMITS.en.md` |
-| `ETAPE_MESSAGES.md` | Catalogo de mensajes ETAPnnnx |
-| `SECURITY.md` | Como comunicar un problema de seguridad y la cadena de suministro |
-| `LICENSE` | La licencia de la beta (el texto que vale, en ingles); traduccion en `LICENCIA.md` |
-| `CONTRIBUTING.md` | En esta fase de beta no se aceptan contribuciones |
-| `THIRD_PARTY_NOTICES.md` | Los componentes de terceros de la web y sus licencias |
+| [`INSTALL.md`](INSTALL.md) | Requisitos, descarga y verificacion, instalacion en z/OS y del servidor, el primer trabajo y que hacer si z/OS no conecta, actualizar los dos lados a la vez, y copia de seguridad y restauracion; en ingles, [`INSTALL.en.md`](INSTALL.en.md) |
+| [`ETAPE_WEB_GUIDE.md`](ETAPE_WEB_GUIDE.md) | Primeros pasos con la web de administracion, con capturas; en ingles, [`ETAPE_WEB_GUIDE.en.md`](ETAPE_WEB_GUIDE.en.md) |
+| [`ETAPE_ADMIN_GUIDE.md`](ETAPE_ADMIN_GUIDE.md) | Configuracion (ETAPECFG y servidor), ordenes, volumenes, web y roles, auditoria, recuperacion sin IPL; en ingles, [`ETAPE_ADMIN_GUIDE.en.md`](ETAPE_ADMIN_GUIDE.en.md) |
+| [`ETAPE_ZOS_INTERFACES.md`](ETAPE_ZOS_INTERFACES.md) | Que usa ETAPE de z/OS (interfaces documentadas y las que no lo son), por que entra por STARTIO, sus salvaguardas y la declaracion de soporte; en ingles, [`ETAPE_ZOS_INTERFACES.en.md`](ETAPE_ZOS_INTERFACES.en.md) |
+| [`ETAPE_BETA_LIMITS.md`](ETAPE_BETA_LIMITS.md) | Limites conocidos de la beta; en ingles, [`ETAPE_BETA_LIMITS.en.md`](ETAPE_BETA_LIMITS.en.md) |
+| [`ETAPE_MESSAGES.md`](ETAPE_MESSAGES.md) | Catalogo de mensajes ETAPnnnx |
+| [`SECURITY.md`](SECURITY.md) | Como comunicar un problema de seguridad y la cadena de suministro |
+| [`LICENSE`](LICENSE) | La licencia de la beta (el texto que vale, en ingles); traduccion en [`LICENCIA.md`](LICENCIA.md) |
+| [`CONTRIBUTING.md`](CONTRIBUTING.md) | En esta fase de beta no se aceptan contribuciones |
+| [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) | Los componentes de terceros de la web y sus licencias |
 
 ## Repositorio
 
-- `python_server/`: el servidor de cintas (solo la biblioteca estandar de
+- [`python_server/`](python_server/): el servidor de cintas (solo la biblioteca estandar de
   Python 3.11 o posterior).
-- `web/dist/`: la web de administracion ya construida (React, TypeScript,
+- [`web/dist/`](web/dist/): la web de administracion ya construida (React, TypeScript,
   Vite, IBM Carbon); la sirve el propio servidor.
-- `tools/`: las herramientas del operador (`etape_users.py`,
+- [`tools/`](tools/): las herramientas del operador (`etape_users.py`,
   `etape_standalone.py`, `etape_health.py`, la sonda de salud, y
   `etape_diag.py`, el paquete de diagnostico) y el instalador
   (`etape_setup.py`, con `etape_zosgen.py`, que escribe la parte de z/OS).
-- `docker/`: la imagen de contenedor del servidor (su `Dockerfile`).
-- `deploy/`: el servidor como servicio (la unidad de systemd y la tarea
+- [`docker/`](docker/): la imagen de contenedor del servidor (su `Dockerfile`).
+- [`deploy/`](deploy/): el servidor como servicio (la unidad de systemd y la tarea
   programada de Windows) y el ejemplo de respuestas del instalador.
-- La raiz: el procedimiento de la STC (`ETAPESRV_PROC.jcl`), la muestra de
-  configuracion (`ETAPECFG.cfg`), los trabajos de scratch (`EXPROC.jcl`,
-  `SCRDELTA.jcl`, `SCRDALOC.jcl`, `SCRFULL.jcl`) y la documentacion.
+- La raiz: el procedimiento de la STC ([`ETAPESRV_PROC.jcl`](ETAPESRV_PROC.jcl)), la muestra de
+  configuracion ([`ETAPECFG.cfg`](ETAPECFG.cfg)), los trabajos de scratch ([`EXPROC.jcl`](EXPROC.jcl),
+  [`SCRDELTA.jcl`](SCRDELTA.jcl), [`SCRDALOC.jcl`](SCRDALOC.jcl), [`SCRFULL.jcl`](SCRFULL.jcl)) y la documentacion.
 
 Las fuentes HLASM de la parte de z/OS no se publican.
