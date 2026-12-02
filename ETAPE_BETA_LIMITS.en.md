@@ -16,8 +16,9 @@ Espanol: `ETAPE_BETA_LIMITS.md`.
 - **Up to 256 units and 8 ranges per STC.**  More units, on another LPAR
   with its own STC against the same server (`ETAPE_ADMIN_GUIDE.en.md`,
   4.2.1).
-- **Only on IBM Z Development and Test Environment, by default**
-  (machine type 1090): on any other machine the ACTIVATE refuses
+- **Only on IBM Z Development and Test Environment or an equivalent
+  environment, by default** (one that z/OS identifies as machine type
+  1090): on any other machine the ACTIVATE refuses
   (`ETAP716E`) without touching anything of IOS (`INSTALL.en.md`, 2.1).
   `EMULATOR=NO` in ETAPECFG removes that gate **at the risk of whoever
   sets it**: on a machine that is not of type 1090, ETAPE is not

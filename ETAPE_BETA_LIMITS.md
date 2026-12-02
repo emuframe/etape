@@ -16,8 +16,9 @@ English: `ETAPE_BETA_LIMITS.en.md`.
 - **Hasta 256 unidades y 8 rangos por STC.**  Mas unidades, en otra LPAR
   con su propia STC contra el mismo servidor (`ETAPE_ADMIN_GUIDE.md`,
   4.2.1).
-- **Solo en IBM Z Development and Test Environment, por defecto** (tipo
-  de maquina 1090): en cualquier otra maquina el ACTIVATE se niega
+- **Solo en IBM Z Development and Test Environment o en un entorno
+  equivalente, por defecto** (el que z/OS identifica como tipo de maquina
+  1090): en cualquier otra maquina el ACTIVATE se niega
   (`ETAP716E`) sin tocar nada de IOS (`INSTALL.md`, 2.1).  `EMULATOR=NO`
   en ETAPECFG quita esa puerta **por cuenta y riesgo de quien lo haga**:
   en una maquina que no es de tipo 1090, ETAPE no tiene soporte en la

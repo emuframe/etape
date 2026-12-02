@@ -117,7 +117,8 @@ Z/OS vv.rr.mm NOT VALIDATED FOR ETAPE - ACTIVATE REJECTED` and
 appears in `ETAP566I`.
 
 **The machine gate.**  By default the beta activates only on IBM Z
-Development and Test Environment, machine type 1090: the ACTIVATE asks
+Development and Test Environment or an equivalent environment that z/OS
+identifies as machine type 1090: the ACTIVATE asks
 z/OS's `CSRSI` service for the type and on another machine it says
 `ETAP716E MACHINE TYPE tttt NOT ALLOWED FOR THIS BUILD - ACTIVATE
 REJECTED` (`????` if z/OS does not give it) and `ETAP082E`, before

@@ -114,7 +114,8 @@ vv.rr.mm NOT VALIDATED FOR ETAPE - ACTIVATE REJECTED` y `ETAP082E`; no
 hay override.  Con `DEBUG=YES` la version aceptada sale en `ETAP566I`.
 
 **La puerta de maquina.**  Por defecto la beta solo se activa en IBM Z
-Development and Test Environment, tipo de maquina 1090: el ACTIVATE
+Development and Test Environment o en un entorno equivalente que z/OS
+identifique como tipo de maquina 1090: el ACTIVATE
 pregunta el tipo al servicio `CSRSI` de z/OS y en otra maquina dice
 `ETAP716E MACHINE TYPE tttt NOT ALLOWED FOR THIS BUILD - ACTIVATE
 REJECTED` (`????` si z/OS no lo da) y `ETAP082E`, antes de tocar nada de

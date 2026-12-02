@@ -33,7 +33,8 @@ high availability with two nodes; the administration web with users,
 roles and audit.
 
 **Requirements and limits**: z/OS 3.1 or 3.2; by default, only on IBM Z
-Development and Test Environment (machine type 1090).  `EMULATOR=NO` in
+Development and Test Environment or an equivalent environment that z/OS
+identifies as machine type 1090.  `EMULATOR=NO` in
 ETAPECFG removes that gate at the risk of whoever uses it: a real machine
 is not supported in the beta (`INSTALL.en.md`, 2.3).  The rest in
 `INSTALL.en.md` and `ETAPE_BETA_LIMITS.en.md`.
@@ -77,7 +78,8 @@ contenedor; alta disponibilidad del servidor con dos nodos; la web de
 administracion con usuarios, roles y auditoria.
 
 **Requisitos y limites**: z/OS 3.1 o 3.2; por defecto, solo en IBM Z
-Development and Test Environment (tipo de maquina 1090).  `EMULATOR=NO`
+Development and Test Environment o en un entorno equivalente que z/OS
+identifique como tipo de maquina 1090.  `EMULATOR=NO`
 en ETAPECFG quita esa puerta por cuenta y riesgo de quien lo use: una
 maquina real no tiene soporte en la beta (`INSTALL.md`, 2.3).  El resto,
 en `INSTALL.md` y `ETAPE_BETA_LIMITS.md`.
