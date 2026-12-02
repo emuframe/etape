@@ -461,7 +461,7 @@ owner's z/OS, not on GitHub.  If a check fails, do not upload the file.
    BLKSIZE=3120:
 
    ```
-   //ETAPALOC JOB (ACCT),'ETAPE XMIT',CLASS=A,MSGCLASS=X,NOTIFY=&SYSUID
+   //ETAPALOC JOB (ETAPE),'ETAPE XMIT',CLASS=A,MSGCLASS=X,NOTIFY=&SYSUID
    //ALLOC    EXEC PGM=IEFBR14
    //XMIT     DD DSN=hlq.ETAPE.XMIT,DISP=(NEW,CATLG,DELETE),
    //            UNIT=SYSALLDA,SPACE=(CYL,(10,10)),
@@ -501,7 +501,8 @@ owner's z/OS, not on GitHub.  If a check fails, do not upload the file.
    modules, identical to the release's.
 
    ```
-   //ETAPRECV JOB (ACCT),'ETAPE RECEIVE',CLASS=A,MSGCLASS=X,NOTIFY=&SYSUID
+   //ETAPRECV JOB (ETAPE),'ETAPE RECEIVE',CLASS=A,MSGCLASS=X,
+   //             NOTIFY=&SYSUID
    //RECEIVE  EXEC PGM=IKJEFT01
    //SYSTSPRT DD SYSOUT=*
    //SYSTSIN  DD *
@@ -942,7 +943,7 @@ to ones you may create and submit it: every step, RC 0.  By hand, for a
 library with the esoteric `ETAPESA`:
 
 ```
-//ETAPTEST JOB (ACCT),'ETAPE TEST',CLASS=A,MSGCLASS=X,
+//ETAPTEST JOB (ETAPE),'ETAPE TEST',CLASS=A,MSGCLASS=X,
 //             NOTIFY=&SYSUID
 //* Writes and reads one scratch tape with UNIT= the ETAPE esoteric.
 //CLEAN1   EXEC PGM=IDCAMS

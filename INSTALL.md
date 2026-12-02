@@ -471,7 +471,7 @@ comprobacion falla, no subir el fichero.
    BLKSIZE=3120:
 
    ```
-   //ETAPALOC JOB (ACCT),'ETAPE XMIT',CLASS=A,MSGCLASS=X,NOTIFY=&SYSUID
+   //ETAPALOC JOB (ETAPE),'ETAPE XMIT',CLASS=A,MSGCLASS=X,NOTIFY=&SYSUID
    //ALLOC    EXEC PGM=IEFBR14
    //XMIT     DD DSN=hlq.ETAPE.XMIT,DISP=(NEW,CATLG,DELETE),
    //            UNIT=SYSALLDA,SPACE=(CYL,(10,10)),
@@ -511,7 +511,8 @@ comprobacion falla, no subir el fichero.
    modulos, identicos a los de la release.
 
    ```
-   //ETAPRECV JOB (ACCT),'ETAPE RECEIVE',CLASS=A,MSGCLASS=X,NOTIFY=&SYSUID
+   //ETAPRECV JOB (ETAPE),'ETAPE RECEIVE',CLASS=A,MSGCLASS=X,
+   //             NOTIFY=&SYSUID
    //RECEIVE  EXEC PGM=IKJEFT01
    //SYSTSPRT DD SYSOUT=*
    //SYSTSIN  DD *
@@ -950,7 +951,7 @@ y lanzarlo: todos los pasos, RC 0.  A mano, para una libreria con el
 esoterico `ETAPESA`:
 
 ```
-//ETAPTEST JOB (ACCT),'ETAPE TEST',CLASS=A,MSGCLASS=X,
+//ETAPTEST JOB (ETAPE),'ETAPE TEST',CLASS=A,MSGCLASS=X,
 //             NOTIFY=&SYSUID
 //* Escribe y lee una cinta scratch con UNIT= el esoterico de ETAPE.
 //CLEAN1   EXEC PGM=IDCAMS

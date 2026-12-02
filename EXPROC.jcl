@@ -1,4 +1,4 @@
-//EXPROC   JOB (ACCT),'RMM EXPROC',CLASS=A,MSGCLASS=X,
+//EXPROC   JOB (ETAPE),'RMM EXPROC',CLASS=A,MSGCLASS=X,
 //             MSGLEVEL=(1,1),NOTIFY=&SYSUID
 //*********************************************************************
 //* RETURN TO SCRATCH: RMM EXPIRATION PROCESSING (EDGHSKP EXPROC).    *

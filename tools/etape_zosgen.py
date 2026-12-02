@@ -360,7 +360,7 @@ def proc(a: dict) -> list[str]:
 
 
 def _jobcard(jobcard: list[str] | None, name: str, title: str) -> list[str]:
-    return jobcard or [f"//{name:<8} JOB (ACCT),'{title}',CLASS=A,MSGCLASS=X,",
+    return jobcard or [f"//{name:<8} JOB (ETAPE),'{title}',CLASS=A,MSGCLASS=X,",
                        "//             NOTIFY=&SYSUID"]
 
 
