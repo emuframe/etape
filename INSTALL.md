@@ -8,8 +8,9 @@ y la operacion diaria estan en `ETAPE_ADMIN_GUIDE.md`; lo que ETAPE usa de
 z/OS, por que y con que salvaguardas, en `ETAPE_ZOS_INTERFACES.md`; los
 limites conocidos de la beta, en `ETAPE_BETA_LIMITS.md`; los mensajes, en
 `ETAPE_MESSAGES.md`.  En los nombres de data set, `hlq` es el calificador
-alto de la instalacion; los ficheros de muestra usan `IBMUSER.ETAPE.*`,
-que son ejemplos: cada instalacion pone los suyos.
+alto de la instalacion; los ficheros de muestra usan `HLQ.ETAPE.*`:
+cambiar `HLQ` por el de la instalacion (el instalador usa `SYS2` por
+defecto).
 
 > **Aviso.**  ETAPE es un proyecto de laboratorio, de investigacion y
 > aprendizaje, no un producto empresarial ni comercial.  Se entrega **TAL

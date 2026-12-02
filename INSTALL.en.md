@@ -8,8 +8,8 @@ are in `ETAPE_ADMIN_GUIDE.en.md`; what ETAPE uses from z/OS, why and with
 which safeguards, in `ETAPE_ZOS_INTERFACES.en.md`; the known limits of the
 beta, in `ETAPE_BETA_LIMITS.en.md`; the messages, in `ETAPE_MESSAGES.md`.
 In the data set names, `hlq` is the installation's high-level qualifier;
-the sample files use `IBMUSER.ETAPE.*`, which are examples: each
-installation uses its own.
+the sample files use `HLQ.ETAPE.*`: change `HLQ` to the installation's
+(the installer's default is `SYS2`).
 
 > **Notice.**  ETAPE is a laboratory project, for research and learning,
 > not an enterprise or commercial product.  It is provided **"AS IS"**,

@@ -2,9 +2,11 @@
 //* ETAPESRV - ETAPE (Emuframe Tape Server) started task procedure
 //*
 //* Place in SYS1.PROCLIB or another PROCLIB in the JES2 concatenation
-//* as member ETAPESRV.  LOADLIB must be APF authorized (ETAPEV2).
+//* as member ETAPESRV.  HLQ.ETAPE.LOADLIB must be APF authorized.
 //* ETAPECFG: server address and port, the unit ranges; the STC holds
 //* it DISP=OLD.
+//* HLQ: the installation's high-level qualifier (the installer's
+//* default is SYS2): change it before use.
 //*
 //* Before S: OAM and DFRMM active, no ETAPE unit allocated to a job,
 //* the tape server listening.  ETAPE varies its own units ONLINE at
@@ -27,6 +29,6 @@
 //*********************************************************************
 //ETAPESRV PROC DEBUG=NO
 //ETAPESRV EXEC PGM=ETAPESRV,REGION=0M,TIME=NOLIMIT,PARM='DEBUG=&DEBUG'
-//STEPLIB  DD DSN=IBMUSER.ETAPE.LOADLIB,DISP=SHR
-//ETAPECFG DD DSN=IBMUSER.ETAPE.CONFIG(ETAPECFG),DISP=OLD
+//STEPLIB  DD DSN=HLQ.ETAPE.LOADLIB,DISP=SHR
+//ETAPECFG DD DSN=HLQ.ETAPE.CONFIG(ETAPECFG),DISP=OLD
 //SYSPRINT DD SYSOUT=*

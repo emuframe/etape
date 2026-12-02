@@ -215,7 +215,7 @@ tambien lo sustituye, sin pasar por el vector de IBM.
 ## 3. Configuracion de z/OS: ETAPECFG
 
 El miembro que ACTIVATE lee por la DD `ETAPECFG` del procedimiento
-(`IBMUSER.ETAPE.CONFIG(ETAPECFG)` en el ejemplo; `ETAPECFG.cfg` en el
+(`HLQ.ETAPE.CONFIG(ETAPECFG)` en el ejemplo; `ETAPECFG.cfg` en el
 repositorio es una muestra comentada).  Registros de 80 bytes.
 
 ### 3.1 Formato
