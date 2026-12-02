@@ -7,9 +7,12 @@ Espanol mas abajo.
 First public beta of Emuframe Tape Server (ETAPE): a virtual tape library
 for IBM z/OS 3.1 and 3.2.  Not for production.
 
-**Published on 1 December 2026 · valid until 1 December 2027** (one year from its
+**Published on 2 December 2026 · valid until 2 December 2027** (one year from its
 publication; `LICENSE`, section 10).  A laboratory project, for
 research and learning: provided as is and without support.
+
+The release files are fixed.  The latest documentation is in the main
+branch of this repository and at https://etape.emuframe.com.
 
 **Release files**
 
@@ -51,9 +54,13 @@ reload of both exits, forward and back (`INSTALL.en.md`, 7.2).
 Primera beta publica de Emuframe Tape Server (ETAPE): una libreria de
 cintas virtual para IBM z/OS 3.1 y 3.2.  No es para produccion.
 
-**Publicada el 1 de diciembre de 2026 · valida hasta el 1 de diciembre de 2027** (un ano desde su
+**Publicada el 2 de diciembre de 2026 · valida hasta el 2 de diciembre de 2027** (un ano desde su
 publicacion; `LICENSE`, apartado 10).  Proyecto de laboratorio, de
 investigacion y aprendizaje: se entrega tal cual y sin soporte.
+
+Los ficheros de la release no cambian.  La documentacion mas reciente
+esta en la rama principal de este repositorio y en
+https://etape.emuframe.com.
 
 **Ficheros de la release**
 
