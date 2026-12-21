@@ -71,5 +71,4 @@ jobs:
           gh release create "${GITHUB_REF_NAME}" dist-release/* \
             --title "ETAPE ${VERSION} (beta)" \
             --notes-file RELEASE_NOTES.md \
-            --prerelease \
             --verify-tag
