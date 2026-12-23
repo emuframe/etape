@@ -1889,7 +1889,11 @@ operador, y en ETAPE el operador es ETAPE, que no los reconoce.
 - **Borrarlos** (desde una consola que los reciba): `D R,E` para ver los
   identificadores y `K C,E,id-id` en rangos de 1000 como mucho.  `K C,E`
   borra solo los de accion eventual (descriptor 3): ni las WTOR (RM) ni los
-  inmediatos (IM).  Siguen en el SYSLOG.  No usar `K C,A`.
+  inmediatos (IM).  Siguen en el SYSLOG.  No usar `K C,A`.  El manual de IBM
+  da a `IEC502E` el descriptor 2 (accion inmediata), aunque z/OS lo escribe
+  sin la marca `*` de esos mensajes: si queda alguno, esta en `D R,I` y se
+  borra con `K C,I,id`, por su identificador y nunca por rangos (ahi estan
+  tambien los montajes pendientes).
 - **Que no vuelvan** (la PARMLIB es de la instalacion): en MPFLSTxx
   `IEF234E,RETAIN(NO)` e `IEC502E,RETAIN(NO)` y `SET MPF=xx`.  Vale para
   todas las cintas del sistema.

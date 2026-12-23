@@ -1905,7 +1905,10 @@ does not acknowledge them.
   the identifiers and `K C,E,id-id` in ranges of at most 1000.  `K C,E`
   deletes only the eventual-action ones (descriptor 3): neither the WTORs
   (RM) nor the immediate ones (IM).  They remain in the SYSLOG.  Do not
-  use `K C,A`.
+  use `K C,A`.  IBM's manual gives `IEC502E` descriptor 2 (immediate
+  action), although z/OS writes it without the `*` mark of those messages:
+  if any is left, it is in `D R,I` and is deleted with `K C,I,id`, by its
+  identifier and never by ranges (the outstanding mounts are there too).
 - **Keeping them from coming back** (the PARMLIB belongs to the
   installation): in MPFLSTxx `IEF234E,RETAIN(NO)` and
   `IEC502E,RETAIN(NO)` and `SET MPF=xx`.  It applies to all the tapes of
