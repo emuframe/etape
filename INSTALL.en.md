@@ -292,7 +292,9 @@ part is only the XMIT of each release.
   IEASYSxx for the next IPL.  Needed from about 250 units in the groups of
   one allocation; always recommended.
 - **SMS, OAM and DFSMSrmm per library**: the library in ISMF with its
-  LIBRARY-ID, a storage group (it is the scratch pool of `SCRPOOL=`), the
+  LIBRARY-ID, a storage group (it is the scratch pool of `SCRPOOL=`; with two
+  media in the library, one group and one VLPOOL for each medium, both in
+  `SCRPOOL=`), the
   ACS routines, the RMM VLPOOL and the volumes with `LOCATION` = the
   library and the `MEDIANAME` of ETAPECFG.  OAM and DFSMSrmm active before
   the ACTIVATE.

@@ -116,6 +116,15 @@ Espanol: `ETAPE_BETA_LIMITS.md`.
   profile (with RMM `IGNORE`, z/OS treats it as protected).  It is not
   ETAPE's; the remedies are in `ETAPE_ADMIN_GUIDE.en.md` (stand-alone
   units).
+- **3480 and write protection:** the 3480 has no logical write protection.
+  When z/OS has to protect the volume (RACF with READ only, an RMM
+  OPENRULE, or DFSORT with `SORTOUT DISP=MOD` on a stand-alone unit), it
+  asks the operator with `IEC135A U`, as with the real unit.  ETAPE always
+  mounts write enabled: mounting the tape again does not help and the job
+  ends `413-08`.  The remedy: a 3490E, which has the protection and does
+  not ask, or IBM's, READ access to the `IEC.TAPERING` profile of the RACF
+  class FACILITY (not tested with ETAPE).  ETAPE's 3590 does not announce
+  that protection either (not tested: expect the same as on the 3480).
 
 ## 4. Operation
 
@@ -146,7 +155,7 @@ Espanol: `ETAPE_BETA_LIMITS.md`.
 
 ## 5. Version
 
-ETAPE is 0.1.0 during the beta.  Until 1.0.0, the configuration, the ETP2
+The first public beta is 0.1.0.  Until 1.0.0, the configuration, the ETP2
 protocol and the API may change between versions; each change that
 affects an installation will be stated with the version that brings it
 (`ETAPE_ADMIN_GUIDE.en.md`, 11).

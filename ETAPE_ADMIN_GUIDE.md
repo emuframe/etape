@@ -253,7 +253,7 @@ repositorio es una muestra comentada).  Registros de 80 bytes.
 | `DEVICES` | `LLLL-HHHH`, un solo rango (forma antigua; no junto a `UNITS`) | - | si (o `UNITS`) | `ETAP494E NO VALID UNITS= OR DEVICES=` |
 | `LIBRARY` | nombre SMS de la libreria, 1-8 caracteres | - | si, salvo rangos stand-alone | `ETAP498E` / `ETAP506E` (en un rango) |
 | `MEDIANAME` | `MEDIANAME` de RMM de sus volumenes (p. ej. `3480`, `3490`, `3590`) | - | igual que `LIBRARY` | `ETAP498E` / `ETAP506E` |
-| `SCRPOOL` | de 1 a 4 pools scratch separados por comas (el grupo de almacenamiento SMS que nombra el mensaje de montaje); en stand-alone, hasta 2 | - | si, salvo rangos stand-alone | `ETAP491E SCRPOOL MISSING OR INVALID` / `ETAP506E` |
+| `SCRPOOL` | de 1 a 4 pools scratch separados por comas (el grupo de almacenamiento SMS que nombra el mensaje de montaje); una libreria con dos medios (3490E: MEDIA1 y MEDIA2; 3590: MEDIA3 y MEDIA4) lleva un grupo y un VLPOOL por medio, los dos aqui: ETAPE no ve el medio que pide el trabajo, solo el pool; en stand-alone, hasta 2 | - | si, salvo rangos stand-alone | `ETAP491E SCRPOOL MISSING OR INVALID` / `ETAP506E` |
 | `DRIVETYPE` | `3480`, `3490` o `3590`: ETAPE comprueba que cada UCB del rango es de ese tipo | sin comprobar | no | `ETAP529E`; UCB de otro tipo: `ETAP254E` |
 | `MODE` | `LIBRARY` o `STANDALONE`; solo tras un `UNITS=` | `LIBRARY` | no | `ETAP521E` |
 | `COMPRESS` | `ZOSP` (comprime en z/OS con DFLTCC, un SRB por unidad), `ZOS` o `NONE` | sin compresion | no | `ETAP529E` |
@@ -1228,7 +1228,9 @@ liberarlo): la linea del log, el evento y el aviso salen entonces, sin
 esperar a la cuenta siguiente.  Un montaje scratch de una libreria
 stand-alone toma cualquiera de sus volumenes scratch, sea del medio que
 sea (z/OS no pide un medio): `ETAP522E` solo llega cuando no le queda
-ninguno en ningun medio.
+ninguno en ningun medio, o cuando esa unidad acaba de devolver ocho seguidos
+sin escribir (casi siempre porque z/OS los rechaza: falta la regla de RMM
+para esos volumenes; el log del servidor lo dice, y pasa solo a los 120 s).
 
 - Umbral: el `scratch_threshold` de la libreria para ese medio (4.2) o,
   sin el, el 10 % de los volumenes del medio, redondeado hacia arriba (al
@@ -1815,6 +1817,9 @@ deberia liberar su resto entonces (no medido).
 
 FORCE de ETAPESRV, VARY ONLINE a mano de sus unidades con la STC activa,
 o un IPL "para limpiar": no hacen falta y algunos dejan las unidades peor.
+La unica excepcion es una unidad asignada y encajonada (`A-BOX` en
+`D U,,,dddd,1`): la recupera el operador con `V dddd,ONLINE,UNCOND`, como a
+cualquier unidad de cinta; ETAPESRV no lo hace.
 
 ### 9.7 Un DEACTIVATE o un ACTIVATE rechazados por lectores que no salen
 
@@ -2024,10 +2029,9 @@ Para automatizar la consola, los que piden atencion del operador:
 
 ## 11. Version del producto
 
-ETAPE se numera 0.MENOR.PARCHE (hoy **0.1.0**) y lo seguira siendo hasta
-su lanzamiento publico: los builds de desarrollo no cambian la version.
-Desde entonces el MENOR subira con cada hito que cambie el comportamiento
-y el PARCHE con cada arreglo; 1.0.0 llegara cuando el producto cumpla sus
+ETAPE se numera 0.MENOR.PARCHE (hoy **0.1.0**, la primera beta
+publica).  Un cambio del producto es una version nueva: el MENOR sube cuando
+cambia el comportamiento y el PARCHE con un arreglo; 1.0.0 llegara cuando el producto cumpla sus
 criterios de estabilidad.  Una sola
 fuente, el fichero `VERSION`: la STC la dice al
 arrancar (`ETAP001I ETAPE 0.1.0 STARTED`), en el ACTIVATE y el DEACTIVATE

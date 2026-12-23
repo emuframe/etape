@@ -300,7 +300,8 @@ z/OS es solo el XMIT de cada release.
   unidades en los grupos de una asignacion; recomendada siempre.
 - **SMS, OAM y DFSMSrmm por libreria**: la libreria en ISMF con su
   LIBRARY-ID, un grupo de almacenamiento (es el pool scratch de
-  `SCRPOOL=`), las ACS, el VLPOOL de RMM y los volumenes con `LOCATION` = la
+  `SCRPOOL=`; con dos medios en la libreria, un grupo y un VLPOOL por
+  medio, los dos en `SCRPOOL=`), las ACS, el VLPOOL de RMM y los volumenes con `LOCATION` = la
   libreria y el `MEDIANAME` de ETAPECFG.  OAM y DFSMSrmm activos antes del
   ACTIVATE.
 - **Unidades stand-alone**: sin libreria de SMS ni OAM, pero con dos

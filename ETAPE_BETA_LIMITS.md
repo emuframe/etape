@@ -113,6 +113,16 @@ English: `ETAPE_BETA_LIMITS.en.md`.
   perfil TAPEVOL (con RMM `IGNORE`, z/OS lo trata como protegido).  No es
   de ETAPE; los remedios, en `ETAPE_ADMIN_GUIDE.md` (unidades
   stand-alone).
+- **3480 y proteccion contra escritura:** la 3480 no tiene proteccion
+  logica.  Si z/OS tiene que proteger el volumen (RACF solo con READ, un
+  OPENRULE de RMM, o un DFSORT con `SORTOUT DISP=MOD` en una stand-alone),
+  pide `IEC135A U` al operador, como con la unidad real.  ETAPE monta
+  siempre con la escritura permitida: volver a montar la cinta no lo
+  arregla y el trabajo acaba `413-08`.  Remedio: una 3490E, que tiene la
+  proteccion y no lo pide, o el de IBM, permiso READ sobre el perfil
+  `IEC.TAPERING` de la clase FACILITY de RACF (sin probar con ETAPE).  La
+  3590 de ETAPE tampoco anuncia esa proteccion (sin probar: contar con lo
+  mismo que en la 3480).
 
 ## 4. Operacion
 
@@ -141,7 +151,7 @@ English: `ETAPE_BETA_LIMITS.en.md`.
 
 ## 5. Version
 
-ETAPE es 0.1.0 durante la beta.  Hasta la 1.0.0, la configuracion, el
+La primera beta publica es la 0.1.0.  Hasta la 1.0.0, la configuracion, el
 protocolo ETP2 y la API pueden cambiar entre versiones; cada cambio que
 afecte a una instalacion se dira con la version que lo trae
 (`ETAPE_ADMIN_GUIDE.md`, 11).

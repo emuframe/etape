@@ -3,7 +3,7 @@
 For z/OS system programmers and for anyone who reviews ETAPE from the IOS
 or DFSMS side.  It says what ETAPE uses from z/OS, why it enters the I/O
 path at the STARTIO entry, with which safeguards, and what to expect from
-IBM and from ETAPE.  Product version: 0.1.0, before the public launch.
+IBM and from ETAPE.  Product version: 0.1.0, the first public beta.
 State as of 2026-11-20.  Spanish (the reference text):
 `ETAPE_ZOS_INTERFACES.md`.
 
