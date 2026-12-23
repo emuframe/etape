@@ -1,6 +1,6 @@
 # Emuframe Tape Server (ETAPE): known limits of the beta
 
-What ETAPE 0.1.0 does not do yet, what is not measured, and what to know
+What ETAPE 0.1.1 does not do yet, what is not measured, and what to know
 before putting it in front of real work.  Each point says what happens,
 what to do and where the detail is.  ETAPE is not an IBM product: IBM
 neither supports nor endorses it (`ETAPE_ZOS_INTERFACES.en.md`, 4).

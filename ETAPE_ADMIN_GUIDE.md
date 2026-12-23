@@ -81,37 +81,40 @@ recupera **sin IPL** (seccion 9).
 4. `S ETAPESRV` y `F ETAPESRV,ACTIVATE` (otra vez solo tras `ETAP013E` o
    tras un DEACTIVATE; si no, `ETAP081W`).
 
-Mensajes esperados del ACTIVATE: un `ETAP505I` por rango de libreria
-(o `ETAP525I` si es stand-alone; con `DEVICES=`, `ETAP490I` con los
-pools), `ETAP510I nnn UNIT(S) VARIED ONLINE BY ETAPE`, `ETAP440I` (la
-direccion del servidor, en cada intento), `ETAP014I TCP CONNECTED OK`
-y, el ultimo, `ETAP010I ETAPE 0.1.0 ACTIVATED` (con la version del
-producto): solo sale cuando ETAPE sirve sus unidades (nucleo, unidades y
-servidor).  Tras un IPL, el primer ACTIVATE dice ademas una vez `ETAP567I`
-y `ETAP574I` (los pares name/token) y, con un bloque de paso nuevo, `ETAP569I`.
-En un sistema que arranco con un build anterior a los pares `ZETECT`,
-`ZETCHN` y `ZETLDGR1` y se actualizo sin IPL, el primer ACTIVATE dice
-`ETAP567I` y `ETAP743I` (toma la ECT y el registro de areas con los
-nombres nuevos; los anteriores quedan hasta el IPL) y crea un nucleo de
-canal nuevo, unos 3,1 MB de ECSA fija, una vez.  `ETAP744W` (el
-registro de areas con dos nombres: una vuelta a un build anterior
-despues de un IPL con este; ETAPE usa el del nombre anterior, el mismo
-que ese build) y `ETAP745W` (la consulta del nombre fallo dos veces:
-ese arranque usa un registro solo suyo y no libera nada de una
-instancia anterior) no piden ninguna accion; si `ETAP745W` sale en cada
-arranque, guardar el SYSLOG y abrir un incidente.  Sin conexion con el servidor sale `ETAP013E SERVER NOT
-CONNECTED - ACTIVATE TO RETRY` y ningun `ETAP010I`: ETAPE queda activo sin
-servidor (sus unidades ONLINE, los montajes esperando) y, con el servidor
-otra vez arriba, otro `F ETAPESRV,ACTIVATE` conecta (`ETAP575I`,
-`ETAP014I`, `ETAP010I`) y sirve lo que espera, tambien con trabajos en
-las unidades.  Solo si un cierre de la conexion quedo
-dudoso sale `ETAP576E TCP TASK NOT RESTARTABLE - P AND S ETAPESRV`: ahi
-hacen falta `P` y `S`.  Un ACTIVATE rechazado acaba siempre en
-`ETAP082E` (o `ETAP083E`).
-En una version de z/OS que ETAPE no tiene validada (hoy valen 3.1 y
-3.2) el ACTIVATE se niega antes de tocar nada de IOS: `ETAP565E Z/OS
-vv.rr.mm NOT VALIDATED FOR ETAPE - ACTIVATE REJECTED` y `ETAP082E`; no
-hay override.  Con `DEBUG=YES` la version aceptada sale en `ETAP566I`.
+Mensajes esperados del ACTIVATE: un `ETAP505I` por rango de libreria (o
+`ETAP525I` si es stand-alone; con `DEVICES=`, `ETAP490I` con los pools),
+`ETAP510I nnn UNIT(S) VARIED ONLINE BY ETAPE`, `ETAP440I` (la direccion del
+servidor, en cada intento), `ETAP014I TCP CONNECTED OK` y, el ultimo,
+`ETAP010I ETAPE 0.1.1 ACTIVATED` (con la version del producto): solo sale
+cuando ETAPE sirve sus unidades (nucleo, unidades y servidor).  Tras un IPL,
+el primer ACTIVATE dice ademas una vez `ETAP567I` y `ETAP574I` (los pares
+name/token) y, con un bloque de paso nuevo, `ETAP569I`.  En un sistema que
+arranco con un build anterior a los pares `ZETECT`, `ZETCHN` y `ZETLDGR1` y
+se actualizo sin IPL, el primer ACTIVATE dice `ETAP567I` y `ETAP743I` (toma
+la ECT y el registro de areas con los nombres nuevos; los anteriores quedan
+hasta el IPL) y crea un nucleo de canal nuevo, unos 3,1 MB de ECSA fija, una
+vez.  `ETAP744W` (el registro de areas con dos nombres: una vuelta a un
+build anterior despues de un IPL con este; ETAPE usa el del nombre anterior,
+el mismo que ese build) y `ETAP745W` (la consulta del nombre fallo dos
+veces: ese arranque usa un registro solo suyo y no libera nada de una
+instancia anterior) no piden ninguna accion, salvo que a `ETAP745W` le sigan
+`ETAP297E` y `ETAP082E`: ese ACTIVATE se rechazo antes de cambiar nada;
+repetir `F ETAPESRV,ACTIVATE` y, si se rechaza otra vez, `C ETAPESRV`,
+`S ETAPESRV` y `F ETAPESRV,ACTIVATE` (9.7, punto 4).  Si `ETAP745W` sale en
+cada arranque, guardar el SYSLOG y abrir un incidente.  Sin conexion con el
+servidor sale `ETAP013E SERVER NOT CONNECTED - ACTIVATE TO RETRY` y ningun
+`ETAP010I`: ETAPE queda activo sin servidor (sus unidades ONLINE, los
+montajes esperando) y, con el servidor otra vez arriba, otro
+`F ETAPESRV,ACTIVATE` conecta (`ETAP575I`, `ETAP014I`, `ETAP010I`) y sirve
+lo que espera, tambien con trabajos en las unidades.  Solo si un cierre de
+la conexion quedo dudoso sale
+`ETAP576E TCP TASK NOT RESTARTABLE - P AND S ETAPESRV`: ahi hacen falta `P`
+y `S`.  Un ACTIVATE rechazado acaba siempre en `ETAP082E` (o `ETAP083E`).
+En una version de z/OS que ETAPE no tiene validada (hoy valen 3.1 y 3.2) el
+ACTIVATE se niega antes de tocar nada de IOS:
+`ETAP565E Z/OS vv.rr.mm NOT VALIDATED FOR ETAPE - ACTIVATE REJECTED` y
+`ETAP082E`; no hay override.  Con `DEBUG=YES` la version aceptada sale en
+`ETAP566I`.
 
 **La puerta de maquina.**  Por defecto la beta solo se activa en IBM Z
 Development and Test Environment o en un entorno equivalente que z/OS
@@ -139,10 +142,10 @@ ellas.
 
 1. `F ETAPESRV,DEACTIVATE`: espera `ETAP011I`.  Pone OFFLINE sus unidades
    libres (`ETAP512I`).
-2. `P ETAPESRV`: `ETAP099I ETAPE 0.1.0 ENDED`.
+2. `P ETAPESRV`: `ETAP099I ETAPE 0.1.1 ENDED`.
 
 Al arrancar la STC dice el nombre del producto y su version:
-`ETAP000I EMUFRAME TAPE SERVER` y `ETAP001I ETAPE 0.1.0 STARTED` (seccion
+`ETAP000I EMUFRAME TAPE SERVER` y `ETAP001I ETAPE 0.1.1 STARTED` (seccion
 11), y `ETAP005I READY FOR COMMANDS` cuando ya acepta ordenes: desde ahi,
 `F ETAPESRV,ACTIVATE`.  Sus ordenes VARY las da con IEEVARYD, sin consola
 propia.
@@ -1858,6 +1861,9 @@ No hace falta un IPL:
 4. Repetir lo que se rechazaba: el DEACTIVATE, el RECOVER,UNIT= o el
    ACTIVATE (tras `ETAP297E`, otra vez `F ETAPESRV,ACTIVATE` en la STC
    nueva: ahora reclama la anterior).
+   Si `ETAP297E` se repite, esa STC no acaba con `P ETAPESRV` (`ETAP252E`
+   con R=4 y `ETAP240W`): `C ETAPESRV` la acaba sin cambiar nada de la
+   anterior, y un START nuevo y su ACTIVATE lo intentan otra vez.
    Si el DEACTIVATE dice ahora `ETAP300W`, queda el final pendiente de
    una E/S: `C ETAPESRV`, `S ETAPESRV` y `ACTIVATE` (9.4).
 
@@ -2029,12 +2035,12 @@ Para automatizar la consola, los que piden atencion del operador:
 
 ## 11. Version del producto
 
-ETAPE se numera 0.MENOR.PARCHE (hoy **0.1.0**, la primera beta
-publica).  Un cambio del producto es una version nueva: el MENOR sube cuando
+ETAPE se numera 0.MENOR.PARCHE (hoy **0.1.1**, un arreglo de
+la beta publica).  Un cambio del producto es una version nueva: el MENOR sube cuando
 cambia el comportamiento y el PARCHE con un arreglo; 1.0.0 llegara cuando el producto cumpla sus
 criterios de estabilidad.  Una sola
 fuente, el fichero `VERSION`: la STC la dice al
-arrancar (`ETAP001I ETAPE 0.1.0 STARTED`), en el ACTIVATE y el DEACTIVATE
+arrancar (`ETAP001I ETAPE 0.1.1 STARTED`), en el ACTIVATE y el DEACTIVATE
 (`ETAP010I`, `ETAP011I`) y al acabar (`ETAP099I`); el servidor al arrancar
 (`"product"` en su linea de escucha) y la API en `GET /api/v1/status`
 (`product`), que la web muestra en el Resumen.  No es la version del

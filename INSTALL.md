@@ -121,7 +121,7 @@ secciones 2 a 6.
    IODF nuevo** (en IBM Z Development and Test Environment, ademas
    reiniciar el entorno con el mapa de dispositivos nuevo): es el paso mas
    largo de la instalacion, empezarlo el primer dia.
-4. Subir `etape-zos-0.1.0.xmit` en binario a `SYS2.ETAPE.XMIT` (seccion 3)
+4. Subir `etape-zos-0.1.1.xmit` en binario a `SYS2.ETAPE.XMIT` (seccion 3)
    y lanzar `ETAPEINS.jcl`, de la carpeta `zos` de los datos: recibe la
    biblioteca y escribe ETAPECFG, el procedimiento ETAPESRV y el miembro
    PROGET (la APF y las salidas).  Todos sus pasos, RC 0.  Es para una
@@ -197,7 +197,7 @@ que); 2 una respuesta que falta o no vale.
 
 | Pieza | Donde se publica | Destino |
 |---|---|---|
-| Biblioteca de carga de z/OS (los cuatro modulos de abajo) | `etape-zos-0.1.0.xmit`, en la release de GitHub de la version | `hlq.ETAPE.LOADLIB`, autorizada APF |
+| Biblioteca de carga de z/OS (los cuatro modulos de abajo) | `etape-zos-0.1.1.xmit`, en la release de GitHub de la version | `hlq.ETAPE.LOADLIB`, autorizada APF |
 | Procedimiento de la STC | `ETAPESRV_PROC.jcl` | una PROCLIB, miembro `ETAPESRV` |
 | Configuracion (muestra comentada) | `ETAPECFG.cfg` | `hlq.ETAPE.CONFIG(ETAPECFG)` |
 | Trabajos de scratch | `EXPROC.jcl`, `SCRDELTA.jcl`, `SCRDALOC.jcl`, `SCRFULL.jcl` | `hlq.ETAPE.JCL` |
@@ -435,7 +435,7 @@ y lo que no.
 
 De la release de GitHub de la version, en el PC:
 
-- `etape-zos-0.1.0.xmit`: la biblioteca de carga de z/OS (seccion 1).
+- `etape-zos-0.1.1.xmit`: la biblioteca de carga de z/OS (seccion 1).
 - `SHA256SUMS`: la suma SHA-256 de cada fichero de la release.
 
 **Antes de subir nada a z/OS**, comprobar la suma.  En Linux (con
@@ -449,14 +449,14 @@ En Windows (PowerShell), y comparar el `Hash` con la linea del fichero en
 `SHA256SUMS` (las mayusculas no cuentan):
 
 ```
-Get-FileHash -Algorithm SHA256 etape-zos-0.1.0.xmit
+Get-FileHash -Algorithm SHA256 etape-zos-0.1.1.xmit
 ```
 
 Y su procedencia, con la CLI de GitHub (`OWNER/REPO` es el repositorio de
 ETAPE en GitHub):
 
 ```
-gh attestation verify etape-zos-0.1.0.xmit --repo OWNER/REPO
+gh attestation verify etape-zos-0.1.1.xmit --repo OWNER/REPO
 ```
 
 Cada fichero de la release lleva una atestacion de Sigstore que hace el
@@ -486,12 +486,12 @@ comprobacion falla, no subir el fichero.
    ftp <direccion de z/OS>
    binary
    quote site recfm=fb lrecl=80 blksize=3120
-   put etape-zos-0.1.0.xmit 'hlq.ETAPE.XMIT'
+   put etape-zos-0.1.1.xmit 'hlq.ETAPE.XMIT'
    quit
    ```
 
    O con la subida de ficheros de z/OSMF o de Zowe en modo binario (por
-   ejemplo `zowe zos-files upload file-to-data-set etape-zos-0.1.0.xmit
+   ejemplo `zowe zos-files upload file-to-data-set etape-zos-0.1.1.xmit
    "hlq.ETAPE.XMIT" --binary`).
 
 3. Recibirlo en una biblioteca que todavia no existe: RECEIVE la crea con
@@ -740,7 +740,7 @@ en `/data`.
    construida en `web/dist`):
 
    ```
-   docker build -f docker/Dockerfile -t etape-server:0.1.0 .
+   docker build -f docker/Dockerfile -t etape-server:0.1.1 .
    ```
 
 2. El volumen con la configuracion (`ETAPE_CONFIG=/data/etape.json`) y una
@@ -751,7 +751,7 @@ en `/data`.
    y la web solo en el loopback del contenedor:
 
    ```
-   docker run -d --name etape-server -v etape-data:/data -p 3490:3490 etape-server:0.1.0
+   docker run -d --name etape-server -v etape-data:/data -p 3490:3490 etape-server:0.1.1
    ```
 
    Las herramientas se usan desde dentro:
@@ -769,7 +769,7 @@ en `/data`.
 
      ```
      docker run --rm -it -v etape-data:/data --entrypoint python \
-       etape-server:0.1.0 /app/tools/etape_users.py add admin --role admin-seguridad
+       etape-server:0.1.1 /app/tools/etape_users.py add admin --role admin-seguridad
      ```
 
    - Un certificado y su clave en una carpeta que el usuario del
@@ -783,7 +783,7 @@ en `/data`.
      ```
      docker run -d --name etape-server -v etape-data:/data \
        -v "$PWD/certs:/certs:ro" -p 3490:3490 -p 3495:3495 \
-       etape-server:0.1.0 /data/etape.json --host 0.0.0.0 --port 3490 \
+       etape-server:0.1.1 /data/etape.json --host 0.0.0.0 --port 3490 \
        --api-host 0.0.0.0 --api-port 3495 \
        --api-tls-cert /certs/api.pem --api-tls-key /certs/api.key
      ```
@@ -1033,7 +1033,7 @@ Despues:
    `/opt/etape` como `/opt/etape-0.1.0`).  La carpeta de datos no se toca.
    En Docker, la imagen nueva se construye desde esa carpeta ya
    sustituida (su `VERSION` va dentro de la imagen) con su version
-   (`docker build ... -t etape-server:0.2.0`), y un contenedor nuevo con el
+   (`docker build ... -t etape-server:0.1.1`), y un contenedor nuevo con el
    mismo volumen (`docker rm etape-server` y el mismo `docker run` con la
    imagen nueva); la imagen anterior se queda.
 6. Arrancar el servidor (`systemctl start etape-server`, `-Start` o el
@@ -1048,8 +1048,8 @@ Despues:
 ### 7.2 La parte de z/OS
 
 1. Descargar, verificar y recibir el XMIT de la version nueva (seccion 3)
-   en una biblioteca nueva, por ejemplo `hlq.ETAPE.V020.LOADLIB` para la
-   0.2.0, y autorizarla APF (seccion 4, punto 1).
+   en una biblioteca nueva, por ejemplo `hlq.ETAPE.V011.LOADLIB` para la
+   0.1.1, y autorizarla APF (seccion 4, punto 1).
 2. Leer las notas de la version: dicen si cambian `IFG019VM` o `ETAPUX20`
    y cualquier otro paso.
 3. Con la STC parada (7.1, punto 2), poner la biblioteca nueva en todo lo
@@ -1131,7 +1131,9 @@ un `F ETAPESRV,DEACTIVATE` normal (`ETAP011I`).
   HOOK`, y su `F ETAPESRV,DEACTIVATE` sin ACTIVATE responde `ETAP084W NOT
   ACTIVE - IGNORED`.
 - **Si ya se arranco la version nueva y se ve uno de esos mensajes:**
-  `P ETAPESRV`, volver a la biblioteca anterior (su `STEPLIB` y, si ya
+  `P ETAPESRV` (tras `ETAP297E` puede rechazarse, con `ETAP252E` y
+  `ETAP240W`: entonces `C ETAPESRV`, que no cambia nada de la que murio),
+  volver a la biblioteca anterior (su `STEPLIB` y, si ya
   se recargaron las salidas de la nueva, los tres `SETPROG EXIT,DELETE`
   y los tres `ADD` de la seccion 4 con esa biblioteca), hacer el ciclo
   del primer punto y despues volver a la version nueva.  No hace falta

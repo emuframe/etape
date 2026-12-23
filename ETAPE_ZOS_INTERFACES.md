@@ -3,7 +3,7 @@
 Para programadores de sistemas z/OS y para quien revise ETAPE desde IOS o
 DFSMS.  Cuenta que usa ETAPE de z/OS, por que entra en la E/S por la
 entrada de STARTIO, con que salvaguardas, y que se puede esperar de IBM y
-de ETAPE.  Version del producto: 0.1.0, la primera beta publica.
+de ETAPE.  Version del producto: 0.1.1, beta publica.
 Estado a 20-11-2026.  English: `ETAPE_ZOS_INTERFACES.en.md`.
 
 Reglas de este documento:

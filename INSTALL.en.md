@@ -116,7 +116,7 @@ it does, and how to do it by hand, is in sections 2 to 6.
    with the new IODF** (on IBM Z Development and Test Environment, also a
    restart of the environment with the new device map): it is the longest
    step of the installation, start it on the first day.
-4. Upload `etape-zos-0.1.0.xmit` in binary to `SYS2.ETAPE.XMIT` (section 3)
+4. Upload `etape-zos-0.1.1.xmit` in binary to `SYS2.ETAPE.XMIT` (section 3)
    and submit `ETAPEINS.jcl`, from the `zos` folder of the data: it
    receives the library and writes ETAPECFG, the ETAPESRV procedure and
    the PROGET member (APF and the exits).  Every step, RC 0.  It is for a
@@ -191,7 +191,7 @@ missing or not valid.
 
 | Piece | Where it is published | Destination |
 |---|---|---|
-| z/OS load library (the four modules below) | `etape-zos-0.1.0.xmit`, in the version's GitHub release | `hlq.ETAPE.LOADLIB`, APF-authorized |
+| z/OS load library (the four modules below) | `etape-zos-0.1.1.xmit`, in the version's GitHub release | `hlq.ETAPE.LOADLIB`, APF-authorized |
 | STC procedure | `ETAPESRV_PROC.jcl` | a PROCLIB, member `ETAPESRV` |
 | Configuration (commented sample) | `ETAPECFG.cfg` | `hlq.ETAPE.CONFIG(ETAPECFG)` |
 | Scratch jobs | `EXPROC.jcl`, `SCRDELTA.jcl`, `SCRDALOC.jcl`, `SCRFULL.jcl` | `hlq.ETAPE.JCL` |
@@ -427,7 +427,7 @@ it is what is known and what is not.
 
 From the version's GitHub release, on the PC:
 
-- `etape-zos-0.1.0.xmit`: the z/OS load library (section 1).
+- `etape-zos-0.1.1.xmit`: the z/OS load library (section 1).
 - `SHA256SUMS`: the SHA-256 sum of each file of the release.
 
 **Before uploading anything to z/OS**, check the sum.  On Linux (with
@@ -441,14 +441,14 @@ On Windows (PowerShell), and compare the `Hash` with the file's line in
 `SHA256SUMS` (case does not matter):
 
 ```
-Get-FileHash -Algorithm SHA256 etape-zos-0.1.0.xmit
+Get-FileHash -Algorithm SHA256 etape-zos-0.1.1.xmit
 ```
 
 And its provenance, with the GitHub CLI (`OWNER/REPO` is the ETAPE
 repository on GitHub):
 
 ```
-gh attestation verify etape-zos-0.1.0.xmit --repo OWNER/REPO
+gh attestation verify etape-zos-0.1.1.xmit --repo OWNER/REPO
 ```
 
 Each file of the release carries a Sigstore attestation made by the
@@ -477,12 +477,12 @@ owner's z/OS, not on GitHub.  If a check fails, do not upload the file.
    ftp <z/OS address>
    binary
    quote site recfm=fb lrecl=80 blksize=3120
-   put etape-zos-0.1.0.xmit 'hlq.ETAPE.XMIT'
+   put etape-zos-0.1.1.xmit 'hlq.ETAPE.XMIT'
    quit
    ```
 
    Or with the z/OSMF or Zowe file upload in binary mode (for example
-   `zowe zos-files upload file-to-data-set etape-zos-0.1.0.xmit
+   `zowe zos-files upload file-to-data-set etape-zos-0.1.1.xmit
    "hlq.ETAPE.XMIT" --binary`).
 
 3. Receive it into a library that does not exist yet: RECEIVE creates it
@@ -735,7 +735,7 @@ unprivileged user (uid 1000) and its data goes in a volume mounted at
    built in `web/dist`):
 
    ```
-   docker build -f docker/Dockerfile -t etape-server:0.1.0 .
+   docker build -f docker/Dockerfile -t etape-server:0.1.1 .
    ```
 
 2. The volume with the configuration (`ETAPE_CONFIG=/data/etape.json`) and
@@ -746,7 +746,7 @@ unprivileged user (uid 1000) and its data goes in a volume mounted at
    and the web only on the container's loopback:
 
    ```
-   docker run -d --name etape-server -v etape-data:/data -p 3490:3490 etape-server:0.1.0
+   docker run -d --name etape-server -v etape-data:/data -p 3490:3490 etape-server:0.1.1
    ```
 
    The tools are used from inside:
@@ -764,7 +764,7 @@ unprivileged user (uid 1000) and its data goes in a volume mounted at
 
      ```
      docker run --rm -it -v etape-data:/data --entrypoint python \
-       etape-server:0.1.0 /app/tools/etape_users.py add admin --role admin-seguridad
+       etape-server:0.1.1 /app/tools/etape_users.py add admin --role admin-seguridad
      ```
 
    - A certificate and its key in a folder that the container's user
@@ -778,7 +778,7 @@ unprivileged user (uid 1000) and its data goes in a volume mounted at
      ```
      docker run -d --name etape-server -v etape-data:/data \
        -v "$PWD/certs:/certs:ro" -p 3490:3490 -p 3495:3495 \
-       etape-server:0.1.0 /data/etape.json --host 0.0.0.0 --port 3490 \
+       etape-server:0.1.1 /data/etape.json --host 0.0.0.0 --port 3490 \
        --api-host 0.0.0.0 --api-port 3495 \
        --api-tls-cert /certs/api.pem --api-tls-key /certs/api.key
      ```
@@ -1024,7 +1024,7 @@ step) and prepare the new z/OS library (7.2, points 1 and 2).  Then:
    example `/opt/etape` as `/opt/etape-0.1.0`).  The data folder is not
    touched.  In Docker, the new image is built from that folder once
    replaced (its `VERSION` goes into the image) with its version (`docker
-   build ... -t etape-server:0.2.0`), and a new container with the same
+   build ... -t etape-server:0.1.1`), and a new container with the same
    volume (`docker rm etape-server` and the same `docker run` with the new
    image); the previous image stays.
 6. Start the server (`systemctl start etape-server`, `-Start` or the
@@ -1039,7 +1039,7 @@ step) and prepare the new z/OS library (7.2, points 1 and 2).  Then:
 ### 7.2 The z/OS part
 
 1. Download, verify and receive the new version's XMIT (section 3) into
-   a new library, for example `hlq.ETAPE.V020.LOADLIB` for 0.2.0, and
+   a new library, for example `hlq.ETAPE.V011.LOADLIB` for 0.1.1, and
    APF-authorize it (section 4, point 1).
 2. Read the release notes: they say whether `IFG019VM` or `ETAPUX20`
    change, and any other step.
@@ -1122,12 +1122,13 @@ server's previous installation, until the new version has done a normal
   `F ETAPESRV,DEACTIVATE` without ACTIVATE answers `ETAP084W NOT ACTIVE -
   IGNORED`.
 - **If the new version was already started and one of those messages
-  appears:** `P ETAPESRV`, go back to the previous library (its
-  `STEPLIB` and, if the new one's exits were already reloaded, the three
-  `SETPROG EXIT,DELETE` and the three `ADD` of section 4 with that
-  library), do the cycle of the first point and then go back to the new
-  version.  No IPL is needed; without the previous library, on the other
-  hand, it would be the only way out.
+  appears:** `P ETAPESRV` (after `ETAP297E` it can be refused, with
+  `ETAP252E` and `ETAP240W`: then `C ETAPESRV`, which changes nothing of the
+  one that died), go back to the previous library (its `STEPLIB` and, if the
+  new one's exits were already reloaded, the three `SETPROG EXIT,DELETE` and
+  the three `ADD` of section 4 with that library), do the cycle of the first
+  point and then go back to the new version.  No IPL is needed; without the
+  previous library, on the other hand, it would be the only way out.
 
 ## 8. Backup and restore
 

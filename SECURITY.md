@@ -30,7 +30,7 @@ install must be exactly what was published.
 
 ```
 sha256sum -c SHA256SUMS --ignore-missing
-gh attestation verify etape-zos-0.1.0.xmit --repo emuframe/etape
+gh attestation verify etape-zos-0.1.1.xmit --repo emuframe/etape
 ```
 
 - `SHA256SUMS` proves the file is complete and unchanged.

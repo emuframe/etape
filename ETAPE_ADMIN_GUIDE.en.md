@@ -86,33 +86,34 @@ Expected messages of the ACTIVATE: one `ETAP505I` per library range (or
 `ETAP525I` if it is stand-alone; with `DEVICES=`, `ETAP490I` with the
 pools), `ETAP510I nnn UNIT(S) VARIED ONLINE BY ETAPE`, `ETAP440I` (the
 server address, at each attempt), `ETAP014I TCP CONNECTED OK` and, the
-last one, `ETAP010I ETAPE 0.1.0 ACTIVATED` (with the product version):
-it appears only when ETAPE serves its units (core, units and server).
-After an IPL, the first ACTIVATE also says `ETAP567I` and `ETAP574I`
-once (the name/token pairs) and, with a new pass-through block,
-`ETAP569I`.  On a system started with a build before the pairs
-`ZETECT`, `ZETCHN` and `ZETLDGR1` and updated without an IPL, the
-first ACTIVATE says `ETAP567I` and `ETAP743I` (it takes the ECT and
-the area ledger under the new names; the former ones stay until the
-IPL) and creates a new channel core, about 3.1 MB of fixed ECSA, once.
-`ETAP744W` (the area ledger under two names: a return to an earlier
-build after an IPL with this one; ETAPE uses the former name's, the
-same one that build uses) and `ETAP745W` (the name lookup failed
-twice: that start uses a ledger of its own and frees nothing of an
-earlier instance) need no action; if `ETAP745W` comes at every start,
-keep the SYSLOG and open an incident.  Without a connection to the
-server it says `ETAP013E SERVER
-NOT CONNECTED - ACTIVATE TO RETRY` and no `ETAP010I`: ETAPE stays active
-without a server (its units ONLINE, the mounts waiting) and, with the
-server up again, another `F ETAPESRV,ACTIVATE` connects (`ETAP575I`,
-`ETAP014I`, `ETAP010I`) and serves what is waiting, also with jobs on the
-units.  Only if a close of the connection was left in
-doubt does it say `ETAP576E TCP TASK NOT RESTARTABLE - P AND S ETAPESRV`:
-then `P` and `S` are needed.  A refused ACTIVATE always ends in
-`ETAP082E` (or `ETAP083E`).
-On a z/OS release that ETAPE has not validated (today 3.1 and 3.2 are
-valid) the ACTIVATE refuses before touching anything in IOS: `ETAP565E
-Z/OS vv.rr.mm NOT VALIDATED FOR ETAPE - ACTIVATE REJECTED` and
+last one, `ETAP010I ETAPE 0.1.1 ACTIVATED` (with the product version): it
+appears only when ETAPE serves its units (core, units and server).  After
+an IPL, the first ACTIVATE also says `ETAP567I` and `ETAP574I` once (the
+name/token pairs) and, with a new pass-through block, `ETAP569I`.  On a
+system started with a build before the pairs `ZETECT`, `ZETCHN` and
+`ZETLDGR1` and updated without an IPL, the first ACTIVATE says `ETAP567I`
+and `ETAP743I` (it takes the ECT and the area ledger under the new names;
+the former ones stay until the IPL) and creates a new channel core, about
+3.1 MB of fixed ECSA, once.  `ETAP744W` (the area ledger under two names:
+a return to an earlier build after an IPL with this one; ETAPE uses the
+former name's, the same one that build uses) and `ETAP745W` (the name
+lookup failed twice: that start uses a ledger of its own and frees nothing
+of an earlier instance) need no action, unless `ETAP297E` and `ETAP082E`
+follow `ETAP745W`: that ACTIVATE was refused before it changed anything;
+give `F ETAPESRV,ACTIVATE` again and, if it is refused again,
+`C ETAPESRV`, `S ETAPESRV` and `F ETAPESRV,ACTIVATE` (9.7, point 4).  If
+`ETAP745W` comes at every start, keep the SYSLOG and open an incident.
+Without a connection to the server it says
+`ETAP013E SERVER NOT CONNECTED - ACTIVATE TO RETRY` and no `ETAP010I`:
+ETAPE stays active without a server (its units ONLINE, the mounts waiting)
+and, with the server up again, another `F ETAPESRV,ACTIVATE` connects
+(`ETAP575I`, `ETAP014I`, `ETAP010I`) and serves what is waiting, also with
+jobs on the units.  Only if a close of the connection was left in doubt
+does it say `ETAP576E TCP TASK NOT RESTARTABLE - P AND S ETAPESRV`: then
+`P` and `S` are needed.  A refused ACTIVATE always ends in `ETAP082E` (or
+`ETAP083E`).  On a z/OS release that ETAPE has not validated (today 3.1
+and 3.2 are valid) the ACTIVATE refuses before touching anything in IOS:
+`ETAP565E Z/OS vv.rr.mm NOT VALIDATED FOR ETAPE - ACTIVATE REJECTED` and
 `ETAP082E`; there is no override.  With `DEBUG=YES` the accepted release
 appears in `ETAP566I`.
 
@@ -142,10 +143,10 @@ ONLINE.
 
 1. `F ETAPESRV,DEACTIVATE`: wait for `ETAP011I`.  It varies its free units
    OFFLINE (`ETAP512I`).
-2. `P ETAPESRV`: `ETAP099I ETAPE 0.1.0 ENDED`.
+2. `P ETAPESRV`: `ETAP099I ETAPE 0.1.1 ENDED`.
 
 When it starts, the STC says the product name and its version:
-`ETAP000I EMUFRAME TAPE SERVER` and `ETAP001I ETAPE 0.1.0 STARTED`
+`ETAP000I EMUFRAME TAPE SERVER` and `ETAP001I ETAPE 0.1.1 STARTED`
 (section 11), and `ETAP005I READY FOR COMMANDS` when it accepts commands:
 from then on, `F ETAPESRV,ACTIVATE`.  It issues its VARY commands with
 IEEVARYD, without a console of its own.
@@ -1872,6 +1873,9 @@ No IPL is needed:
    STC: it now reclaims the old one).  If
    the DEACTIVATE now says `ETAP300W`, the end of an I/O is still
    pending: `C ETAPESRV`, `S ETAPESRV` and `ACTIVATE` (9.4).
+   If `ETAP297E` comes again, `P ETAPESRV` does not end that STC
+   (`ETAP252E` with R=4 and `ETAP240W`): `C ETAPESRV` ends it and changes
+   nothing of the earlier one; a new START and its ACTIVATE try again.
 
 `ETAP731I NO STRANDED READER`: no count was there and the order did
 nothing (it neither closed the entry nor took units offline).  A job
@@ -2046,12 +2050,12 @@ attention:
 
 ## 11. Product version
 
-ETAPE is numbered 0.MINOR.PATCH (today **0.1.0**, the first
-public beta).  A change of the product is a new version: MINOR goes up when
+ETAPE is numbered 0.MINOR.PATCH (today **0.1.1**, a fix
+of the public beta).  A change of the product is a new version: MINOR goes up when
 the behavior changes and PATCH with a fix; 1.0.0 will come when the product meets its
 stability criteria.  A single
 source, the file `VERSION`: the STC says it when
-it starts (`ETAP001I ETAPE 0.1.0 STARTED`), at ACTIVATE and DEACTIVATE
+it starts (`ETAP001I ETAPE 0.1.1 STARTED`), at ACTIVATE and DEACTIVATE
 (`ETAP010I`, `ETAP011I`) and when it ends (`ETAP099I`); the server when it
 starts (`"product"` in its listening line) and the API in
 `GET /api/v1/status` (`product`), which the web shows on the Overview

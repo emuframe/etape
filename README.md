@@ -56,7 +56,7 @@ Espanol: [`README.es.md`](README.es.md).
  +-------------------------------+   per unit  +--------------------------+
 ```
 
-## Public beta (0.1.0)
+## Public beta (0.1.1)
 
 ETAPE is a beta: not for production.  The z/OS binary only activates, by
 default, on IBM Z Development and Test Environment or an equivalent
@@ -70,7 +70,7 @@ not an IBM product; IBM neither supports nor endorses it.
 
 Each version is a GitHub release with:
 
-- `etape-zos-0.1.0.xmit`: the z/OS part, the load library in TSO
+- `etape-zos-0.1.1.xmit`: the z/OS part, the load library in TSO
   TRANSMIT format (the modules `ETAPESRV`, `IFG019VM`, `ETAPUX20` and
   `ETAPSCRD`);
 - the tape server and the web, which are also this repository;

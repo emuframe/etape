@@ -5,14 +5,14 @@
 # tools/etape_standalone.py, etape_users.py, etape_health.py and
 # etape_diag.py, VERSION and the built web, web/dist):
 #
-#   docker build -f docker/Dockerfile -t etape-server:0.1.0 .
+#   docker build -f docker/Dockerfile -t etape-server:0.1.1 .
 #
 # Run it with its data in a volume: the server's configuration file at
 # /data/etape.json and, next to it, one folder per library (the server does
 # not create them; tape_directory in the configuration is relative to it):
 #
 #   docker run -d --name etape-server -v etape-data:/data -p 3490:3490 \
-#     etape-server:0.1.0
+#     etape-server:0.1.1
 #
 # 3490 is ETP2 (ETAPECFG's SERVERIP:SERVERPORT).  The management API and web
 # listen on the loopback inside the container; the server opens them on
@@ -34,14 +34,14 @@
 #   1. The first user, with the server stopped or not yet started (the
 #      users tool reads /data/etape.json through ETAPE_CONFIG):
 #        docker run --rm -it -v etape-data:/data --entrypoint python \
-#          etape-server:0.1.0 /app/tools/etape_users.py add admin \
+#          etape-server:0.1.1 /app/tools/etape_users.py add admin \
 #          --role admin-seguridad
 #   2. A certificate and its key in a folder the container user (uid 1000)
 #      can read, e.g. ./certs/api.pem and ./certs/api.key.
 #   3. Run with the API on all addresses and TLS, replacing CMD:
 #        docker run -d --name etape-server -v etape-data:/data \
 #          -v "$PWD/certs:/certs:ro" -p 3490:3490 -p 3495:3495 \
-#          etape-server:0.1.0 /data/etape.json --host 0.0.0.0 --port 3490 \
+#          etape-server:0.1.1 /data/etape.json --host 0.0.0.0 --port 3490 \
 #          --api-host 0.0.0.0 --api-port 3495 \
 #          --api-tls-cert /certs/api.pem --api-tls-key /certs/api.key
 #      The web is then https://<host>:3495/ui/.
@@ -53,7 +53,7 @@ FROM python:3.14.10-slim@sha256:9aaa474097d094040649f2162a627c0049b408f52138d980
 
 LABEL org.opencontainers.image.title="ETAPE tape server" \
       org.opencontainers.image.description="Virtual tape library server for z/OS (Emuframe Tape Server)" \
-      org.opencontainers.image.version="0.1.0"
+      org.opencontainers.image.version="0.1.1"
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
