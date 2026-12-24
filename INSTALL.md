@@ -999,7 +999,7 @@ ensena el ETAPECFG que escribio el instalador (sin el, los rangos
 | `ETAP013E SERVER NOT CONNECTED - ACTIVATE TO RETRY` | z/OS no tiene conexion TCP con el servidor. | Que el servidor este arrancado (`etape_health.py --ready`) y escuchando en la direccion y el puerto de `SERVERIP` y `SERVERPORT` de ETAPECFG (`--host`, `--port`; el primer paso de Puesta en marcha los dice), y que el cortafuegos de su maquina deje entrar ese puerto desde z/OS (2.2).  Despues, otro `F ETAPESRV,ACTIVATE`; no hace falta DEACTIVATE. |
 | `ETAP592E UNIT dddd HELO REFUSED ST=n texto` | El servidor rechazo la sesion; el texto dice por que. | `SYSTEM IDENTITY REQUIRED`, `INVALID SYSTEM IDENTITY` o `UNKNOWN SYSTEM n`: el nombre del sistema no es el del servidor: corregir `SYSTEM=` de ETAPECFG o `systems` de `etape.json`.  `ADDRESS NOT OF SYSTEM n`: z/OS conecta desde una direccion que no esta en `addresses` de ese sistema en `etape.json`: anadirla, con el servidor parado (`ETAPE_ADMIN_GUIDE.md`, 4.2.1).  El log del servidor dice ademas la direccion de la que llego.  `CAPABILITY WORD REQUIRED`: la STC es de un nivel anterior al del servidor: poner los dos al mismo nivel (7). |
 | `ETAP716E MACHINE TYPE tttt NOT ALLOWED FOR THIS BUILD - ACTIVATE REJECTED` | La beta solo se activa en el tipo de maquina 1090: IBM Z Development and Test Environment o un entorno equivalente. | Usarla alli.  `EMULATOR=NO` no tiene soporte y es por cuenta y riesgo de la instalacion (2.3). |
-| `ETAP104E OCE INSTALLATION CHECK FAILED` (con `ETAP105I` y `ETAP082E`) | El `IFG019VM` de ETAPE no es el unico modulo de OCE_VOLUMEMOUNT, OCE_FILESTART y OCE_FILEEND. | Con la STC parada (`P ETAPESRV`), `SET PROG=xx` o las ordenes `SETPROG` de la seccion 4; `D PROG,EXIT` de cada una debe ensenar un solo `IFG019VM`.  Despues, `S ETAPESRV` y `F ETAPESRV,ACTIVATE`. |
+| `ETAP104E OCE INSTALLATION CHECK FAILED` (con `ETAP105I` y `ETAP082E`) | El `IFG019VM` de ETAPE no es el unico modulo de OCE_VOLUMEMOUNT, OCE_FILESTART y OCE_FILEEND. | Con la STC parada (`P ETAPESRV`), `SET PROG=xx` o las ordenes `SETPROG` de la seccion 4; `D PROG,EXIT` de cada una debe ensenar un solo `IFG019VM`.  Despues, `S ETAPESRV` y `F ETAPESRV,ACTIVATE`.  **No si la STC anterior acabo mal** (CANCEL, ABEND) desde el ultimo IPL y ninguna otra se ha activado despues, ni si `ETAP105I` dice `S=10`: seccion 7, "Guardar la biblioteca anterior". |
 | `ETAP517W UNIT dddd NOT CONNECTED TO A SUBCHANNEL` | La unidad esta en el IODF pero no tiene subcanal; las demas siguen. | En IBM Z Development and Test Environment, su linea en el mapa de dispositivos (`DEVMAP_EXAMPLE.txt`); despues, reiniciar el entorno con ese mapa y hacer el IPL (2.1). |
 
 ## 7. Actualizar a una version nueva
@@ -1061,7 +1061,8 @@ Despues:
 
 - Si cambia `IFG019VM` (lo dicen las notas de la version; si se olvida, el
   ACTIVATE lo dice con `ETAP507E`, `ETAP504E` o `ETAP571E`): con la STC
-  parada, los tres `SETPROG EXIT,DELETE` de ETAPE y los tres `ADD` de la
+  parada tras un DEACTIVATE normal (nunca tras un mal final: "Guardar la
+  biblioteca anterior"), los tres `SETPROG EXIT,DELETE` de ETAPE y los tres `ADD` de la
   seccion 4 con la biblioteca nueva, antes del `S`.  El ACTIVATE confirma
   `ETAP107I OCE PROVIDER REPLACED`.  Sin IPL.  Una version nueva puede
   dejar un bloque de paso nuevo en CSA hasta el IPL (`ETAP569I`; seccion
@@ -1116,12 +1117,28 @@ un `F ETAPESRV,DEACTIVATE` normal (`ETAP011I`).
 
 - **Si la STC de la version en servicio acabo mal** (CANCEL, ABEND) y no
   se ha vuelto a arrancar, no se empieza por la version nueva.  Primero
-  un ciclo con la version que murio: `S ETAPESRV` y `F ETAPESRV,ACTIVATE`
-  (la STC nueva reclama la que murio y libera sus unidades), despues
+  un ciclo con la version que murio y las salidas como estan, sin ningun
+  `SETPROG`: `S ETAPESRV` y `F ETAPESRV,ACTIVATE` (la STC nueva reclama la que murio y libera sus unidades), despues
   `F ETAPESRV,DEACTIVATE` y `P ETAPESRV`.  Si esa version no llega a
   activarse, basta su `F ETAPESRV,DEACTIVATE` sin ACTIVATE, con ninguna
   unidad de ETAPE asignada a un trabajo (`ETAP096I STARTIO HOOK
   REMOVED`).  Despues, la actualizacion de arriba con la version nueva.
+- **No recargar las tres salidas OCE mientras la STC que acabo mal no tenga
+  sustituta.**  Si los `SETPROG EXIT,DELETE` y `ADD` de la seccion 4 (o un
+  `SET PROG=xx` que haga lo mismo) se dan antes del ACTIVATE siguiente, z/OS
+  carga otra copia de `IFG019VM`, y la 0.1.0 y la 0.1.1 rechazan entonces
+  todo ACTIVATE (`ETAP104E`, y `ETAP105I` con `S=10`).  Con estas dos
+  versiones solo se sale con un IPL.  El orden que funciona:
+  1. `S ETAPESRV` y `F ETAPESRV,ACTIVATE`, con las salidas como estan.
+  2. Mas tarde, y solo si hay que cargar otra `IFG019VM`: sin trabajos de
+     cinta, `F ETAPESRV,DEACTIVATE` (`ETAP011I`), `P ETAPESRV`, los tres
+     `SETPROG EXIT,DELETE` y los tres `ADD`, `S ETAPESRV` y
+     `F ETAPESRV,ACTIVATE`.
+- **Si `S=10` sale tras un DEACTIVATE normal y una recarga de las salidas**,
+  mirar `F ETAPESRV,STATUS`.  Con unidades aisladas (`ETAP307W`), repetir el
+  ACTIVATE no sirve: `F ETAPESRV,RECOVER,UNIT=ALL` y despues
+  `F ETAPESRV,ACTIVATE`.  Antes de recargar las salidas, comprobar que no hay
+  ninguna.
 - **Por que.**  Cuando la STC muere, ETAPE deja su parte en el camino de
   la E/S para que ningun trabajo se quede esperando: la E/S de una unidad
   de ETAPE asignada acaba con su error de E/S.  Esa parte solo la puede
@@ -1133,11 +1150,11 @@ un `F ETAPESRV,DEACTIVATE` normal (`ETAP011I`).
 - **Si ya se arranco la version nueva y se ve uno de esos mensajes:**
   `P ETAPESRV` (tras `ETAP297E` puede rechazarse, con `ETAP252E` y
   `ETAP240W`: entonces `C ETAPESRV`, que no cambia nada de la que murio),
-  volver a la biblioteca anterior (su `STEPLIB` y, si ya
-  se recargaron las salidas de la nueva, los tres `SETPROG EXIT,DELETE`
-  y los tres `ADD` de la seccion 4 con esa biblioteca), hacer el ciclo
-  del primer punto y despues volver a la version nueva.  No hace falta
-  un IPL; sin la biblioteca anterior, en cambio, seria la unica salida.
+  volver a la biblioteca anterior (su `STEPLIB`, con las salidas como
+  estan: las de la 0.1.0 y la 0.1.1 son iguales), hacer el ciclo del primer
+  punto y despues volver a la version nueva.  No hace falta un IPL si las
+  salidas no se han recargado desde que murio la STC; sin la biblioteca
+  anterior, en cambio, seria la unica salida.
 
 ## 8. Copia de seguridad y restauracion
 
