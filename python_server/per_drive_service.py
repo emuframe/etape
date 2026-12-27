@@ -34,6 +34,7 @@ from per_drive_policy import EligibilityError
 from per_drive_store import StoreUnavailable
 from per_drive_drain import HandOver
 from per_drive_remount import AUDIT_SLOW_S, Unproven
+from per_drive_times import utc_stamp
 
 
 class RequestError(ValueError):
@@ -227,6 +228,48 @@ def _test_refuse_position(session, frame, command, base):
     logging.warning('ETP2 %s device=%04X mount=%d base=%d refused as outside the image '
                     '(ETAPE_TEST_REFUSE_POSITION, lab only)', command.decode('ascii'),
                     frame.device, frame.mount, base)
+    return True
+
+
+# D189 (#480, design 139), test only: ETAPE_TEST_REFUSE_READ names volumes
+# (comma-separated) one of whose reads is answered with status 5, the
+# session kept: what a read gets when the server cannot give the block.
+# VOL alone refuses, in each mount, the first RABS whose base is 64 or
+# more (a read of the data, not of the labels); VOL:MIN another lowest
+# base.  Nothing else changes; the next read of the mount is served.
+# Malformed entries are ignored; unset (the default) changes nothing.
+_test_read_lock = threading.Lock()
+_test_read_made = set()
+
+
+def test_read_refusals():
+    """{volume: lowest base} of ETAPE_TEST_REFUSE_READ."""
+    out = {}
+    for item in per_drive_lab.get('ETAPE_TEST_REFUSE_READ', '').split(','):
+        parts = [p.strip() for p in item.split(':')]
+        if not parts[0] or len(parts) > 2:
+            continue
+        try:
+            lowest = int(parts[1]) if len(parts) > 1 else 64
+        except ValueError:
+            continue
+        if lowest >= 0:
+            out[parts[0]] = lowest
+    return out
+
+
+def _test_refuse_read(session, frame, volume, base):
+    """True, with its WARNING, when the switch refuses this read."""
+    lowest = test_read_refusals().get(volume)
+    if lowest is None or base < lowest:
+        return False
+    key = (session, frame.device, frame.mount)
+    with _test_read_lock:
+        if key in _test_read_made:
+            return False
+        _test_read_made.add(key)
+    logging.warning('ETP2 RABS device=%04X mount=%d volume=%s base=%d refused '
+                    '(ETAPE_TEST_REFUSE_READ, lab only)', frame.device, frame.mount, volume, base)
     return True
 
 
@@ -816,6 +859,8 @@ class DriveService:
                 validate_request(base, count, limit)
             except ValueError as exc:
                 raise RequestError('INVALID ABSOLUTE WINDOW') from exc
+            if _test_refuse_read(self.token, frame, self.volume, base):
+                raise RequestError('READ REFUSED BY THE LAB')             # D189 lab switch
             try:
                 return self.store.absolute_window(*args, base, count, limit, self.zread,
                                                   max_block=self._block_limit())
@@ -1324,7 +1369,9 @@ class DriveService:
         """32b-2: SCRV, one volume RMM is returning to scratch (EDG_EXIT200).
         Only with CAP_SCRATCH and nothing mounted on this session; it
         touches no other volume.  32b-2d: the safety net's notice adds RMM's
-        time YYYYMMDDHHMMSS.  B5 (01-11): the complete list of design 32
+        time YYYYMMDDHHMMSS, in UTC with 40 added to the hour; without the
+        40, z/OS local time, a job of before (scratchsync.rmm_epoch).
+        B5 (01-11): the complete list of design 32
         (SCRB/SCRL/SCRE), which the STC never sends, is retired: unknown
         commands now."""
         if not self.scratch:
@@ -1335,12 +1382,15 @@ class DriveService:
         if len(payload) not in (6, 20) or any(
                 c not in b'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789' for c in volume):
             raise RequestError('INVALID SCRATCH VOLUME')
-        rmm_time = None
+        rmm_time, local, said = None, False, ''
         if len(payload) == 20:
             try:
-                rmm_time = per_drive_scratchsync.rmm_epoch(payload[6:].decode('ascii'))
+                digits = payload[6:].decode('ascii')
+                rmm_time = per_drive_scratchsync.rmm_epoch(digits)
             except (UnicodeDecodeError, ValueError) as exc:
                 raise RequestError('INVALID SCRATCH TIME') from exc
+            local = int(digits[8:10]) < per_drive_scratchsync.UTC_HOUR
+            said = f' at {digits} (z/OS local time)' if local else f' at {utc_stamp(rmm_time)}'
         name = volume.decode('ascii')
         if getattr(self.store.scratch, 'standalone', False):
             # Design 69: a stand-alone library has no RMM; its catalog
@@ -1363,11 +1413,20 @@ class DriveService:
                 result = self.store.scratch.released(name, rmm_time=rmm_time)
             except OSError as exc:
                 raise RequestError('SCRATCH STATE NOT SAVED') from exc
-        logging.info('ETAPE scratch notice %s%s: %s', name,
-                     '' if rmm_time is None else ' at ' + payload[6:].decode('ascii'),
+        logging.info('ETAPE scratch notice %s%s: %s', name, said,
                      ('marked SCRATCH', 'already SCRATCH', 'not in the library',
-                      'ignored: mounted after that return',
+                      'ignored: in use now, in the last 10 minutes or after that return',
                       'retained by this server: not marked')[result])
+        if local and result == 3:
+            # Its zone is not known, so it was judged at the earliest instant
+            # it can be: the return may be a good one.  Not status 5: the STC
+            # would stop every notice for a minute, the exit's too.  What to do
+            # is in the guide: with a TOD clock in local time, the mark must
+            # not be put back.
+            logging.warning('ETAPE scratch notice %s%s not used: the job that sent it does not '
+                            'give the time in UTC, and the volume may have been written again '
+                            'since; see SCRDELTA and SCRFULL in the administration guide, 6.3',
+                            name, said)
         return bytes([result])
 
     def _stamp(self, volume):

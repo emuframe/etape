@@ -39,6 +39,7 @@ ledger, and the journal .etape-standalone.jsonl records it.
 import logging
 import threading
 import time
+import uuid
 from pathlib import Path
 
 import per_drive_fence as fence
@@ -51,8 +52,8 @@ from per_drive_protocol import SCRA_EMPTY, SCRA_RESERVED
 from per_drive_replacement import (APPROVALS, QUARANTINE, _sha256, append, cut_after_moves,
                                    finish_cut, install_template, replace_one, volume_files,
                                    write_pending_template)
-from per_drive_scratchsync import (FILE, PRIVATE, SCRATCH, ScratchState, _epoch, _now, _valid,
-                                   read)
+from per_drive_scratchsync import FILE, PRIVATE, SCRATCH, ScratchState, _valid, read
+from per_drive_times import entry_epoch, folder_stamp, stamps, utc_stamp
 
 JOURNAL = '.etape-standalone.jsonl'
 RESERVE_SECONDS = 300.0
@@ -66,6 +67,16 @@ MAX_ADD = 1000
 # the window passes.
 REJECT_LIMIT = 8
 REJECT_WINDOW = 120.0
+
+
+def is_blank(directory, volume):
+    """D200: no job wrote on the volume: its image is the blank one, byte by
+    byte, and its ledger names no other (a commit whose rename to VOLSER.aws
+    did not happen: the next mount puts it in place)."""
+    name = f'{volume}.aws'
+    latest = Ledger(directory, volume).latest
+    return ((latest is None or latest['image']['name'] == name)
+            and tape_init.is_scratch_image(Path(directory) / name, volume))
 
 
 class StandaloneCatalog(ScratchState):
@@ -107,11 +118,9 @@ class StandaloneCatalog(ScratchState):
             loaded = {}
         self.entries = {v: dict(e) for v, e in loaded.items() if v in self.volumes and _valid(e)}
         for volume, entry in self.entries.items():
-            try:
-                if isinstance(entry.get('last_used'), str):
-                    self.used[volume] = _epoch(entry['last_used'])
-            except ValueError:
-                pass
+            used = entry_epoch(entry, 'last_used')
+            if used is not None:
+                self.used[volume] = used
 
     def _adopt(self, entries):
         if self.unreadable is not None:
@@ -135,18 +144,45 @@ class StandaloneCatalog(ScratchState):
                 logging.info('ETAPE stand-alone scratch %s: reservation for unit %s expired',
                              volume, unit_label(device))
 
-    def _eligible(self, volume, mounted):
+    def _eligible(self, volume, mounted, written):
+        """written: takes the volumes that are not blank (D200)."""
         if volume in mounted or volume in self.reserved:
             return False
         store = self.store
         if store is None:
             return True
         try:
-            if not (Path(store.directory) / f'{volume}.aws').exists():
+            if store.retains(volume):
                 return False
-            return not store.retains(volume)
-        except Exception:                   # unreadable: refused at its mount
-            return False
+            if is_blank(store.directory, volume):
+                return True
+            written.append(volume)
+        except Exception:                   # no image or unreadable: refused at its mount
+            pass
+        return False
+
+    def _not_scratch(self, volumes, now=None):
+        """D200: SCRATCH volumes that hold what a job wrote, whose PRIVATE was
+        lost: PRIVATE again, or a scratch mount would write over it.  Every
+        scratch volume here has the blank image: the operator's registration
+        and return write it, and a mount z/OS gives back unwritten does not
+        change it.  With the lock held.  A file that cannot be written leaves
+        them PRIVATE in memory (save_again)."""
+        if not volumes:
+            return
+        entries = {v: dict(e) for v, e in self.entries.items()}
+        for volume in volumes:
+            entries[volume] = dict(entries[volume], **stamps('since', now), status=PRIVATE,
+                                   source='MOUNT')
+            self.reserved.pop(volume, None)
+        try:
+            self._adopt(entries)
+        except OSError as exc:
+            self.entries, self.unsaved = entries, True
+            logging.error('ETAPE stand-alone catalog %s not written: %s', self.path, exc)
+        for volume in volumes:
+            logging.warning('ETAPE stand-alone volume %s was SCRATCH with files on it: PRIVATE '
+                            '(return it to scratch if they are not needed)', volume)
 
     def reserve(self, device):
         """SCRA for `device`: (SCRA_RESERVED, volume) or (SCRA_EMPTY, None).
@@ -167,7 +203,9 @@ class StandaloneCatalog(ScratchState):
             candidates = sorted((v for v, e in self.entries.items()
                                  if e['status'] == SCRATCH and v not in held),
                                 key=lambda v: (v in self.used, self.used.get(v, 0.0), v))
-            chosen = next((v for v in candidates if self._eligible(v, mounted)), None)
+            written = []
+            chosen = next((v for v in candidates if self._eligible(v, mounted, written)), None)
+            self._not_scratch(written)
             for volume in held:
                 del self.reserved[volume]
             if chosen is not None:
@@ -199,6 +237,13 @@ class StandaloneCatalog(ScratchState):
                 holder = self.reserved.get(volume)
                 if holder is not None and holder[0] != device:
                     raise OwnershipError(f'VOLUME IN USE: reserved for unit {unit_label(holder[0])}')
+                try:                        # one that cannot be read: not mounted
+                    blank = self.store is None or is_blank(self.store.directory, volume)
+                except FileNotFoundError:
+                    blank = True            # no image: the store refuses it
+                if not blank:
+                    self._not_scratch([volume])
+                    raise EligibilityError('INELIGIBLE DEVICE OR VOLUME: scratch, but not blank')
                 self.reserved[volume] = (device, now + self.reserve_seconds)
             if volume in self.volumes:
                 self.used[volume] = self.wall()
@@ -241,15 +286,50 @@ class StandaloneCatalog(ScratchState):
             used = self.wall() if now is None else now
             self.used[volume] = used
             entries = {v: dict(e) for v, e in self.entries.items()}
-            entries[volume] = dict(status=PRIVATE, since=_now(now), source='MOUNT',
-                                   last_used=_now(used))
+            entries[volume] = dict(stamps('since', now), **stamps('last_used', used),
+                                   status=PRIVATE, source='MOUNT')
             try:
                 self._adopt(entries)
             except OSError:
                 # 32c: a written volume never stays scratch, even in memory.
-                self.entries = entries
+                self.entries, self.unsaved = entries, True      # D200: save_again()
                 raise
         return True
+
+    def save_again(self):
+        """D200.  A file not readable at the start is never rewritten: with
+        it no volume is scratch."""
+        return self.unreadable is None and super().save_again()
+
+    def replaced(self, volume, now=None):
+        """D200: the server carried out the operator's replacement after its
+        order failed (HotReplacement, or the next start): SCRATCH, as the
+        order leaves it when it is done at once; not if a job has written on
+        the new image since (the replacement done, its record not)."""
+        try:
+            if is_blank(self.store.directory, volume):
+                self.returned(volume, now)
+        except (RecoveryRequired, OSError, ValueError) as exc:
+            logging.error('ETAPE stand-alone volume %s replaced but not marked SCRATCH (return '
+                          'it to scratch): %s', volume, exc)
+
+    def used_scratch(self, directory, refused=(), now=None):
+        """D200: at the server's start, once the ledgers are recovered (that
+        may put a job's image in place): the SCRATCH volumes that a job wrote,
+        PRIVATE.  Its image is not blank, or its ledger ends in a write that
+        was cut (refused: those the recovery retained).  Returns them."""
+        directory, used = Path(directory), []
+        with self.lock:
+            for volume in sorted(v for v, e in self.entries.items() if e['status'] == SCRATCH):
+                try:
+                    if not is_blank(directory, volume) or volume in refused and (
+                            Ledger(directory, volume).latest or {}).get('state') in (
+                            'DIRTY', 'RECOVERY'):
+                        used.append(volume)
+                except (OSError, RecoveryRequired):
+                    continue                # looked at again before it is given
+            self._not_scratch(used, now)
+        return used
 
     def register(self, volumes, now=None):
         """The management API's new volumes, SCRATCH (source ADMIN).  The
@@ -260,9 +340,9 @@ class StandaloneCatalog(ScratchState):
             if known:
                 raise ValueError(f'Volume {known[0]} is already in the catalog')
             entries = {v: dict(e) for v, e in self.entries.items()}
-            stamp = _now(now)
+            stamp = stamps('since', now)
             for volume in volumes:
-                entries[volume] = dict(status=SCRATCH, since=stamp, source='ADMIN')
+                entries[volume] = dict(stamp, status=SCRATCH, source='ADMIN')
             self._adopt(entries)
             self.volumes = self.volumes | frozenset(volumes)
 
@@ -273,9 +353,9 @@ class StandaloneCatalog(ScratchState):
             if volume not in self.volumes:
                 raise ValueError(f'Volume {volume} is not in the catalog')
             entries = {v: dict(e) for v, e in self.entries.items()}
-            entry = dict(status=SCRATCH, since=_now(now), source='ADMIN')
+            entry = dict(stamps('since', now), status=SCRATCH, source='ADMIN')
             if volume in self.used:
-                entry['last_used'] = _now(self.used[volume])
+                entry.update(stamps('last_used', self.used[volume]))
             entries[volume] = entry
             self._adopt(entries)
             self.reserved.pop(volume, None)
@@ -340,7 +420,7 @@ def root_ledgers(directory, volumes):
 
 
 def journal(directory, record, now=None):
-    append(state_path(directory, JOURNAL), dict(record, t=_now(now)))
+    append(state_path(directory, JOURNAL), dict(record, t=utc_stamp(now)))
 
 
 def dirty_digest(directory, volume):
@@ -363,8 +443,8 @@ def replace_dirty(directory, volume, digest, now=None):
     fresh template with a CLEAN ledger takes their place.  The caller holds
     the volume (hold_retained).  Returns replace_one's record, None when
     the ledger is no longer that DIRTY."""
-    approval = {'digest': digest, 'basis': 'operator'}
-    append(state_path(directory, APPROVALS), dict(t=_now(now), volume=volume, **approval))
+    approval = {'digest': digest, 'basis': 'operator', 'id': uuid.uuid4().hex}
+    append(state_path(directory, APPROVALS), dict(t=utc_stamp(now), volume=volume, **approval))
     return replace_one(directory, volume, approval, now)
 
 
@@ -383,7 +463,7 @@ def return_to_scratch(directory, volume, now=None):
     ledger = Ledger(directory, volume)          # RecoveryRequired if unreadable
     if ledger.latest is not None and ledger.latest['state'] != 'CLEAN':
         raise RecoveryRequired(f'RECOVERY REQUIRED: {volume} is {ledger.latest["state"]}')
-    stamp = time.strftime('%Y%m%d-%H%M%S', time.localtime(now))
+    stamp = folder_stamp(now)
     target = directory / QUARANTINE / f'{stamp}-{volume}-scratch'
     files = volume_files(directory, volume)
     pending = write_pending_template(directory, volume, 'return')

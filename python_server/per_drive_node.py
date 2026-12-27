@@ -2068,7 +2068,7 @@ def _follow_server(base, token, ident, end):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(prog='per_drive_node.py',
-                                     description='ETAPE HA node (design 103, phase 2)')
+                                     description='ETAPE HA node')
     sub = parser.add_subparsers(dest='command', required=True)
     run = sub.add_parser('run', help='run the node: door, lease watcher, HA API, the server '
                                      'while the node holds (other options go to the server)')
@@ -2095,7 +2095,7 @@ def main(argv=None):
     status.add_argument('--host', default='127.0.0.1')
     status.add_argument('--json', action='store_true')
     takeover = sub.add_parser('takeover', help='on a standby: take the epoch over from a node '
-                                               'the operator confirms down (S6)')
+                                               'the operator confirms down')
     takeover.add_argument('configuration')
     takeover.add_argument('--ha-port', type=int, required=True, help="the standby's HA API")
     takeover.add_argument('--host', default='127.0.0.1')

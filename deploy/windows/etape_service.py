@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Runs the ETAPE tape server for a scheduled task that starts at boot (B2).
+"""Runs the ETAPE tape server for a scheduled task that starts at boot.
 
     python deploy\\windows\\etape_service.py run --console-log C:\\ETAPE\\logs\\etape-console.log
         --stop-file C:\\ETAPE\\logs\\etape-server.stop -- C:\\ETAPE\\data\\etape.json

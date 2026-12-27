@@ -57,7 +57,7 @@ English: [`README.md`](README.md).
  +-------------------------------+   por unidad +--------------------------+
 ```
 
-## Beta publica (0.1.1)
+## Beta publica (0.1.3)
 
 ETAPE es una beta: no es para produccion.  El binario de z/OS solo se
 activa, por defecto, en IBM Z Development and Test Environment o en un
@@ -68,9 +68,9 @@ ETAPE no es un producto de IBM; IBM no lo soporta ni lo respalda.
 
 ## Descarga
 
-Cada version es una release de GitHub con:
+Cada version publicada es una release de GitHub con:
 
-- `etape-zos-0.1.1.xmit`: la parte de z/OS, la biblioteca de carga en
+- `etape-zos-0.1.3.xmit`: la parte de z/OS, la biblioteca de carga en
   formato TSO TRANSMIT (los modulos `ETAPESRV`, `IFG019VM`, `ETAPUX20` y
   `ETAPSCRD`);
 - el servidor de cintas y la web, que son tambien este repositorio;
@@ -88,6 +88,7 @@ Como comprobar la descarga y como instalar: [`INSTALL.md`](INSTALL.md).
 | [`ETAPE_ZOS_INTERFACES.md`](ETAPE_ZOS_INTERFACES.md) | Que usa ETAPE de z/OS (interfaces documentadas y las que no lo son), por que entra por STARTIO, sus salvaguardas y la declaracion de soporte; en ingles, [`ETAPE_ZOS_INTERFACES.en.md`](ETAPE_ZOS_INTERFACES.en.md) |
 | [`ETAPE_BETA_LIMITS.md`](ETAPE_BETA_LIMITS.md) | Limites conocidos de la beta; en ingles, [`ETAPE_BETA_LIMITS.en.md`](ETAPE_BETA_LIMITS.en.md) |
 | [`ETAPE_MESSAGES.md`](ETAPE_MESSAGES.md) | Catalogo de mensajes ETAPnnnx |
+| [`CHANGELOG.md`](CHANGELOG.md) | Que cambio en cada version, publicada o no |
 | [`SECURITY.md`](SECURITY.md) | Como comunicar un problema de seguridad y la cadena de suministro |
 | [`LICENSE`](LICENSE) | La licencia de la beta (el texto que vale, en ingles); traduccion en [`LICENCIA.md`](LICENCIA.md) |
 | [`CONTRIBUTING.md`](CONTRIBUTING.md) | En esta fase de beta no se aceptan contribuciones |

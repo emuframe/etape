@@ -116,7 +116,7 @@ it does, and how to do it by hand, is in sections 2 to 6.
    with the new IODF** (on IBM Z Development and Test Environment, also a
    restart of the environment with the new device map): it is the longest
    step of the installation, start it on the first day.
-4. Upload `etape-zos-0.1.1.xmit` in binary to `SYS2.ETAPE.XMIT` (section 3)
+4. Upload `etape-zos-0.1.3.xmit` in binary to `SYS2.ETAPE.XMIT` (section 3)
    and submit `ETAPEINS.jcl`, from the `zos` folder of the data: it
    receives the library and writes ETAPECFG, the ETAPESRV procedure and
    the PROGET member (APF and the exits).  Every step, RC 0.  It is for a
@@ -150,9 +150,11 @@ it does, and how to do it by hand, is in sections 2 to 6.
 
 A library of SMS and DFSMSrmm: answer `library` to the mode; the installer
 asks for its LIBRARY-ID, its scratch pools, its MEDIANAME and its esoteric
-(`ETAPESMS`) and lists what z/OS needs for it (section 2.1).  Its range is
-32 units at most, those of one MTL (IEA437I): with more, several
-libraries.
+(`ETAPESMS`) and lists what z/OS needs for it (section 2.1).  After the
+first ACTIVATE, the jobs `SCRDALOC` (once) and `SCRFULL` tell the server
+which of its volumes are scratch (`NEXT_STEPS.txt`, C; section 4, point 4).
+Its range is 32 units at most, those of one MTL (IEA437I): with more,
+several libraries.
 
 ### Without questions
 
@@ -191,7 +193,7 @@ missing or not valid.
 
 | Piece | Where it is published | Destination |
 |---|---|---|
-| z/OS load library (the four modules below) | `etape-zos-0.1.1.xmit`, in the version's GitHub release | `hlq.ETAPE.LOADLIB`, APF-authorized |
+| z/OS load library (the four modules below) | `etape-zos-0.1.3.xmit`, in the version's GitHub release | `hlq.ETAPE.LOADLIB`, APF-authorized |
 | STC procedure | `ETAPESRV_PROC.jcl` | a PROCLIB, member `ETAPESRV` |
 | Configuration (commented sample) | `ETAPECFG.cfg` | `hlq.ETAPE.CONFIG(ETAPECFG)` |
 | Scratch jobs | `EXPROC.jcl`, `SCRDELTA.jcl`, `SCRDALOC.jcl`, `SCRFULL.jcl` | `hlq.ETAPE.JCL` |
@@ -379,6 +381,15 @@ part is only the XMIT of each release.
     dir=in action=allow protocol=TCP localport=3490 ^
     remoteip=ADDRESS
   ```
+- **The clock**, with RMM libraries.  The UTC time of the server and that
+  of z/OS must be the same, within two minutes: with it the server decides
+  whether a volume that `SCRDELTA` or `SCRFULL` give as returned has been
+  written again.  The time zone of each one does not matter.  Check it
+  before the first ACTIVATE: `D T` on z/OS (`IEE136I LOCAL: ... UTC:
+  TIME=...`) and `date -u` on the server (on Windows,
+  `(Get-Date).ToUniversalTime()` in PowerShell) give the same UTC time.
+  The detail, and a z/OS system with its TOD clock in local time:
+  `ETAPE_ADMIN_GUIDE.en.md`, 6.3.
 - The web comes already built (`web/dist`): Node.js is not needed.
 
 ### 2.3 Real machine (unsupported in the beta, at your own risk)
@@ -427,7 +438,7 @@ it is what is known and what is not.
 
 From the version's GitHub release, on the PC:
 
-- `etape-zos-0.1.1.xmit`: the z/OS load library (section 1).
+- `etape-zos-0.1.3.xmit`: the z/OS load library (section 1).
 - `SHA256SUMS`: the SHA-256 sum of each file of the release.
 
 **Before uploading anything to z/OS**, check the sum.  On Linux (with
@@ -441,14 +452,14 @@ On Windows (PowerShell), and compare the `Hash` with the file's line in
 `SHA256SUMS` (case does not matter):
 
 ```
-Get-FileHash -Algorithm SHA256 etape-zos-0.1.1.xmit
+Get-FileHash -Algorithm SHA256 etape-zos-0.1.3.xmit
 ```
 
 And its provenance, with the GitHub CLI (`OWNER/REPO` is the ETAPE
 repository on GitHub):
 
 ```
-gh attestation verify etape-zos-0.1.1.xmit --repo OWNER/REPO
+gh attestation verify etape-zos-0.1.3.xmit --repo OWNER/REPO
 ```
 
 Each file of the release carries a Sigstore attestation made by the
@@ -477,12 +488,12 @@ owner's z/OS, not on GitHub.  If a check fails, do not upload the file.
    ftp <z/OS address>
    binary
    quote site recfm=fb lrecl=80 blksize=3120
-   put etape-zos-0.1.1.xmit 'hlq.ETAPE.XMIT'
+   put etape-zos-0.1.3.xmit 'hlq.ETAPE.XMIT'
    quit
    ```
 
    Or with the z/OSMF or Zowe file upload in binary mode (for example
-   `zowe zos-files upload file-to-data-set etape-zos-0.1.1.xmit
+   `zowe zos-files upload file-to-data-set etape-zos-0.1.3.xmit
    "hlq.ETAPE.XMIT" --binary`).
 
 3. Receive it into a library that does not exist yet: RECEIVE creates it
@@ -536,15 +547,22 @@ Then, section 4: first of all, APF-authorize the library.
    uses that time (IBM, z/OS 3.1 MVS JCL Reference, ch. 7).
 3. The configuration in the member of the `ETAPECFG` DD
    (`ETAPE_ADMIN_GUIDE.en.md`, section 3).  The STC allocates it with
-   `DISP=OLD`: change it only with the STC stopped.
-4. The scratch jobs in a JCL library: `EXPROC` (the RMM return to
-   scratch), `SCRDELTA` (the safety net for the notifications; its
-   extract is created once with `SCRDALOC`) and `SCRFULL`.  Change the
-   data set names in them to the installation's; the `STEPLIB` of the
-   last step of `SCRDELTA` and `SCRFULL` is the ETAPE library
-   (`ETAPSCRD`, AC 1).  SCRDELTA and SCRFULL take the RMM libraries whose
-   name starts with `LIB`; with other names, change that condition in
-   both.
+   `DISP=OLD`: change it only with the STC stopped.  That `DISP=OLD` is also
+   what keeps a second ETAPESRV out of the same z/OS, which is not
+   supported: do not change it to `SHR` nor add `FREE=CLOSE` to it.
+4. With RMM libraries, the scratch jobs in a JCL library: `EXPROC` (the
+   RMM return to scratch), `SCRDELTA` (the safety net for the
+   notifications), `SCRFULL` (all the scratch volumes, after adding
+   volumes) and `SCRDALOC`.  Change the data set names in them to the
+   installation's; the `STEPLIB` of the last step of `SCRDELTA` and
+   `SCRFULL` is the ETAPE library (`ETAPSCRD`, AC 1).  Run `SCRDALOC` once,
+   before any of the other three: it creates RMM's extract and the data
+   set of RMM's messages (`hlq.ETAPE.RMM.EXTRACT` and
+   `hlq.ETAPE.RMM.MESSAGE`), which RMM wants cataloged before.  It can be
+   run again: it leaves as it is a data set that is already there.
+   SCRDELTA and SCRFULL take the RMM libraries whose name starts with
+   `LIB`; with other names, change that condition in both.  Do not run
+   them at the same time: they use the same extract.
 5. The exits, after each IPL (below, "After each IPL").
 
 ### After each IPL: OCE and RMM exits (only once)
@@ -621,8 +639,10 @@ https://www.ibm.com/docs/en/zos/3.1.0?topic=pr-lla-parmlib-data-sets-lla-managed
 4. The volumes: add them to the server (web or API) and then to RMM
    (`RMM ADDVOLUME ... STATUS(SCRATCH) LOCATION(library)
    MEDIATYPE(...) MEDIANAME(...)`, which also enters them in the OAM
-   catalog); and run `SCRFULL` so that the server knows which ones are
-   scratch.  Stand-alone: only in the server
+   catalog); and, after the first ACTIVATE (section 6), run `SCRFULL`
+   (section 4, point 4) so that the server knows which ones are scratch:
+   until then it counts them as UNKNOWN, and with ETAPE not active the job
+   sends nothing (`ETAP465W`, RC 8).  Stand-alone: only in the server
    (`tools/etape_standalone.py add`).  The tools take the configuration
    file from `--config` or from the `ETAPE_CONFIG` variable
    (`etape_users.py`) and the API token from `--token-file`
@@ -735,7 +755,7 @@ unprivileged user (uid 1000) and its data goes in a volume mounted at
    built in `web/dist`):
 
    ```
-   docker build -f docker/Dockerfile -t etape-server:0.1.1 .
+   docker build -f docker/Dockerfile -t etape-server:0.1.3 .
    ```
 
 2. The volume with the configuration (`ETAPE_CONFIG=/data/etape.json`) and
@@ -746,8 +766,16 @@ unprivileged user (uid 1000) and its data goes in a volume mounted at
    and the web only on the container's loopback:
 
    ```
-   docker run -d --name etape-server -v etape-data:/data -p 3490:3490 etape-server:0.1.1
+   docker run -d --name etape-server \
+     -v etape-data:/data -p 3490:3490 etape-server:0.1.3
    ```
+
+   The container is in UTC, and that is fine: the scratch notifications
+   carry the time in UTC (2.2).  With `-e TZ='CET-1CEST,M3.5.0,M10.5.0/3'`
+   (the zone of Central Europe, in the POSIX form, which needs no zone files
+   in the image), the times of the log are in that zone; nothing else needs
+   it.  If the container already had `TZ`, leave it: the times without a `Z`
+   of 0.1.1 are read with it (`ETAPE_ADMIN_GUIDE.en.md`, 4.3).
 
    The tools are used from inside:
    `docker exec etape-server python /app/tools/etape_standalone.py ...` and
@@ -764,7 +792,7 @@ unprivileged user (uid 1000) and its data goes in a volume mounted at
 
      ```
      docker run --rm -it -v etape-data:/data --entrypoint python \
-       etape-server:0.1.1 /app/tools/etape_users.py add admin --role admin-seguridad
+       etape-server:0.1.3 /app/tools/etape_users.py add admin --role admin-seguridad
      ```
 
    - A certificate and its key in a folder that the container's user
@@ -778,7 +806,7 @@ unprivileged user (uid 1000) and its data goes in a volume mounted at
      ```
      docker run -d --name etape-server -v etape-data:/data \
        -v "$PWD/certs:/certs:ro" -p 3490:3490 -p 3495:3495 \
-       etape-server:0.1.1 /data/etape.json --host 0.0.0.0 --port 3490 \
+       etape-server:0.1.3 /data/etape.json --host 0.0.0.0 --port 3490 \
        --api-host 0.0.0.0 --api-port 3495 \
        --api-tls-cert /certs/api.pem --api-tls-key /certs/api.key
      ```
@@ -991,7 +1019,7 @@ ranges; `ETAPE_WEB_GUIDE.en.md`, 3).
 | `ETAP013E SERVER NOT CONNECTED - ACTIVATE TO RETRY` | z/OS has no TCP connection with the server. | The server started (`etape_health.py --ready`) and listening on the address and port of `SERVERIP` and `SERVERPORT` of ETAPECFG (`--host`, `--port`; the first step of Getting started shows them), and its machine's firewall letting that port in from z/OS (2.2).  Then another `F ETAPESRV,ACTIVATE`; no DEACTIVATE is needed. |
 | `ETAP592E UNIT dddd HELO REFUSED ST=n text` | The server refused the session; the text says why. | `SYSTEM IDENTITY REQUIRED`, `INVALID SYSTEM IDENTITY` or `UNKNOWN SYSTEM n`: the system's name is not the server's: fix `SYSTEM=` of ETAPECFG or `systems` of `etape.json`.  `ADDRESS NOT OF SYSTEM n`: z/OS connects from an address that is not in that system's `addresses` in `etape.json`: add it, with the server stopped (`ETAPE_ADMIN_GUIDE.en.md`, 4.2.1).  The server log also gives the address it came from.  `CAPABILITY WORD REQUIRED`: the STC is of a level before the server's: put both at the same level (7). |
 | `ETAP716E MACHINE TYPE tttt NOT ALLOWED FOR THIS BUILD - ACTIVATE REJECTED` | The beta activates only on machine type 1090: IBM Z Development and Test Environment or an equivalent environment. | Use it there.  `EMULATOR=NO` is unsupported and at the installation's own risk (2.3). |
-| `ETAP104E OCE INSTALLATION CHECK FAILED` (with `ETAP105I` and `ETAP082E`) | ETAPE's `IFG019VM` is not the single module on OCE_VOLUMEMOUNT, OCE_FILESTART and OCE_FILEEND. | With the STC stopped (`P ETAPESRV`), `SET PROG=xx` or the `SETPROG` commands of section 4; `D PROG,EXIT` of each one must show a single `IFG019VM`.  Then `S ETAPESRV` and `F ETAPESRV,ACTIVATE`.  **Not if the previous STC ended badly** (CANCEL, ABEND) since the last IPL and no other has activated after it, nor if `ETAP105I` says `S=10`: section 7, "Keep the previous library". |
+| `ETAP104E OCE INSTALLATION CHECK FAILED` (with `ETAP105I` and `ETAP082E`) | ETAPE's `IFG019VM` is not the single module on OCE_VOLUMEMOUNT, OCE_FILESTART and OCE_FILEEND. | With the STC stopped (`P ETAPESRV`), `SET PROG=xx` or the `SETPROG` commands of section 4; `D PROG,EXIT` of each one must show a single `IFG019VM`.  Then `S ETAPESRV` and `F ETAPESRV,ACTIVATE`.  If the previous STC ended badly (CANCEL, ABEND) since the last IPL and no other has activated after it, only add the exits that are missing (`SETPROG EXIT,ADD`), without deleting any `IFG019VM`; with `ETAP504E`, `ETAP507E` or `ETAP571E`, section 7, "Keep the previous library".  If `ETAP105I` says `S=10`, do not reload anything: the same section. |
 | `ETAP517W UNIT dddd NOT CONNECTED TO A SUBCHANNEL` | The unit is in the IODF but has no subchannel; the others go on. | On IBM Z Development and Test Environment, its line in the device map (`DEVMAP_EXAMPLE.txt`); then restart the environment with that map and IPL (2.1). |
 
 ## 7. Updating to a new version
@@ -1009,8 +1037,18 @@ Before, with ETAPE in service: read the release notes (they say whether
 `IFG019VM`, `ETAPUX20`, the service or the data change, and any other
 step) and prepare the new z/OS library (7.2, points 1 and 2).  Then:
 
-1. No tape jobs on the ETAPE units.
-2. `F ETAPESRV,DEACTIVATE` (`ETAP011I`) and `P ETAPESRV`.
+1. No tape jobs on the ETAPE units, and no isolated unit: if
+   `F ETAPESRV,STATUS` says `ETAP307W` or `ETAP599W`,
+   `F ETAPESRV,RECOVER,UNIT=ALL` until none is left
+   (`ETAPE_ADMIN_GUIDE.en.md`, 9.4).  An isolated one gives no service until
+   its RECOVER and, when going back to 0.1.1 or 0.1.0 (7.3), their ACTIVATE
+   can be refused after the exits are reloaded (`S=10`: "Keep the previous
+   library", last point).
+2. `F ETAPESRV,DEACTIVATE`: wait for `ETAP011I` or for its refusal, and do
+   not cancel ETAPESRV while it runs (up to 0.1.2 that can need an IPL).
+   If it is refused, do not go on: `ETAPE_ADMIN_GUIDE.en.md`, 9.4, still with
+   the version in service, and then the DEACTIVATE again.  After `ETAP011I`,
+   `P ETAPESRV`.
 3. Stop the tape server: `systemctl stop etape-server` (Linux),
    `.\deploy\windows\install-etape-service.ps1 -Stop` (Windows) or
    `docker stop -t 120 etape-server` (Docker: 120 s for the orderly
@@ -1021,17 +1059,18 @@ step) and prepare the new z/OS library (7.2, points 1 and 2).  Then:
    its version from it: the one of **About** in point 8), `python_server/`,
    `web/dist`, `tools/`, `deploy/` and `docker/` with `.dockerignore`,
    after keeping a copy of the previous installation's folder (for
-   example `/opt/etape` as `/opt/etape-0.1.0`).  The data folder is not
+   example `/opt/etape` as `/opt/etape-0.1.1`).  The data folder is not
    touched.  In Docker, the new image is built from that folder once
    replaced (its `VERSION` goes into the image) with its version (`docker
-   build ... -t etape-server:0.1.1`), and a new container with the same
+   build ... -t etape-server:0.1.3`), and a new container with the same
    volume (`docker rm etape-server` and the same `docker run` with the new
-   image); the previous image stays.
+   image; if it had `-e TZ=`, with it too, 5.2); the previous image
+   stays.
 6. Start the server (`systemctl start etape-server`, `-Start` or the
    `docker run`) and `python tools/etape_health.py --ready`: `ETAPE READY:
    OK` (in Docker, with `docker exec`, 5.2; with the API on TLS, with its
    `--url`, 5.1, point 6).
-7. On z/OS, with the STC stopped: 7.2, points 3 and 4.
+7. On z/OS, with the STC stopped: 7.2, points 3 to 5.
 8. `S ETAPESRV` and `F ETAPESRV,ACTIVATE`.  `ETAP010I` gives the version
    of the z/OS part, and the web's **About** page the server's: both the
    same.
@@ -1039,7 +1078,7 @@ step) and prepare the new z/OS library (7.2, points 1 and 2).  Then:
 ### 7.2 The z/OS part
 
 1. Download, verify and receive the new version's XMIT (section 3) into
-   a new library, for example `hlq.ETAPE.V011.LOADLIB` for 0.1.1, and
+   a new library, for example `hlq.ETAPE.V013.LOADLIB` for 0.1.3, and
    APF-authorize it (section 4, point 1).
 2. Read the release notes: they say whether `IFG019VM` or `ETAPUX20`
    change, and any other step.
@@ -1050,15 +1089,29 @@ step) and prepare the new z/OS library (7.2, points 1 and 2).  Then:
    (and the LLA refresh only if the library is under LLA: section 4,
    "LLA").
 4. The exits that change (below), with the STC stopped.
+5. `SCRDELTA` and `SCRFULL`, if the installed ones do not have
+   `RPTEXT TZ(UTC,+00:00)` in the EXTRACT step: replace both with those of
+   the new version and put the installation's names and condition back in
+   them (section 4, point 4).  With the earlier ones the server still works,
+   but it leaves more returned volumes PRIVATE.  A job of your own:
+   `ETAPE_ADMIN_GUIDE.en.md`, 6.3.
 
-- If `IFG019VM` changes (the release notes say so; if it is forgotten,
-  the ACTIVATE says so with `ETAP507E`, `ETAP504E` or `ETAP571E`): with
-  the STC stopped after a normal DEACTIVATE (never after a bad end: "Keep
-  the previous library"), ETAPE's three `SETPROG EXIT,DELETE` and the three `ADD`
-  of section 4 with the new library, before the `S`.  The ACTIVATE
-  confirms `ETAP107I OCE PROVIDER REPLACED`.  No IPL.  A new version may
-  leave a new pass-through block in CSA until the IPL (`ETAP569I`;
-  section 2.1).
+- If `IFG019VM` changes (the release notes say so): with the STC stopped,
+  ETAPE's three `SETPROG EXIT,DELETE` and the three `ADD` of section 4 with
+  the new library, before the `S`.  The check: the six commands answer
+  `CSV420I`, and `D PROG,EXIT,EN=OCE_VOLUMEMOUNT,DIAG` (and the same with
+  `OCE_FILESTART` and `OCE_FILEEND`) shows a single `IFG019VM`.  The
+  ACTIVATE also says `ETAP107I OCE PROVIDER REPLACED - NEW COPY OF IFG019VM`
+  if the new copy is at another address; if z/OS loads it where the previous
+  one was, it does not appear, and that is not an error.  If the reload is
+  forgotten, no message says so: this version accepts the copy of an earlier
+  one, and what `IFG019VM` fixes is then missing.  That check is the only one.
+  Between versions that are not compatible, the ACTIVATE is refused with
+  `ETAP507E`, `ETAP504E` or `ETAP571E`.  No IPL.
+  The STC must have stopped after a normal DEACTIVATE (`ETAP011I`);
+  if it ended badly, the order is another one (7.3, "Keep the previous
+  library").  A new version may leave a new pass-through block in CSA until
+  the IPL (`ETAP569I`; section 2.1).
 
   ```
   SETPROG EXIT,DELETE,EXITNAME=OCE_VOLUMEMOUNT,MODNAME=IFG019VM
@@ -1081,6 +1134,10 @@ step) and prepare the new z/OS library (7.2, points 1 and 2).  Then:
   about 3.1 MB of fixed ECSA for the channel core, once per system
   until the IPL.  The former pairs stay until the IPL; nothing needs to
   be done with them.
+- If the version has a new channel core (the release notes say so), its first
+  ACTIVATE takes about 3.1 MB of fixed ECSA for it, once.  The previous one
+  stays until the IPL and is used again when going back.  Without that ECSA the
+  ACTIVATE is refused (`ETAP333E`).
 - A restart of the tape server does not require reloading any exit.
 
 ### 7.3 Going back, both together
@@ -1088,16 +1145,30 @@ step) and prepare the new z/OS library (7.2, points 1 and 2).  Then:
 Going back to the previous version is the same as 7.1, with the previous
 pieces and both sides at once:
 
-1. No tape jobs, `F ETAPESRV,DEACTIVATE` and `P ETAPESRV`; stop the
-   server.
+1. No tape jobs and no isolated unit (7.1, point 1).  With RMM libraries,
+   look first at the retained volumes (`ETAPE_ADMIN_GUIDE.en.md`, 6.5):
+   cancel the open replacement orders, give the RMM commands of each answer
+   and wait until the step of each volume whose order was cancelled is `hold`
+   (`observed`, if it has a `HOLD` of the installation's).  Take each `DIRTY` volume
+   with a `HOLD` of the installation's back to its last committed file, or
+   turn `rmm_agent` off before starting the earlier server: one earlier than
+   0.1.3 takes that `HOLD` off, and RMM can then release the volume.
+   Then `F ETAPESRV,DEACTIVATE` and `P ETAPESRV`; stop the server.
 2. Put back the previous installation's folder (the copy of 7.1, point 5;
    in Docker, a container with the previous image and the same volume).
    Only if the release notes say that the new version changes the data,
    also the copy of the data folder (section 8): what was written after
    that copy is not in it.
+   With RMM libraries, if the `SCRDELTA` and `SCRFULL` of that version do not
+   have `RPTEXT TZ(UTC,+00:00)`, its server reads the time they send in its
+   own time zone: before starting it, the server, or the container (`-e TZ=`,
+   5.2), must have the time zone of z/OS, daylight saving time included.
 3. Start the server and `python tools/etape_health.py --ready`.
 4. On z/OS, the previous library: the `STEPLIB`, the APF list and, if its
-   exits are different, the `SETPROG` with its `DSNAME=` (7.2).
+   exits are different, the `SETPROG` with its `DSNAME=` (7.2).  Also the
+   previous `SCRDELTA` and `SCRFULL`, if the new version changed them (7.2,
+   point 5): an earlier server refuses the time of the new ones, and the STC
+   stops every scratch notification for a minute at each refusal.
 5. `S ETAPESRV` and `F ETAPESRV,ACTIVATE`: both versions the same again.
 
 ### Keep the previous library
@@ -1109,27 +1180,28 @@ server's previous installation, until the new version has done a normal
 - **If the STC of the version in service ended badly** (CANCEL, ABEND)
   and it has not been started again, do not start with the new version.
   First a cycle with the version that died and the exits as they are, with
-  no `SETPROG`: `S ETAPESRV` and `F ETAPESRV,ACTIVATE` (the new STC reclaims the one that died and frees
-  its units), then `F ETAPESRV,DEACTIVATE` and `P ETAPESRV`.  If that
-  version does not get to activate, its `F ETAPESRV,DEACTIVATE` without
-  ACTIVATE is enough, with no ETAPE unit allocated to a job (`ETAP096I
-  STARTIO HOOK REMOVED`).  Then, the update above with the new version.
-- **Do not reload the three OCE exits while the STC that ended badly has not
-  been replaced.**  If the `SETPROG EXIT,DELETE` and `ADD` of section 4 (or
-  a `SET PROG=xx` that does the same) are given before the next ACTIVATE,
-  z/OS loads another copy of `IFG019VM`, and 0.1.0 and 0.1.1 then refuse
-  every ACTIVATE (`ETAP104E`, and `ETAP105I` with `S=10`).  With these two
-  versions, only an IPL gets out of it.  The order that works:
-  1. `S ETAPESRV` and `F ETAPESRV,ACTIVATE`, with the exits as they are.
-  2. Later, and only if another `IFG019VM` has to be loaded: no tape jobs,
-     `F ETAPESRV,DEACTIVATE` (`ETAP011I`), `P ETAPESRV`, the three
-     `SETPROG EXIT,DELETE` and the three `ADD`, `S ETAPESRV` and
-     `F ETAPESRV,ACTIVATE`.
-- **If `S=10` appears after a normal DEACTIVATE and a reload of the exits**,
-  look at `F ETAPESRV,STATUS`.  With isolated units (`ETAP307W`), repeating
-  the ACTIVATE does not help: `F ETAPESRV,RECOVER,UNIT=ALL` and then
-  `F ETAPESRV,ACTIVATE`.  Before reloading the exits, check that there are
-  none.
+  no `SETPROG`: `S ETAPESRV` and `F ETAPESRV,ACTIVATE` (the new STC
+  reclaims the one that died and frees its units; if it leaves one isolated,
+  7.1, point 1), then `F ETAPESRV,DEACTIVATE` and `P ETAPESRV`.  Then, the
+  update above with the new version.
+- **If that version does not get to activate**, `F ETAPESRV,DEACTIVATE`
+  without ACTIVATE, with no ETAPE unit allocated to a job.  If it answers
+  `ETAP096I STARTIO HOOK REMOVED`, that is enough only if no job was waiting
+  on an ETAPE unit when it ended badly and `F ETAPESRV,STATUS` says no
+  isolated unit: go on with the update.  Otherwise, do not reload the exits:
+  correct the cause, give the ACTIVATE again with them as they are
+  (`RECOVER,UNIT=` is refused in that state) and then 7.1, point 1.
+  If not (`ETAP622W` with `R=2`), the ACTIVATE was refused before it
+  reclaimed the STC that died, for example for a mistake in ETAPECFG:
+  correct what its message says and give the ACTIVATE again
+  (`ETAPE_ADMIN_GUIDE.en.md`, 9.4).  0.1.1 and 0.1.0 say `ETAP250E` there
+  instead of `ETAP622W`, and ETAPE is out of the I/O path until the next
+  good ACTIVATE; their DEACTIVATE answers `ETAP084W`, and `P ETAPESRV`,
+  `ETAP240W`.  Correct the cause and give `F ETAPESRV,ACTIVATE` again as
+  soon as possible; if it is in ETAPECFG, `C ETAPESRV` (it changes nothing
+  of the one that died), correct it, `S ETAPESRV` and
+  `F ETAPESRV,ACTIVATE`.  If it says `ETAP105I` with `S=10`, the point about
+  `S=10`, below.
 - **Why.**  When the STC dies, ETAPE leaves its part in the I/O path so
   that no job is left waiting: the I/O to an allocated ETAPE unit ends
   with its I/O error.  Only a version compatible with the one that died
@@ -1141,11 +1213,56 @@ server's previous installation, until the new version has done a normal
 - **If the new version was already started and one of those messages
   appears:** `P ETAPESRV` (after `ETAP297E` it can be refused, with
   `ETAP252E` and `ETAP240W`: then `C ETAPESRV`, which changes nothing of the
-  one that died), go back to the previous library (its `STEPLIB`, with the
-  exits as they are: those of 0.1.0 and 0.1.1 are the same), do the cycle of
-  the first point and then go back to the new version.  No IPL is needed if
-  the exits have not been reloaded since the STC died; without the previous
-  library, on the other hand, it would be the only way out.
+  one that died), go back to the previous library (its `STEPLIB`), do the
+  cycle of the first point with it, with the exits as they are, and then go
+  back to the new version.  Only if that ACTIVATE says that the exits are
+  those of another version (`ETAP504E`, `ETAP507E` or `ETAP571E`):
+  `P ETAPESRV` (if it answers `ETAP240W`, `C ETAPESRV`), the three
+  `SETPROG EXIT,DELETE` and the three `ADD` of section 4 with the
+  previous library, and `S` and `ACTIVATE` again (if the
+  one that died is 0.1.1 or 0.1.0, the point about `S=10`, below).  No IPL
+  is needed; without the previous library, on the other hand, it would be
+  the only way out.
+- **When the three exits are reloaded if the STC ended badly.**  In this
+  order:
+  1. `S ETAPESRV` and `F ETAPESRV,ACTIVATE` with the exits as they are.
+  2. Later, and only if another `IFG019VM` has to be loaded, the normal
+     order: no tape jobs and no isolated unit (7.1, point 1),
+     `F ETAPESRV,DEACTIVATE` (`ETAP011I`), `P ETAPESRV`, the three
+     `SETPROG EXIT,DELETE` and the three `ADD` (the check, in 7.2),
+     `S ETAPESRV` and `F ETAPESRV,ACTIVATE`.
+
+  **Never the `SETPROG` commands for these exits with ETAPE active**: they
+  take the copy of `IFG019VM` in use out of storage, and whatever is inside
+  it fails.  Not with the STC dead and no active replacement either, except
+  in these cases: the exits of another version (`ETAP504E`, `ETAP507E` or
+  `ETAP571E`, the point above), the `S=10` of 0.1.1 and 0.1.0 (the next
+  point) and, since 0.1.2, exits that are missing (`ETAP104E` without
+  `S=10`), which are added before giving the ACTIVATE again.
+- **If they were already reloaded before that ACTIVATE.**  0.1.2 and later
+  accept the new copy: the ACTIVATE goes on (`ETAP107I`; 7.2).  0.1.1 and
+  0.1.0 refuse every ACTIVATE with `ETAP104E` and `ETAP105I` with `S=10`;
+  their library does not fix it, nor does reloading the exits again.  The
+  way out without an IPL is a later version, started directly and without
+  the cycle of the first point: 7.1 from point 3, with its exits.  Before
+  that, the STC of the refused ACTIVATE has to end: `P ETAPESRV` is refused
+  there (`ETAP240W`), so `C ETAPESRV`, which changes nothing of the one that
+  died.
+- **If it is this version that answers `S=10`**, a program is still inside
+  ETAPE: repeat `F ETAPESRV,ACTIVATE` after a few seconds (if it does not
+  stop, `ETAPE_ADMIN_GUIDE.en.md`, 9.7).  Isolated units do not cause it:
+  they are recovered after that ACTIVATE.
+- **If it is 0.1.1 or 0.1.0 after a normal DEACTIVATE**,
+  `F ETAPESRV,STATUS` in that same STC:
+  - **If there are isolated units** (`ETAP307W U=dddd PH02 ISOLATED`, or
+    `ETAP599W nnn UNITS IN PH02` with more than 8), repeating the ACTIVATE
+    does not help: `F ETAPESRV,RECOVER,UNIT=ALL` (`ETAP596I` counts the ones
+    recovered, `CLEARED`, and the ones refused, `REFUSED`) and then
+    `F ETAPESRV,ACTIVATE`.  With ETAPE inactive, the RECOVER needs each unit
+    offline and free, as the DEACTIVATE leaves it.  If it refuses one,
+    `RECOVER,UNIT=dddd` says why: `ETAP447E`, it is not offline and free;
+    `ETAP448E`, the next case.
+  - **If not**, a program is still inside ETAPE: the point above.
 
 ## 8. Backup and restore
 

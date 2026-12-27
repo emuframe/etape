@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The volumes of a stand-alone library of the ETAPE server (design 69).
+"""The volumes of a stand-alone library of the ETAPE server.
 
     python tools/etape_standalone.py add LIBSA SA0000 100       # SA0000-SA0099
     python tools/etape_standalone.py add LIBSA SA0100 SA0105    # these VOLSERs
@@ -7,7 +7,11 @@
     python tools/etape_standalone.py scratch LIBSA SA0005       # back to scratch
     python tools/etape_standalone.py list LIBSA                 # every volume
     python tools/etape_standalone.py replace LIBSA SA0005       # a DIRTY one
+    python tools/etape_standalone.py replace LIB3490 ET9005     # RMM's: where it is
+    python tools/etape_standalone.py replace LIB3490 ET9005 --operator ANA
     python tools/etape_standalone.py release LIB3490 ET9005     # back to its last commit
+    python tools/etape_standalone.py rollback LIB3490 ET9005    # a cut write: what it would lose
+    python tools/etape_standalone.py rollback LIB3490 ET9005 --writer-ended --operator ANA
 
 Stand-alone units (MODE=STANDALONE in ETAPECFG) are in no tape library: no
 RMM and no OAM.  The server's catalog says which volumes exist and which
@@ -32,6 +36,12 @@ effect at once, without a restart:
            one takes its place, SCRATCH.  Only when no data on it can be
            needed any more: what the job wrote is lost.  D131: a RECOVERY
            volume, or one whose ledger the server rejects, too.
+           In a library of RMM's it is an order, for a RECOVERY volume or
+           one whose ledger the server rejects (a DIRTY one goes by itself):
+           alone it only tells where the volume is; --operator NAME orders
+           it, and the server replaces it once RMM releases the volume,
+           which RMM decides (its data must have expired); --cancel, with
+           --operator NAME, cancels the order until then.
   release  (D131, any library, RMM's too) a retained volume whose image is
            still its last committed one (RECOVERY after a failure that
            changed nothing, a ledger cut in its last line): the server
@@ -39,6 +49,19 @@ effect at once, without a restart:
            volume a new CLEAN ledger; nothing is lost.  When writes after
            that commit were cut, add --discard-uncommitted once the job
            that wrote has ended: they are dropped, the earlier files stay.
+           When that job was writing over files of the volume, they come
+           back, perhaps of an earlier use of it, already expired: the
+           server refuses and lists them, and --overwritten-returns K (the
+           first of them) accepts it, with --operator NAME: who does.
+  rollback (any library) a volume whose write was cut (DIRTY, or RECOVERY
+           with cut writes), back to its last committed file.  Alone it only
+           shows: the files that stay, what is lost, which files the cut job
+           was writing over would come back, and what is left to do in RMM.
+           With --writer-ended (you say that the job that wrote has ended:
+           the server cannot know it) and --operator NAME it does it; the
+           cut image is kept in quarantine.  When files would come back,
+           --overwritten-returns K names the first of them: all of them
+           (1) when the write began in the first file.
 
 The bearer token is read from the token file and never shown: --token-file,
 else the primary library's etape-state/.etape-api-token of the server's
@@ -61,7 +84,19 @@ ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_URL = 'http://127.0.0.1:3495'
 TOKEN_NAME = '.etape-api-token'
 VOLSER = re.compile(r'[A-Z0-9]{6}')
+OPERATOR = re.compile(r'[A-Za-z0-9 ._@-]{1,32}')    # the server's (per_drive_api.OPERATOR)
 MAX_ADD = 1000
+ROLLBACK_TIMEOUT = 1800         # seconds: it reads the whole image, and writes it again
+RELEASE_TIMEOUT = 1800          # it reads it too, twice when files would come back
+WARNINGS = {
+    'MEMORY': 'blocks the server had only in memory may be lost too; the job knows them',
+    'EXTENDED': 'the cut job was extending the first file that comes back (DISP=MOD): it is the '
+                'same file, as it was before that job: do not delete it from RMM nor from the '
+                'catalog',
+    'INCOMPLETE_FILE': 'the last file stays INCOMPLETE: it has no trailer labels; if the job was '
+                       'extending it (DISP=MOD), what it held before is in it: do not delete it '
+                       'from RMM nor from the catalog',
+    'CONTINUES': 'the last file goes on in another volume: that one no longer matches'}
 
 
 class Refused(Exception):
@@ -100,11 +135,29 @@ def parse(argv=None):
     replace = commands.add_parser('replace', help='replace a DIRTY (retained) volume')
     replace.add_argument('library')
     replace.add_argument('volume', metavar='VOLSER')
+    replace.add_argument('--operator',
+                         help="who orders it (a library of RMM's; without it, only where it is)")
+    replace.add_argument('--cancel', action='store_true',
+                         help="cancel the order (a library of RMM's)")
     release = commands.add_parser('release', help='a retained volume back to its last commit')
     release.add_argument('library')
     release.add_argument('volume', metavar='VOLSER')
     release.add_argument('--discard-uncommitted', action='store_true',
                          help='writes after the last commit were cut: drop them')
+    release.add_argument('--overwritten-returns', type=int, metavar='K',
+                         help='accept that the files from K on, which the cut job was writing '
+                              'over, come back (perhaps of an earlier use, expired)')
+    release.add_argument('--operator',
+                         help='who asks for it (needed with --overwritten-returns)')
+    rollback = commands.add_parser(
+        'rollback', help='a volume whose write was cut, back to its last committed file')
+    rollback.add_argument('library')
+    rollback.add_argument('volume', metavar='VOLSER')
+    rollback.add_argument('--writer-ended', action='store_true',
+                          help='the job that wrote the volume has ended: do it (else only show)')
+    rollback.add_argument('--operator', help='who asks for it (needed with --writer-ended)')
+    rollback.add_argument('--overwritten-returns', type=int, metavar='K',
+                          help='files from K on, which the cut job was writing over, come back')
     args = parser.parse_args(argv)
     args.library = args.library.upper()
     if args.command == 'add':
@@ -124,10 +177,20 @@ def parse(argv=None):
             args.body = {'volumes': operands}
         if args.media:
             args.body['media'] = args.media
-    elif args.command in ('scratch', 'replace', 'release'):
+    elif args.command in ('scratch', 'replace', 'release', 'rollback'):
         args.volume = args.volume.upper()
         if not VOLSER.fullmatch(args.volume):
             parser.error(f'{args.volume} is not a VOLSER (six of A-Z 0-9)')
+    if args.command == 'rollback' and args.writer_ended and not args.operator:
+        parser.error('--writer-ended needs --operator NAME: the order is journalled with it')
+    if args.command == 'release' and args.overwritten_returns is not None and not args.operator:
+        parser.error('--overwritten-returns needs --operator NAME: what is accepted is journalled '
+                     'with it')
+    if args.command == 'replace' and args.cancel and args.operator is None:
+        parser.error('--cancel needs --operator NAME: it is journalled with it')
+    operator = getattr(args, 'operator', None)
+    if operator is not None and not OPERATOR.fullmatch(operator):
+        parser.error('--operator is 1 to 32 of letters without accents, digits, space, . _ @ -')
     return args
 
 
@@ -140,11 +203,13 @@ def request_for(args):
         return 'POST', f'/api/v1/libraries/{library}/volumes/{args.volume}/scratch', {}
     if args.command == 'replace':
         return ('POST', f'/api/v1/libraries/{library}/volumes/{args.volume}/replace',
-                {'digest': args.digest})
+                {'digest': args.digest, 'cancel': True} if args.cancel else {'digest': args.digest})
     if args.command == 'release':
         body = {'digest': args.digest}
         if args.discard_uncommitted:
             body['discard_uncommitted'] = True
+        if args.overwritten_returns is not None:
+            body['overwritten_returns'] = args.overwritten_returns
         return 'POST', f'/api/v1/libraries/{library}/volumes/{args.volume}/release', body
     return 'GET', f'/api/v1/libraries/{library}/volumes', None
 
@@ -178,11 +243,15 @@ def read_token(path):
     return token
 
 
-def send(method, url, token, body=None, timeout=120):
+def send(method, url, token, body=None, timeout=None, operator=None):
     """One API call: (HTTP status, JSON body).  Refused when unreachable."""
+    if timeout is None:
+        timeout = RELEASE_TIMEOUT if url.endswith('/release') else 120
     data = None if body is None else json.dumps(body).encode('utf-8')
     request = urllib.request.Request(url, data=data, method=method)
     request.add_header('Authorization', f'Bearer {token}')
+    if operator:
+        request.add_header('X-ETAPE-Operator', operator)
     if data is not None:
         request.add_header('Content-Type', 'application/json')
     try:
@@ -202,16 +271,31 @@ def show(command, answer, out, state=None):
         counts = ' '.join(f'{k}={v}' for k, v in sorted(answer.get('counts', {}).items()))
         print(f'Library {answer.get("library")}: {len(answer.get("volumes", []))} volumes  {counts}',
               file=out)
-        print(f'{"VOLSER":<7}{"STATE":<9}{"UNIT":<6}{"STATUS":<9}{"SOURCE":<7}{"SINCE":<20}RETAINED',
+        print(f'{"VOLSER":<7}{"STATE":<9}{"UNIT":<6}{"STATUS":<9}{"SOURCE":<7}{"SINCE (UTC)":<21}RETAINED',
               file=out)
         for row in answer.get('volumes', []):
             print(f'{row["volume"]:<7}{row["state"]:<9}{row.get("device") or "-":<6}'
-                  f'{row["status"]:<9}{row.get("source") or "-":<7}{row.get("since") or "-":<20}'
+                  f'{row["status"]:<9}{row.get("source") or "-":<7}{row.get("since") or "-":<21}'
                   f'{retained_text(row)}', file=out)
     elif command == 'add':
         print(f'Library {answer.get("library")}: {answer.get("volumes")} volumes registered '
               f'SCRATCH ({answer.get("first")} to {answer.get("last")}, {answer.get("media")})',
               file=out)
+    elif command == 'replace' and answer.get('ordered'):
+        print(f'{answer.get("library")} {answer.get("volume")}: replacement '
+              + ('already ' if answer.get('already') else '')
+              + f'ordered by {answer.get("operator")}; RMM releases the volume by its own rules.\n'
+              '  To cancel it before that: --cancel --operator NAME', file=out)
+    elif command == 'replace' and answer.get('cancelled'):
+        print(f'{answer.get("library")} {answer.get("volume")}: replacement cancelled; it stays '
+              'retained', file=out)
+        if answer.get('commands'):
+            print('  The mark ' + ('is' if answer.get('marked') else 'may be') + ' in RMM'
+                  + ('' if answer.get('agent') else ' (the RMM agent, rmm_agent, is not enabled)'),
+                  file=out)
+        show_rmm_notes(answer, out)
+        for command_ in answer.get('commands', []):
+            print(f'  RMM, to undo it: {command_}', file=out)
     elif command == 'replace':
         print(f'Library {answer.get("library")}: {state or "retained"} {answer.get("volume")} '
               f'replaced, SCRATCH (old image in {answer.get("quarantine")})', file=out)
@@ -219,11 +303,165 @@ def show(command, answer, out, state=None):
         print(f'Library {answer.get("library")}: {answer.get("state")} {answer.get("volume")} '
               'released to its last commit'
               + (' (writes after it dropped)' if answer.get('uncommitted_discarded') else '')
+              + (f' (its files come back from file {answer["overwritten"]["from"]} on)'
+                 if answer.get('overwritten') else '')
               + (f' (old ledger in {answer.get("quarantine")})' if answer.get('quarantine')
                  else ''), file=out)
+        show_notes(answer, out)
     else:
         print(f'Library {answer.get("library")}: {answer.get("volume")} is SCRATCH again '
               f'(old image in {answer.get("quarantine")})', file=out)
+
+
+def lost_text(lost):
+    """What an order back to the last committed file loses, in one line."""
+    file = lost['file']
+    where = f'file {file["number"]}' + (f' ({file["name"]})' if file.get('name') else '')
+    if file['number'] is None:
+        if lost.get('blocks') is None:
+            return 'LOST: what was written after the last commit (it is not known of which file)'
+        where = 'it is not known of which file'
+    if lost.get('blocks') is None:
+        return f'LOST: what was written of {where} after the last commit (not on disk)'
+    more = f' and {len(lost["more"])} files after it' if lost.get('more') else ''
+    return (f'LOST: {where}{more}: {lost["blocks"]} blocks (labels included) and '
+            f'{lost["tapemarks"]} tape marks after the last commit ({lost["bytes"]} bytes'
+            + (', the last one cut' if lost.get('torn') else '') + ')')
+
+
+def show_files(answer, out):
+    """The files of an answer (the last ones, and how many there are)."""
+    if answer['files_total'] > len(answer['files']):
+        print(f'  ... the last {len(answer["files"])}:', file=out)
+    for file in answer['files']:
+        notes = ([] if file['complete'] else ['INCOMPLETE']) + (
+            ['COMES BACK: the cut job was writing over it'] if file.get('returns') else [])
+        print(f'  {file["number"]:>5} {file["name"] or "-":<17} {file["blocks"]:>9} blocks'
+              + (f'  {", ".join(notes)}' if notes else ''), file=out)
+
+
+def show_notes(answer, out):
+    """What to know of the files that come back, and what is left in RMM."""
+    if not (answer.get('overwritten') or {}).get('known', True):
+        print('  NOTE: it is not known in which file the cut write began: the worst case, file 1, '
+              'is taken', file=out)
+    for warning in answer.get('warnings') or []:
+        print(f'  NOTE: {WARNINGS.get(warning, warning)}', file=out)
+    rmm = answer.get('rmm') or {}
+    show_rmm_notes(rmm, out)
+    for command in rmm.get('commands', []):
+        print(f'  RMM, after it: {command}', file=out)
+
+
+def show_rmm_notes(answer, out):
+    """What to look at in RMM before its commands, in the server's words."""
+    for note in answer.get('notes') or []:
+        print(f'  RMM: {note["text"]}', file=out)
+
+
+def show_replacement(row, out):
+    """Where the replacement of a volume of a library of RMM's is."""
+    ledger = row['ledger']
+    word, state = ledger.get('replacement'), ledger.get('state')
+    if word is None:
+        print(f'{row["library"]} {state} {row["volume"]}: where its replacement is cannot be read '
+              'now: ask again', file=out)
+        return
+    step = f'step: {word.get("step") or "none yet"}'
+    print(f'{row["library"]} {state} {row["volume"]}: ' + (
+        f"RMM's flow replaces it by itself, once RMM releases the volume; {step}"
+        if word.get('by') == 'flow' else
+        f'its replacement was ordered by {word.get("operator")} ({word.get("since")}); {step}'
+        if word.get('by') == 'order' else
+        "it can be replaced.  RMM's flow does it once RMM releases the volume"
+        if state in ('RECOVERY', 'REJECTED') else
+        'no order replaces it: release it if its image is its last committed one; if not, put its '
+        'good image back from a copy, with the server stopped'), file=out)
+    if word.get('waiting') == 'HOLD':
+        print("  RMM has a HOLD that the server does not know to be its own: " + (
+            'it waits.  To go on' if word.get('by') else 'to order it, first remove that HOLD')
+              + f': RMM CHANGEVOLUME {row["volume"]} NOHOLD', file=out)
+    elif word.get('waiting') == 'OPEN':
+        print('  It waits: the volume is open in RMM, which releases no open volume.  If nobody '
+              f'uses it, close it:\n  RMM CHANGEVOLUME {row["volume"]} CLOSE', file=out)
+    elif word.get('waiting') == 'RETURNED':
+        print('  It waits: files that an operator took back are on it, and RMM does not know them.  '
+              'Take it back\n  again (rollback) or, if they are not needed, release it in RMM (the '
+              f'first, if it has a HOLD):\n  RMM CHANGEVOLUME {row["volume"]} NOHOLD\n  RMM '
+              f'CHANGEVOLUME {row["volume"]} RELEASEACTION(REPLACE)\n  RMM '
+              f'DELETEVOLUME {row["volume"]} RELEASE', file=out)
+    elif word.get('waiting') == 'ROLLBACK':
+        print('  It waits: an order back to its last committed file did not end.  Ask for it again '
+              '(rollback):\n  for a day, the server does not replace it by itself', file=out)
+    if word.get('error'):
+        print(f'  RMM, at {word["error"]["t"]}: {word["error"]["text"]}', file=out)
+    if not word.get('agent'):
+        print("  The library's RMM agent (rmm_agent) is not enabled: nothing carries it out",
+              file=out)
+    if word.get('by') == 'order':
+        print('  To cancel it before RMM releases it: --cancel --operator NAME' if word.get('cancel')
+              else '  RMM released it, or has no data set on it: it cannot be cancelled', file=out)
+    elif word.get('by') is None and word.get('agent') and state in ('RECOVERY', 'REJECTED'):
+        print('  What it holds goes to quarantine and is lost for z/OS.  If RMM has no data set on '
+              'it, that is\n  within minutes: there may be no time to cancel it.  Nothing was '
+              'changed: --operator NAME to\n  order it', file=out)
+
+
+def show_returning(volume, answer, out):
+    """D163: the files a release would give back, when the server asks for
+    it to be accepted."""
+    print(f'{volume}: {answer["files_total"]} files would come back:', file=out)
+    show_files(answer, out)
+    show_notes(answer, out)
+
+
+def show_rollback(answer, out):
+    """The view of a rollback, or what it did."""
+    done = answer.get('rolled_back')
+    print(f'Library {answer.get("library")}: {answer.get("state")} {answer.get("volume")} '
+          + ('went back to its last committed file' if done else
+             'would go back to its last committed file'), file=out)
+    print(f'  {answer["committed"]["records"]} records, {answer["committed"]["bytes"]} bytes, '
+          f'{answer["files_total"]} files stay:', file=out)
+    show_files(answer, out)
+    print('  ' + lost_text(answer['lost']), file=out)
+    show_notes(answer, out)
+    if done:
+        print(f'  The cut original is in {answer.get("quarantine")}', file=out)
+        return
+    back = answer.get('overwritten')
+    print('  Nothing was changed.  Once the job that wrote it has ended: --writer-ended '
+          '--operator NAME' + (f' --overwritten-returns {back["from"]}' if back else ''), file=out)
+
+
+def rollback(args, token, sender, out, err):
+    """The order: its view, and with --writer-ended the order itself, which
+    names the exact state the view read."""
+    url = (args.url.rstrip('/') + '/api/v1/libraries/'
+           + urllib.parse.quote(args.library, safe='') + f'/volumes/{args.volume}/rollback')
+    status, answer = sender('GET', url, token, None, timeout=ROLLBACK_TIMEOUT)
+    if 200 <= status < 300 and args.writer_ended:
+        back = answer.get('overwritten')
+        if (back['from'] if back else None) != args.overwritten_returns:
+            if back is None:
+                print('etape_standalone: no file of it was being written over: ask again without '
+                      '--overwritten-returns', file=err)
+            else:
+                show_rollback(answer, out)
+                print(f'etape_standalone: files {back["from"]} to {back["to"]} would come back, '
+                      'and RMM and the catalog may no longer have them (the guide says what to '
+                      f'check): add --overwritten-returns {back["from"]}', file=err)
+            return 1
+        body = {'digest': answer['digest'], 'writer_ended': True}
+        if back:
+            body['overwritten_returns'] = back['from']
+        status, answer = sender('POST', url, token, body, operator=args.operator,
+                                timeout=ROLLBACK_TIMEOUT)
+    if not 200 <= status < 300:
+        print(f'etape_standalone: refused ({status}): {answer.get("error", answer)}', file=err)
+        return 1
+    show_rollback(answer, out)
+    return 0
 
 
 def retained_text(row):
@@ -252,6 +490,8 @@ def main(argv=None, sender=send, out=sys.stdout, err=sys.stderr):
     args = parse(argv)                      # usage errors exit 2 (argparse)
     try:
         token = read_token(token_path(args))
+        if args.command == 'rollback':
+            return rollback(args, token, sender, out, err)
         if args.command == 'replace':
             # The exact DIRTY state, read now: the replacement names it.
             library = urllib.parse.quote(args.library, safe='')
@@ -263,6 +503,16 @@ def main(argv=None, sender=send, out=sys.stdout, err=sys.stderr):
                 return 1
             row = next((r for r in answer.get('volumes', []) if r['volume'] == args.volume),
                        None)
+            if row and row.get('retained') and answer.get('standalone') is False:
+                row = dict(retained_row(sender, args.url, token, args.library, args.volume),
+                           retained=True)
+                if not args.operator:
+                    show_replacement(row, out)
+                    return 0
+            elif args.cancel and answer.get('standalone') is not False:
+                print(f'etape_standalone: {args.library} is stand-alone: its volumes are replaced '
+                      'at once, there is no order to cancel', file=err)
+                return 1
             # D131: a RECOVERY volume or a rejected ledger too (its "ledger").
             digest = row and (row.get('dirty') or (row.get('ledger') or {}).get('digest'))
             if row is None or not row.get('retained') or not digest:
@@ -277,11 +527,14 @@ def main(argv=None, sender=send, out=sys.stdout, err=sys.stderr):
             ledger = row['ledger']
             if ledger.get('action') != 'release':
                 print(f'etape_standalone: {args.volume} is {ledger.get("state")}: it is not '
-                      'released (replace it)', file=err)
+                      'released (' + ('rollback or ' if ledger.get('rollback') else '')
+                      + ("RMM's flow replaces it)" if ledger.get('state') == 'DIRTY'
+                         and not row.get('standalone') else 'replace it)'), file=err)
                 return 1
             args.digest = ledger['digest']
         method, path, body = request_for(args)
-        status, answer = sender(method, args.url.rstrip('/') + path, token, body)
+        named = {'operator': args.operator} if getattr(args, 'operator', None) else {}
+        status, answer = sender(method, args.url.rstrip('/') + path, token, body, **named)
     except Unconfigured as exc:
         print(f'etape_standalone: {exc}', file=err)
         return 2
@@ -289,7 +542,13 @@ def main(argv=None, sender=send, out=sys.stdout, err=sys.stderr):
         print(f'etape_standalone: {exc}', file=err)
         return 1
     if not 200 <= status < 300:
+        back = answer.get('overwritten') if args.command == 'release' else None
+        if back and answer.get('files'):
+            show_returning(args.volume, answer, out)
         print(f'etape_standalone: refused ({status}): {answer.get("error", answer)}', file=err)
+        if back:
+            print(f'etape_standalone: to accept it: --overwritten-returns {back["from"]} '
+                  '--operator NAME', file=err)
         return 1
     show(args.command, answer, out, getattr(args, 'state', None))
     return 0

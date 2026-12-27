@@ -3,9 +3,8 @@
 For z/OS system programmers and for anyone who reviews ETAPE from the IOS
 or DFSMS side.  It says what ETAPE uses from z/OS, why it enters the I/O
 path at the STARTIO entry, with which safeguards, and what to expect from
-IBM and from ETAPE.  Product version: 0.1.1, public beta.
-State as of 2026-11-20.  Spanish (the reference text):
-`ETAPE_ZOS_INTERFACES.md`.
+IBM and from ETAPE.  Product version: 0.1.3, public beta.
+Spanish (the reference text): `ETAPE_ZOS_INTERFACES.md`.
 
 Rules of this document:
 
@@ -34,9 +33,8 @@ Rules of this document:
 
 ## 1. What ETAPE uses from z/OS
 
-The list comes from the build's sources.  `tools/ibm_field_inventory.py`
-regenerates it and `ETAPE_IBM_FIELDS_INVENTORY.md` gives it field by
-field, with its source line.
+The list comes from the build's sources: from them the project generates
+an inventory, field by field, which is not published.
 
 ### 1.1 Documented programming interfaces
 
@@ -84,22 +82,19 @@ and no device type of its own (see 2.4).
 | The UCB tape class extension (`UCBCX`, macro `IECUCBCX`) | Read the unit's identity from the copy `UCBSCAN` returns | Macro marked as restricted material; not in Data Areas |
 | `PSAGSCH7`, `PSALCLLI` (PSA); `CVTRLSTG`, `CVTEXT2` (CVT); some SDWA, ASCB and ASSB fields | The global SCHEDULE entry for the SRB of an I/O and whether the local lock is held (PSA); the real storage size, which bounds its real-storage reads (CVT); recovery data (SDWA) | Data Areas vols. 1, 3 and 4: outside each area's interface list |
 
-The full list, with each use and its line, is in
-`ETAPE_IBM_FIELDS_INVENTORY.md`, section 2.1.
+The full list, with each use, is in the project's inventory.
 
-### 1.3 How many fields, and how they are checked
+### 1.3 How the fields are checked
 
-- ETAPE uses **179 IBM fields**.  The field probe of each level (section
-  3.3) measures all of them.
 - Of the accesses the inventory attributes to an IBM field, none uses an
-  unchecked number: **546 uses** by the IBM macro symbol and **200 numeric
-  uses** that the assembly itself checks against IBM's macro (section
-  3.2).
-- The inventory also lists 75 numeric accesses whose block it cannot
-  prove.  Some are ETAPE's own areas named after an IBM field; others may
-  be IBM blocks (mostly the IOSB) reached through a register loaded far
-  away.  They are listed for review (inventory, 7.7); until they are
-  reviewed, it cannot be claimed that no unguarded number is left.
+  unchecked number: they use the symbol of IBM's macro or a number that
+  the assembly itself checks against IBM's macro (section 3.2).  The field
+  probe measures the fields on each level (section 3.3).
+- The inventory also lists several dozen numeric accesses whose block it
+  cannot prove.  Some are ETAPE's own areas named after an IBM field;
+  others may be IBM blocks (mostly the IOSB) reached through a register
+  loaded far away.  They are listed for review; until they are reviewed,
+  it cannot be claimed that no unguarded number is left.
 
 ## 2. Why STARTIO, and why the word IOCSSCQ
 
@@ -278,10 +273,10 @@ nothing escapes in that case today.
 
 ### 3.2 Assembly guards on IBM fields
 
-- IBM fields are reached by their macro symbol (546 uses) or by a number
-  that the assembly checks against the macro (200 uses).  If IBM's offset
-  is not the one written, the assembly fails.  75 numeric accesses remain
-  to be reviewed (1.3).
+- IBM fields are reached by their macro symbol or by a number that the
+  assembly checks against the macro.  If IBM's offset is not the one
+  written, the assembly fails.  Some numeric accesses remain to be
+  reviewed (1.3).
 - The IOCOM and CVT offsets used by the install come from IBM's macros.
   An assembly guard checks that IOCOMWPT and IOCSSCQ form one aligned
   doubleword; if a z/OS level changed that, ETAPE would not assemble.
@@ -290,13 +285,14 @@ nothing escapes in that case today.
 
 ### 3.3 The field probe of each level
 
-- `ETAPE_ZOS_IBM_FIELD_PROBE.jcl` is a job that only assembles (it
-  creates no module) with that level's macros.  `tools/ibm_field_inventory.py
-  --probe` compares the result with the model.
-- 179 fields.  On z/OS 3.1 and on z/OS 3.2 (on a 3.2 system and with
-  3.2's macros): **no field used changes**.  On 3.2 five fields that ETAPE
-  does not use change (block ends that grow, a reserved field and a
-  constant).
+- The project runs it, a job that only assembles (it creates no module)
+  with that level's macros, and compares the result with the inventory.
+- The last one of both levels, on 2026-11-02, measured the 179 fields used
+  then.  On z/OS 3.1 and on z/OS 3.2 (on a 3.2 system and with 3.2's
+  macros): **no field used changes**.  The few fields ETAPE began to use
+  later are reached as section 3.2 says, and the driver is assembled on
+  both levels.  On 3.2 five fields that ETAPE does not use change (block
+  ends that grow, a reserved field and a constant).
 - The probe is repeated on each new level, before it is added to the
   release gate.
 
@@ -385,15 +381,24 @@ STARTIO macro are the same as in 3.1.  What is not an interface may change
 in any PTF or level.
 
 ECVTPSEQ does not change with a PTF: the release gate does not see
-maintenance.  So, after applying IOS, nucleus or DFSMSdfp (OPEN/CLOSE/EOV)
-maintenance, or moving to a new level, and before production work:
+maintenance.  The project has run the field probe and its regression set
+on each level the release gate accepts, but not with every PTF.  So, after
+applying IOS, nucleus or DFSMSdfp (OPEN/CLOSE/EOV) maintenance, or moving
+to another level that ETAPE accepts, and before production work, the
+installation does this, with no other job on the ETAPE units:
 
 1. An ACTIVATE without `ETAP565E`, `ETAP713E`, `ETAP714E` or `ETAP444E`.
-2. The field probe on the new level: no field used changed.
-3. The regression set.
-4. The recovery test without IPL: CANCEL of a job with held I/O,
-   `FAIL,UNIT=`, DEACTIVATE with allocated units (refused), cancellation
-   of the STC with the next STC, and reuse of the units.
+2. The test job, `ETAPTEST.jcl` (`INSTALL.en.md`, 6): every step, RC 0.
+3. The recovery, with an ordinary job that reads a tape:
+   - DEACTIVATE while the job has its unit: refused, nothing changes
+     (`ETAP515W`, `ETAP516W`).
+   - CANCEL of the job: it ends in seconds, and the unit serves the next
+     job.
+   - Another one, with the tape server stopped halfway: its read is held
+     (`ETAP310W`), and `F ETAPESRV,FAIL,UNIT=dddd` ends it with an I/O
+     error.
+   - The server started again and no job: DEACTIVATE (`ETAP096I`,
+     `ETAP011I`), ACTIVATE and `ETAPTEST.jcl` once more.
 
 Any deviation is treated as a defect before going on.
 

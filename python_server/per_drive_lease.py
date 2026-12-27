@@ -1230,7 +1230,7 @@ def _check(args):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(prog='per_drive_lease.py', description='The ETAPE lease (design 103, HA2).')
+    parser = argparse.ArgumentParser(prog='per_drive_lease.py', description='The ETAPE lease.')
     sub = parser.add_subparsers(dest='command', required=True)
     show = sub.add_parser('show', help='the newest epoch, its holder, state, counter, age, and the ask-* records')
     show.add_argument('directory')

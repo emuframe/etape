@@ -23,6 +23,7 @@ SWITCHES = (
     'ETAPE_TEST_REFUSE_MNTS',        # per_drive_service: refuses the MNTS of named volumes
     'ETAPE_TEST_MNTS_COUNT_PLUS1',   # per_drive_service: a MNTS answer one block long
     'ETAPE_TEST_REFUSE_POSITION',    # per_drive_service: a positioning refused (D148)
+    'ETAPE_TEST_REFUSE_READ',        # per_drive_service: a read refused (D189)
     'ETAPE_TEST_RETAINED',           # per_drive_rmmflow: named volumes taken for retained
     'ETAPE_ZREJECT_DIR',             # per_drive_service: refused compressed blocks kept
     'ETAPE_TEST_API_HOLD',           # per_drive_api: every request waits while a file exists

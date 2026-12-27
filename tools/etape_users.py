@@ -1,6 +1,7 @@
-"""Design 76 (76.3, 76.6): the users of the management API, on the server's
-own machine.  It works on the file (etape-state/admin/etape-users.db of the
-primary library), not through the API: it makes the first user and it is
+"""The users of the management API, on the server's own machine.
+
+Design 76 (76.3, 76.6).  It works on the file (etape-state/admin/etape-users.db
+of the primary library), not through the API: it makes the first user and it is
 the way back in (emergency access).  Every change goes to the admin journal
 with the operating-system user that made it.
 
@@ -214,7 +215,7 @@ def run(args, config):
                             result={'done': args.action}))
         print(f'{args.action} {args.name}: done')
         if first and args.action == 'add':
-            print('The API now asks for users (design 76.6): its single token no longer works. '
+            print('The API now asks for users: its single token no longer works. '
                   'Give the tools a service key: etape_users.py --config FILE key NAME '
                   '--file <token file>.')
         return 0

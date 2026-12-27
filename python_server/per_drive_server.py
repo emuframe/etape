@@ -1,6 +1,6 @@
 """ETP2 listener: explicit library configuration, one selector owner, a socket per unit.
 
-Design 53a: one listener for every library of the configuration (schema 2);
+One listener for every library of the configuration (schema 2);
 each library opens its own store and services, a router binds each HELO."""
 import argparse
 from contextlib import ExitStack
@@ -39,6 +39,7 @@ from per_drive_audit import AuditJournal
 from per_drive_remount import RemountGuard
 from per_drive_rmmflow import RmmAgent
 from per_drive_replacement import HotReplacement, replace_approved
+from per_drive_rollback import close_open
 from per_drive_layout import LayoutConflict, check as check_layout, state_path
 from per_drive_scratchsync import ScratchMaintenance, open_state
 from per_drive_service import test_count_skews, test_refusals
@@ -75,15 +76,15 @@ def main():
     parser.add_argument('--frame-timeout', type=float, default=180.0)
     parser.add_argument('--diagnostic-events', help='New bounded JSONL file; no tape payload')
     parser.add_argument('--api-port', type=int, default=None,
-                        help=('design 53b: the management API on --api-host at this port '
-                              '(3495 in the lab; 0 any free port); absent, no API'))
+                        help=('the management API on --api-host at this port '
+                              '(3495 is the one the tools ask; 0 any free port); absent, no API'))
     parser.add_argument('--api-host', default='127.0.0.1',
-                        help=('design 76.7: another address only with --api-tls-cert/--api-tls-key '
+                        help=('another address only with --api-tls-cert/--api-tls-key '
                               'and users (tools/etape_users.py)'))
-    parser.add_argument('--api-tls-cert', help='design 76.7: the API over HTTPS: certificate (PEM)')
-    parser.add_argument('--api-tls-key', help='design 76.7: its private key (PEM)')
+    parser.add_argument('--api-tls-cert', help='the API over HTTPS: certificate (PEM)')
+    parser.add_argument('--api-tls-key', help='its private key (PEM)')
     parser.add_argument('--ui-dir', default=str(Path(__file__).resolve().parents[1] / 'web' / 'dist'),
-                        help=('design 74b: the built web (npm run build in web/), served by the '
+                        help=('the built web (npm run build in web/), served by the '
                               'API at /ui/ (default: web/dist of the repository); with no '
                               'index.html there, /ui/ answers 404'))
     parser.add_argument('--retained-file',
@@ -91,47 +92,47 @@ def main():
                               'RMM agent reads (default: '
                               '<tape directory>/etape-state/.etape-retained.json)'))
     parser.add_argument('--keepalive', default='30,10,6',
-                        help=('D33: TCP keepalive of each accepted connection, '
+                        help=('TCP keepalive of each accepted connection, '
                               'IDLE,INTERVAL,COUNT in seconds/probes, or off '
                               '(default 30,10,6: a dead peer in ~90 s)'))
     parser.add_argument('--retransmit', default=str(tcp_keepalive.RETRANSMIT_DEFAULT),
-                        help=('01-11: seconds unacknowledged data is retransmitted '
+                        help=('seconds unacknowledged data is retransmitted '
                               'before a connection fails (TCP_USER_TIMEOUT or '
                               'TCP_MAXRT), or off (the system\'s)'))
     parser.add_argument('--door-preamble', action='store_true',
-                        help=('design 103: z/OS comes through a door (per_drive_door) '
+                        help=('z/OS comes through a door (per_drive_door) '
                               'that opens each stream with the client\'s address; taken '
                               'from the loopback only'))
     # Design 103 phase 2, step S3 (HA2_DESIGN 1.4): with "ha" in the
     # configuration, and only then, the three are required.
-    parser.add_argument('--node', help=('design 103 (with "ha"): this node\'s name, 1-8 of '
+    parser.add_argument('--node', help=('with "ha": this node\'s name, 1-8 of '
                                         'A-Z 0-9'))
-    parser.add_argument('--node-dir', help=('design 103 (with "ha"): the node\'s LOCAL folder '
+    parser.add_argument('--node-dir', help=('with "ha": the node\'s LOCAL folder '
                                             '(its id and server.lock)'))
     parser.add_argument('--ha-acquire', type=int, metavar='EPOCH',
-                        help=('design 103 (with "ha"): the epoch this server creates; exit 75 '
+                        help=('with "ha": the epoch this server creates; exit 75 '
                               'when it exists or another node holds the one before'))
     # Design 103 phase 2, step S4 (HA2_DESIGN 1.4, 3.1): what the node's
     # supervisor (per_drive_node.py) gives its child; only with "ha".
     parser.add_argument('--ha-door', metavar='HOST:PORT', default='',
-                        help=('design 103 (with "ha"): the node\'s door for the other nodes '
+                        help=('with "ha": the node\'s door for the other nodes '
                               '(its --advertise), written in the epoch record'))
     parser.add_argument('--ha-api', metavar='URL', default='',
-                        help='design 103 (with "ha"): the node\'s HA API, written in the record')
+                        help='with "ha": the node\'s HA API, written in the record')
     parser.add_argument('--watch-parent', action='store_true',
-                        help=('design 103 (with "ha"): stdin is a pipe from the node\'s '
-                              'supervisor, one JSON command a line (S5: drain, release); '
+                        help=('with "ha": stdin is a pipe from the node\'s '
+                              'supervisor, one JSON command a line (drain, release); '
                               'when it closes (the node is gone) the server stops'))
     # Design 103 phase 2, step S6 (HA2_DESIGN 4.1): the node gives it to the
     # child it starts for an operator's take-over; only with "ha".
     parser.add_argument('--ha-takeover', metavar='JSON',
-                        help=('design 103 (with "ha"): an operator\'s take-over, as the node\'s '
+                        help=('with "ha": an operator\'s take-over, as the node\'s '
                               'checks left it (the previous epoch, its node_id and counter, '
                               'the operator, powered_off, fenced, silence)'))
     # D132 (#406): the files the server makes, 0600 (folders 0700) by
     # default; 027 lets a group read them (a backup account).  POSIX only.
     parser.add_argument('--umask', default='077',
-                        help=('D132: the umask of the files the server creates (POSIX), octal; '
+                        help=('the umask of the files the server creates (POSIX), octal; '
                               'default 077 (owner only); 027 lets the group read'))
     # B2 (operations): the log (per_drive_logging); also the configuration's
     # "logging", each option given here winning over it.
@@ -210,7 +211,7 @@ def main():
         if not args.ha_api.isascii() or len(args.ha_api) > 200:
             parser.error('--ha-api is an ASCII URL of 200 characters at most')
         if any(value is None for value in ha_args):
-            parser.error('the configuration has "ha" (design 103): the server starts only as a '
+            parser.error('the configuration has "ha": the server starts only as a '
                          'node, with --node, --node-dir and --ha-acquire')
         try:
             check_node(args.node)
@@ -588,8 +589,11 @@ def _serve(args, configuration_path, server_config, holder, libraries):
                 # 32e-3 (design 32.11): approved DIRTY volumes are replaced while
                 # the server runs (startup does those approved while it was down).
                 services.append(HotReplacement(
-                    config.tape_directory, store.catalog, retained, config.policy.volumes,
-                    busy=store.buffered, emit=lambda event: print(json.dumps(event), flush=True)).start())
+                    config.tape_directory, store.catalog, retained,
+                    # Those of now: the API registers volumes while it runs.
+                    lambda store=store: store.policy.volumes,
+                    busy=store.buffered, emit=lambda event: print(json.dumps(event), flush=True),
+                    standalone=store.scratch if config.standalone else None).start())
             # Design 100: one image scrub for every library, at one rate.
             scrub = opened[0][0].image_scrub
             if scrub is not None:
@@ -741,10 +745,22 @@ def _open_library(config, store, args, primary, ha=False, tally=None):
     # Folder lock held, no listener/admissions yet. Upgrade previous clean
     # ledgers and retire leftovers, without making other volumes depend on
     # the recovery of a damaged volume.
+    # An operator's order back to the last committed file that a cut left
+    # without its last record (it never takes a volume out of DIRTY).
+    try:
+        close_open(config.tape_directory)
+    except Exception:
+        logging.exception('ETAPE orders back to a last committed file not looked at')
     # P14b (design 24): replace the DIRTY volumes the RMM guard approved
     # (their data is no longer needed), before recovery roots their new
-    # CLEAN ledgers.  Quarantine, never delete.
-    for record in replace_approved(config.tape_directory, config.policy.volumes):
+    # CLEAN ledgers.  Quarantine, never delete.  What is not done now stays
+    # retained: the pass of the running server does it.
+    try:
+        records = replace_approved(config.tape_directory, config.policy.volumes)
+    except Exception:
+        logging.exception('ETAPE approved replacements not looked at')
+        records = []
+    for record in records:
         print(json.dumps({'event': 'volume_replaced', 'library': config.name,
                           'volume': record['volume'], 'quarantine': record['quarantine'],
                           'moved': sorted(record['moved'])}), flush=True)
@@ -762,6 +778,8 @@ def _open_library(config, store, args, primary, ha=False, tally=None):
                                                         config.policy.volumes, store)
         # D100 (#362): a return to scratch a cut left without an image.
         finish_returns(config.tape_directory, store.standalone)
+        for record in records:
+            store.standalone.replaced(record['volume'])
     else:
         try:
             store.scratch = open_state(config.tape_directory, config.policy.volumes)
@@ -786,6 +804,9 @@ def _open_library(config, store, args, primary, ha=False, tally=None):
     mounted = [] if ha else None
     refused = recover_ledgers(config.tape_directory, config.policy.volumes,
                               verify_mounted=mounted)
+    if config.standalone:
+        # D200: a volume written whose PRIVATE never reached the disk.
+        store.standalone.used_scratch(config.tape_directory, refused)
     for volume in sorted(mounted or ()):
         print(json.dumps({'event': 'ha_verify', 'library': config.name, 'volume': volume,
                           'result': 'retained' if volume in refused else 'clean',
@@ -806,7 +827,8 @@ def _open_library(config, store, args, primary, ha=False, tally=None):
     # P14a (design 24): the retained set, for the RMM agent.  Tape
     # service does not depend on it: a failure is logged, not fatal.
     try:
-        retained = RetainedMonitor(store.catalog, retained_path, refused).start()
+        retained = RetainedMonitor(store.catalog, retained_path, refused,
+                                   scratch=getattr(store, 'scratch', None)).start()
     except Exception:
         logging.exception('ETAPE retained-volume file not published')
         retained = None

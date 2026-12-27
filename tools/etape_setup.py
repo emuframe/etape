@@ -250,9 +250,11 @@ TEXT = {
         'checks_web': ('web/dist is missing: the web will not be served (the tapes and the API '
                        'work)'),
         'exists_config': 'an ETAPE configuration is already at {path}: this installer only makes '
-                         'new installations and never changes one (change it from the web or the '
-                         'API, or choose another data folder; if a failed run of this installer '
-                         'left it, with no tapes you need, remove the folder and run it again)',
+                         'new installations and never changes one (its libraries are changed from '
+                         'the web or the API; its z/OS systems and their addresses, in that file '
+                         'with the server stopped: ETAPE_ADMIN_GUIDE.en.md, 4.2.1; or choose '
+                         'another data folder; if a failed run of this installer left it, with no '
+                         'tapes you need, remove the folder and run it again)',
         'exists_folder': 'the folder {path} is not empty: never written over (choose another '
                          'data folder or library name)',
         'exists_answers': 'the answers record {path} is already there: never written over '
@@ -330,7 +332,9 @@ TEXT = {
                            '{lid}; their esoteric {esoteric}; the library {lib} in ISMF, its '
                            'storage group {pool}, the ACS routines and the VLPOOL of RMM'),
         'need_rmm_lib': 'the volumes in RMM: RMM ADDVOLUME {first} COUNT({n}) STATUS(SCRATCH) '
-                        'LOCATION({lib}) MEDIATYPE({media}) MEDIANAME({mn}); then the job SCRFULL',
+                        'LOCATION({lib}) MEDIATYPE({media}) MEDIANAME({mn}); and, after the first '
+                        'ACTIVATE, the jobs SCRDALOC (once) and SCRFULL, which tells the server '
+                        'which ones are scratch (NEXT_STEPS.txt, C)',
         'need_exit': 'OAM and DFSMSrmm active before the ACTIVATE',
         'need_ipl': ('It usually needs an IPL with the new IODF (on IBM Z Development and Test '
                      'Environment, also a restart of the environment with the new device map): '
@@ -418,10 +422,11 @@ TEXT = {
         'checks_layout': 'falta {path}: ejecutarlo desde la carpeta de la instalacion de ETAPE',
         'checks_web': 'falta web/dist: la web no se servira (las cintas y la API si)',
         'exists_config': 'ya hay una configuracion de ETAPE en {path}: este instalador solo hace '
-                         'instalaciones nuevas y nunca cambia una (cambiarla desde la web o la '
-                         'API, o elegir otra carpeta de datos; si la dejo una ejecucion fallida de '
-                         'este instalador, sin cintas que hagan falta, borrar la carpeta y '
-                         'repetir)',
+                         'instalaciones nuevas y nunca cambia una (sus librerias se cambian desde '
+                         'la web o la API; sus sistemas z/OS y las direcciones de estos, en ese '
+                         'fichero con el servidor parado: ETAPE_ADMIN_GUIDE.md, 4.2.1; o elegir '
+                         'otra carpeta de datos; si la dejo una ejecucion fallida de este '
+                         'instalador, sin cintas que hagan falta, borrar la carpeta y repetir)',
         'exists_folder': 'la carpeta {path} no esta vacia: nunca se escribe encima (elegir otra '
                          'carpeta de datos u otro nombre de libreria)',
         'exists_answers': 'el registro de respuestas {path} ya existe: nunca se escribe encima '
@@ -504,8 +509,9 @@ TEXT = {
                            'la libreria {lib} en ISMF, su grupo de almacenamiento {pool}, las ACS '
                            'y el VLPOOL de RMM'),
         'need_rmm_lib': 'los volumenes en RMM: RMM ADDVOLUME {first} COUNT({n}) STATUS(SCRATCH) '
-                        'LOCATION({lib}) MEDIATYPE({media}) MEDIANAME({mn}); despues el trabajo '
-                        'SCRFULL',
+                        'LOCATION({lib}) MEDIATYPE({media}) MEDIANAME({mn}); y, despues del primer '
+                        'ACTIVATE, los trabajos SCRDALOC (una vez) y SCRFULL, que dice al servidor '
+                        'cuales son scratch (NEXT_STEPS.txt, C)',
         'need_exit': 'OAM y DFSMSrmm activos antes del ACTIVATE',
         'need_ipl': ('Suele pedir un IPL con el IODF nuevo (en IBM Z Development and Test '
                      'Environment, ademas reiniciar el entorno con el mapa de dispositivos '

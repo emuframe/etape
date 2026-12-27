@@ -51,7 +51,7 @@ def origin(url):
             or not host or not HOST.fullmatch(host) or parts.netloc.startswith('[')):
         raise PeerError(400, 'An address is scheme://host:port, with no path (IPv6 not yet)')
     if parts.scheme == 'http' and host not in LOCAL:
-        raise PeerError(400, 'Another machine only over https (design 76.7)')
+        raise PeerError(400, 'Another machine only over https')
     if port is not None and not 1 <= port <= 65535:
         raise PeerError(400, 'The port is 1 to 65535')
     if port is None or port == DEFAULT_PORTS[parts.scheme]:

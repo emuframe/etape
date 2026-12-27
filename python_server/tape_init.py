@@ -67,6 +67,7 @@ Uses Python's built-in 'cp037' codec (IBM US EBCDIC) for ASCII→EBCDIC
 translation.
 """
 
+import io
 from pathlib import Path
 from typing import Union
 
@@ -165,6 +166,23 @@ def build_hdr1_dummy() -> bytes:
     return b'\xc8\xc4\xd9\xf1' + b'\xf0' * 76
 
 
+def scratch_image(volser: str) -> bytes:
+    """The whole scratch tape file, as write_scratch_tape writes it."""
+    image = io.BytesIO()
+    prev_len = aws_format.write_data_block(image, build_vol1(volser), 0)        # VOL1
+    prev_len = aws_format.write_data_block(image, build_hdr1_dummy(), prev_len) # HDR1 dummy
+    aws_format.write_tape_mark(image, prev_len)                                 # TM
+    image.write(_TRAILING_MARKER)                                               # 0x0A tail
+    return image.getvalue()
+
+
+def is_scratch_image(path: Union[str, Path], volser: str) -> bool:
+    """The file is that blank tape, byte by byte: nothing was written on it."""
+    blank = scratch_image(volser)
+    with open(path, 'rb') as f:
+        return f.read(len(blank) + 1) == blank
+
+
 def write_scratch_tape(path: Union[str, Path], volser: str,
                        overwrite: bool = False) -> None:
     """
@@ -195,14 +213,10 @@ def write_scratch_tape(path: Union[str, Path], volser: str,
     if p.exists() and not overwrite:
         raise FileExistsError(f"{p} already exists (use overwrite=True)")
 
-    vol1 = build_vol1(volser)
-    hdr1 = build_hdr1_dummy()
+    image = scratch_image(volser)
 
     # HA2 (design 103 phase 2): through the write permit, and fsynced
     # (HA2_WRITE_PATHS 5: a new scratch image had no fsync).
     with per_drive_fence.open_write(p, 'wb') as f:
-        prev_len = aws_format.write_data_block(f, vol1, 0)          # VOL1
-        prev_len = aws_format.write_data_block(f, hdr1, prev_len)   # HDR1 dummy
-        aws_format.write_tape_mark(f, prev_len)                     # TM
-        f.write(_TRAILING_MARKER)                                   # 0x0A tail
+        f.write(image)
         f.fsync()

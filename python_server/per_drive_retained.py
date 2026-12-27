@@ -15,22 +15,18 @@ import json
 import logging
 import os
 import threading
-import time
 from pathlib import Path
 
 import per_drive_fence as fence
+from per_drive_times import utc_stamp
 
 SCHEMA = 1
-
-
-def _now():
-    return time.strftime('%Y-%m-%dT%H:%M:%S', time.localtime())
 
 
 def publish(path, volumes, pid=None):
     """Write {volume: {source, reason, since}} to path, atomically."""
     path = Path(path)
-    body = {'schema': SCHEMA, 'generated': _now(), 'pid': os.getpid() if pid is None else pid,
+    body = {'schema': SCHEMA, 'generated': utc_stamp(), 'pid': os.getpid() if pid is None else pid,
             'volumes': {v: dict(volumes[v]) for v in sorted(volumes)}}
     wire = (json.dumps(body, sort_keys=True, indent=1) + '\n').encode('utf-8')
     fence.make_dir(path.parent, exist_ok=True)
@@ -65,15 +61,18 @@ class RetainedMonitor:
     the set or a reason changes.
     """
 
-    def __init__(self, catalog, path, startup, interval=2.0):
+    def __init__(self, catalog, path, startup, interval=2.0, scratch=None):
         self.catalog = catalog
+        self.scratch = scratch            # D200: its state, written again if that failed
         self.path = Path(path)
         self.interval = interval
-        self.volumes = {v: dict(source='startup', reason=str(r), since=_now())
+        self.volumes = {v: dict(source='startup', reason=str(r), since=utc_stamp())
                         for v, r in startup.items()}
         self.stop = threading.Event()
         self.thread = None
         self.failures = 0
+        self.failing = False              # said once, until a pass goes well
+        self.unwritten = False            # the last publication failed: the file is an older one
         self.lock = threading.RLock()     # 32e-3: forget() comes from another thread
 
     def current(self):
@@ -84,7 +83,7 @@ class RetainedMonitor:
             owner = entry['owner']
             reason = f"recovery required (device {owner.device:04X}, mode {entry['mode']})"
             previous = self.volumes.get(volume)
-            since = previous['since'] if previous and previous['source'] == 'catalog' else _now()
+            since = previous['since'] if previous and previous['source'] == 'catalog' else utc_stamp()
             merged[volume] = dict(source='catalog', reason=reason, since=since)
         return merged
 
@@ -94,9 +93,11 @@ class RetainedMonitor:
         process may name catalog entries this one no longer retains."""
         with self.lock:
             merged = self.current()
-            if merged == self.volumes and not force:
+            if merged == self.volumes and not (force or self.unwritten):
                 return False
+            self.unwritten = True
             publish(self.path, merged)
+            self.unwritten = False
             added = sorted(set(merged) - set(self.volumes))
             if added:
                 logging.warning('ETAPE retained volumes published: %s (total %d)',
@@ -114,7 +115,12 @@ class RetainedMonitor:
             self.refresh(force=True)
 
     def start(self):
-        self.refresh(force=True)
+        try:
+            self.refresh(force=True)
+        except fence.Fenced:
+            raise
+        except Exception:                 # D200: a full disk; each pass tries it again
+            self._failed('ETAPE retained-volume file not published yet')
         self.thread = threading.Thread(target=self._run, name='etape-retained', daemon=True)
         self.thread.start()
         return self
@@ -127,10 +133,33 @@ class RetainedMonitor:
                 logging.error('ETAPE retained-volume publication ends: %s', exc)
                 return
             except Exception:
-                self.failures += 1
-                logging.exception('ETAPE retained-volume publication failed')
+                self._failed('ETAPE retained-volume publication failed')
+            else:
+                self.failing = False
+            self._scratch()
+
+    def _failed(self, text):
+        self.failures += 1
+        if not self.failing:
+            logging.exception('%s: tried again every %g s', text, self.interval)
+        self.failing = True
+
+    def _scratch(self, last=False):
+        """D200: ScratchState.save_again.  Its failure was logged at the
+        mount: said again only at the server's end."""
+        try:
+            if self.scratch is not None:
+                self.scratch.save_again()
+        except Exception as exc:
+            if last:
+                logging.error('ETAPE scratch state not saved: a volume just written may be '
+                              'SCRATCH in the file when the server starts again: %s', exc)
 
     def close(self):
         self.stop.set()
         if self.thread is not None:
             self.thread.join(timeout=5)
+            if self.thread.is_alive():          # its write has not come back: do not wait
+                logging.error('ETAPE retained-volume publication still writing at the end')
+                return
+        self._scratch(last=True)

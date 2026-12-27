@@ -162,10 +162,11 @@ The notices show at the top:
 
 ![A library](docs/web-guide/img/en-05-library.jpg)
 
-Each library's page: its type and mode, the units (free, with a session,
-with a volume), the volumes by state, the capacity of each medium (IBM's
-or the one it was given), the image folder and its disk space; and the
-list of volumes, filtered by state and prefix.
+Each library's page: its type and mode, the units (without a session,
+ready, with a volume; z/OS can only mount on one that has a session, which
+ETAPESRV opens at its ACTIVATE), the volumes by state, the capacity of
+each medium (IBM's or the one it was given), the image folder and its disk
+space; and the list of volumes, filtered by state and prefix.
 
 By role:
 
@@ -176,7 +177,8 @@ By role:
   belong to several).  Added volumes count at once; creating, changing or
   deleting a library, at the next start of the server.
 - `operador`: in a stand-alone library, return a volume to scratch;
-  release and replace retained volumes (below); verify an image.
+  take back, release and replace retained volumes (below); verify an
+  image.
 - `admin-librerias` and `auditor` can verify an image too.
 
 **Return to scratch** (stand-alone): when the volume holds data (PRIVATE)
@@ -195,15 +197,33 @@ mounted or was never mounted, it is not read.  It changes nothing.
 **Retained** (the volumes waiting for a decision after a failure): of
 each one, its state, the reason and what to do, in words.
 
+- **Go back**: after a write cut short, it takes the volume back to its
+  last committed file (also in an RMM library).  It first reads the image
+  and shows which files stay, what is lost and what will have to be done
+  in RMM; when it is not safe, it says why and changes nothing.  Confirm
+  that the job that was writing has ended, accept the files that job was
+  writing over, if they come back, and type the VOLSER.  The cut image is
+  kept in quarantine (`ETAPE_ADMIN_GUIDE.en.md`, 6.5).
 - **Release**: when the server proposes it, it reads the whole image and,
   when it is the last committed one, puts it back in service without
   losing anything (also in an RMM library).  When there were uncommitted
   writes, confirm that the job that was writing has ended: what was
   written after the last commit is discarded.
-- **Replace** (stand-alone): a new blank image; what it had goes to
-  quarantine and is lost for z/OS.  The VOLSER must be typed.  In an RMM
-  library, the RMM flow replaces it when RMM releases it
-  (`ETAPE_ADMIN_GUIDE.en.md`, 6.5).
+- **Replace** (stand-alone): a new blank image; the one it had goes to
+  quarantine and is lost for z/OS.  It is kept there for the days that the
+  configuration says or, without that limit, until it is deleted by hand.
+  The VOLSER must be typed.  For a `RECOVERY` or a `REJECTED` one it is
+  offered beside going back and the release: it is the way out when the
+  server refuses both.
+- **In an RMM library** the volume is replaced when RMM releases it, and
+  the old image is kept in the same way.  A `DIRTY` one, without asking.  A
+  `REJECTED` or a `RECOVERY` one, with **Replace with RMM** (the VOLSER must
+  be typed); the list says who ordered it and which step it is in, and
+  **Cancel the order** leaves it as it was, as long as RMM has not released
+  it (`ETAPE_ADMIN_GUIDE.en.md`, 6.5).
+- If something is left to do in RMM, the dialog shows at the end the exact
+  commands, to be copied, and what to look at first.  Copy them then: only
+  who sees **Changes** finds them again later.
 - A link opens the **Audit** of that volume.
 
 Each change is reviewed before it is sent (what is asked and to which API

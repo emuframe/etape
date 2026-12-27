@@ -18,8 +18,8 @@ of the server does it while the server runs, each volume held in the
 ownership catalog against mounts, and deletes quarantine folders older
 than quarantine_days (journalled first): the product's only deletion.
 """
+import calendar
 import logging
-import re
 import threading
 import time
 from contextlib import nullcontext
@@ -27,12 +27,15 @@ from pathlib import Path
 
 import aws_format
 import per_drive_fence as fence
+import per_drive_rollback
 from per_drive_durability import (Ledger, RecoveryRequired, image_evidence, replace_file,
                                   validate_volume)
 from per_drive_layout import state_path
 from per_drive_replacement import QUARANTINE, _sha256, append, volume_files
 from per_drive_retained import publish, read
 from per_drive_rmmflow import UNLISTED
+from per_drive_times import (QUARANTINED, by_age, entry_epoch, folder_epoch, folder_stamp, stamps,
+                             utc_stamp)
 
 FILE = '.etape-scratch.json'
 RECLAIMED = '.etape-scratch-reclaimed.jsonl'
@@ -40,7 +43,6 @@ SCRATCH, PRIVATE = 'SCRATCH', 'PRIVATE'
 # Design 69: ADMIN, the management API of a stand-alone library (a volume
 # registered, or returned to scratch, by the operator).
 SOURCES = ('SYNC', 'MOUNT', 'RMM', 'ADMIN')
-STAMP = '%Y-%m-%dT%H:%M:%S'
 RMM_STAMP = '%Y%m%d%H%M%S'
 # D98 (#360): a notice without RMM's time (the exit's, sent as RMM returns
 # the volume: its time is now) is ignored for a volume mounted within this
@@ -52,18 +54,23 @@ RMM_MARGIN = 600
 # is not rewritten at every mount of a volume in use.
 MOUNT_REFRESH = 60
 # A notice carrying RMM's time (the safety net, 32b-2d) is ignored for a
-# volume this server saw mounted from that time on.  RMM's time is the
-# z/OS clock and 'since' this PC's: the margin covers their difference
-# (about 27 s in the lab; a minute allowed) and a stamp up to
-# MOUNT_REFRESH older than the volume's last write, and errs on the safe
-# side, PRIVATE.  P3-2 (REV5-1111): it was RMM_MARGIN, and a volume really
-# returned within ten minutes of its stamp was ignored by every SCRDELTA
-# (RMM's time is the same in each): PRIVATE for ever, never reclaimed.
+# volume this server saw mounted from that time on, or of which RMM itself
+# said later that it has data (disputed()).  RMM's time is the z/OS clock
+# and 'since' this PC's: the margin covers their difference (about 27 s in
+# the lab; a minute allowed) and a stamp up to MOUNT_REFRESH older than the
+# volume's last write, and errs on the safe side, PRIVATE.  P3-2
+# (REV5-1111): it was RMM_MARGIN, and a volume really returned within ten
+# minutes of its stamp was ignored by every SCRDELTA (RMM's time is the same
+# in each): PRIVATE for ever, never reclaimed.
 RMM_TIME_MARGIN = MOUNT_REFRESH + 60
-
-
-def _now(now=None):
-    return time.strftime(STAMP, time.localtime(now))
+# That time comes in UTC, and its hour says so: with 40 added, 40 to 63.  An
+# hour 00-23 is the local time of z/OS, sent by a job of before, and this
+# server cannot know its zone: it is read as the earliest instant it can be,
+# z/OS in the easternmost zone there is (UTC+14).  Never later than the real
+# return, it never makes a volume written again scratch; a volume written
+# less than those hours before its return stays PRIVATE.
+UTC_HOUR = 40
+EARLIEST_ZONE = 14 * 3600.0
 
 
 def _valid(entry):
@@ -91,6 +98,10 @@ class ScratchState:
             loaded = {}
         self.entries = {v: dict(e) for v, e in loaded.items()
                         if v in self.volumes and _valid(e)}
+        # Volume: when RMM last returned it (the exit's notice) while it was
+        # SCRATCH already.  A listing of RMM's from before that is not its
+        # last word (reclaim_scratch).  Not kept: neither are the listings.
+        self.returned_again = {}
 
     def snapshot(self):
         with self.lock:
@@ -103,9 +114,26 @@ class ScratchState:
         with self.lock:
             self.volumes = self.volumes | frozenset(volumes)
 
+    # D200: the file is older than the memory: claimed() could not write it.
+    unsaved = False
+
     def _adopt(self, entries):
         publish(self.path, entries)
         self.entries = entries
+        self.unsaved = False
+
+    def save_again(self):
+        """D200: a volume a job wrote is PRIVATE in memory even when the file
+        could not be written, and a restart would read it as SCRATCH: written
+        again (every 2 s, and at the server's end: RetainedMonitor) until it
+        is.  True when this call wrote it; OSError while it still cannot."""
+        with self.lock:
+            if not self.unsaved:
+                return False
+            self._adopt(self.entries)
+        logging.warning('ETAPE scratch state %s written: the change that had failed is saved',
+                        self.path)
+        return True
 
     def fresh_mount(self, volume, now=None):
         """D98 (#360): volume is PRIVATE through a mount stamped within
@@ -113,10 +141,11 @@ class ScratchState:
         state file is rewritten at most once a minute for a volume)."""
         with self.lock:
             entry = self.entries.get(volume, {})
-            if entry.get('status') != PRIVATE or entry.get('source') != 'MOUNT':
+            if self.unsaved or entry.get('status') != PRIVATE or entry.get('source') != 'MOUNT':
                 return False
             current = time.time() if now is None else now
-            return _epoch(entry['since']) >= current - MOUNT_REFRESH
+            since = entry_epoch(entry)          # S2: unreadable, stamped again
+            return since is not None and since >= current - MOUNT_REFRESH
 
     def claimed(self, volume, now=None):
         """A scratch mount of volume: PRIVATE from now (source MOUNT).
@@ -126,13 +155,13 @@ class ScratchState:
             return False
         with self.lock:
             entries = {v: dict(e) for v, e in self.entries.items()}
-            entries[volume] = dict(status=PRIVATE, since=_now(now), source='MOUNT')
+            entries[volume] = dict(stamps('since', now), status=PRIVATE, source='MOUNT')
             try:
                 self._adopt(entries)
             except OSError:
                 # 32c: a written volume must never stay reclaimable; PRIVATE
                 # in memory even when the file could not be written.
-                self.entries = entries
+                self.entries, self.unsaved = entries, True      # D200: save_again()
                 raise
         return True
 
@@ -142,40 +171,61 @@ class ScratchState:
         first time seen), 2 a volume the library does not have, 3 ignored:
         rmm_time (epoch, when RMM returned it: the safety net's notice
         carries it) is not later than a mount this server recorded, so
-        the volume was taken again after that return (RMM_TIME_MARGIN).
-        D98 (#360): a notice without RMM's time (the exit's, sent as RMM
-        returns the volume: its time is now) is ignored the same way for a
-        volume mounted within RMM_MARGIN of now; MGCRE is asynchronous, and
-        a scratch mount may take the volume before the notice arrives."""
+        the volume was taken again after that return (RMM_TIME_MARGIN), or
+        than RMM's own word that it has data (disputed()), so the return
+        is an old one.  Nor is a time in the future taken: RMM returns no
+        volume then, and the two clocks differ.
+        D98 (#360): a volume mounted within RMM_MARGIN of now is not marked,
+        whatever the time says; a notice without RMM's time (the exit's,
+        sent as RMM returns the volume: its time is now) has only that rule:
+        MGCRE is asynchronous, and a scratch mount may take the volume
+        before the notice arrives."""
         if volume not in self.volumes:
             return 2
         with self.lock:
             entry = self.entries.get(volume, {})
             if entry.get('status') == SCRATCH:
+                if rmm_time is None:
+                    self.returned_again[volume] = time.time() if now is None else now
                 return 1
-            if entry.get('status') == PRIVATE and entry.get('source') == 'MOUNT':
-                if rmm_time is not None:
-                    returned, margin = rmm_time, RMM_TIME_MARGIN
-                else:
-                    returned, margin = (time.time() if now is None else now), RMM_MARGIN
-                if _epoch(entry['since']) >= returned - margin:
+            judged = ('MOUNT',) if rmm_time is None else ('MOUNT', 'SYNC')
+            if entry.get('status') == PRIVATE and entry.get('source') in judged:
+                arrived = time.time() if now is None else now
+                since = entry_epoch(entry)
+                if since is None:
+                    # S2: PRIVATE since when is not known: PRIVATE stays, the
+                    # safe side (a scratch volume it is not would be written).
+                    logging.warning('ETAPE scratch notice of %s ignored: since when it is '
+                                    'PRIVATE (%r) cannot be read', volume, entry['since'])
                     return 3
+                if since >= arrived - RMM_MARGIN:
+                    return 3
+                if rmm_time is not None:
+                    if since >= rmm_time - RMM_TIME_MARGIN:
+                        return 3
+                    if rmm_time > arrived + RMM_TIME_MARGIN:
+                        logging.warning('ETAPE scratch notice of %s ignored: its return is %d s '
+                                        'in the future: the UTC time of z/OS (D T) and that of '
+                                        'this server are not the same', volume,
+                                        rmm_time - arrived)
+                        return 3
             entries = {v: dict(e) for v, e in self.entries.items()}
-            entries[volume] = dict(status=SCRATCH, since=_now(now), source='RMM')
+            entries[volume] = dict(stamps('since', now), status=SCRATCH, source='RMM')
             self._adopt(entries)
         return 0
 
     def disputed(self, volume, status, now=None):
         """Design 99: RMM's listing says the SCRATCH volume is `status`
-        (MASTER or USER: it has data for RMM): PRIVATE again, from now
-        (source SYNC, RMM's word), so no reclaim takes it.  False if the
-        entry is no longer SCRATCH."""
+        (MASTER or USER: it has data for RMM): PRIVATE again, from `now`,
+        the time of that listing (source SYNC, RMM's word), so no reclaim
+        takes it and released() knows a return RMM made after it.  False if
+        the entry is no longer SCRATCH."""
         with self.lock:
             entry = self.entries.get(volume)
             if entry is None or entry['status'] != SCRATCH:
                 return False
             entries = {v: dict(e) for v, e in self.entries.items()}
-            entries[volume] = dict(status=PRIVATE, since=_now(now), source='SYNC')
+            entries[volume] = dict(stamps('since', now), status=PRIVATE, source='SYNC')
             self._adopt(entries)
         logging.warning('ETAPE scratch reclaim of %s refused by RMM: %s; PRIVATE again',
                         volume, status)
@@ -195,16 +245,17 @@ def open_state(directory, volumes):
     return ScratchState(state_path(directory, FILE), volumes)
 
 
-def _epoch(text):
-    return time.mktime(time.strptime(text, STAMP))
-
-
 def rmm_epoch(digits):
-    """RMM's time of a notice, 'YYYYMMDDHHMMSS' (z/OS local), as epoch;
-    ValueError when it is not one."""
+    """RMM's time of a notice, 'YYYYMMDDHHMMSS', as epoch; ValueError when it
+    is not one.  An hour with UTC_HOUR added is UTC; without it, z/OS local
+    time, as the earliest instant it can be (EARLIEST_ZONE).  This server's
+    own time zone never counts."""
     if len(digits) != 14 or not digits.isdigit():
         raise ValueError('not YYYYMMDDHHMMSS')
-    return time.mktime(time.strptime(digits, RMM_STAMP))
+    hour, zone = int(digits[8:10]), EARLIEST_ZONE
+    if hour >= UTC_HOUR:
+        digits, zone = f'{digits[:8]}{hour - UTC_HOUR:02d}{digits[10:]}', 0.0
+    return calendar.timegm(time.strptime(digits, RMM_STAMP)) - zone
 
 
 STUB_LABELS = 12            # VOL1 and up to 11 HDR/UHL/UVL labels
@@ -287,11 +338,11 @@ def _finish_reclaim(directory, volume, now=None):
     directory = Path(directory)
     image = directory / f'{volume}.aws'
     pending = _pending_stub(directory, volume)
-    folders = sorted((directory / QUARANTINE).glob(f'*-{volume}-scratch'))
+    folders = by_age((directory / QUARANTINE).glob(f'*-{volume}-scratch'))
     if folders:
         target = folders[-1]
     else:
-        stamp = time.strftime('%Y%m%d-%H%M%S', time.localtime(now))
+        stamp = folder_stamp(now)
         target = directory / QUARANTINE / f'{stamp}-{volume}-scratch'
         fence.make_dir(target, parents=True, exist_ok=False)
     for path in volume_files(directory, volume):
@@ -300,7 +351,7 @@ def _finish_reclaim(directory, volume, now=None):
     Ledger(directory, volume).recover()
     moved = {path.name: {'size': path.stat().st_size, 'sha256': _sha256(path), 'from': 'read'}
              for path in sorted(target.iterdir()) if path.is_file()}
-    record = {'volume': volume, 't': _now(now),
+    record = {'volume': volume, 't': utc_stamp(now),
               'quarantine': str(target.relative_to(directory)), 'moved': moved,
               'last_record': None, 'resumed': True,
               'new_image': {'size': image.stat().st_size, 'sha256': _sha256(image)}}
@@ -354,7 +405,7 @@ def reclaim_one(directory, volume, now=None):
     # finds the stub and no image and finishes (_finish_reclaim); cut before,
     # the image is still there and the reclaim starts again.
     _write_synced(pending, stub)                # the label stub, never the data
-    stamp = time.strftime('%Y%m%d-%H%M%S', time.localtime(now))
+    stamp = folder_stamp(now)
     target = directory / QUARANTINE / f'{stamp}-{volume}-scratch'
     files = volume_files(directory, volume)
     fence.make_dir(target, parents=True, exist_ok=False)
@@ -365,7 +416,7 @@ def reclaim_one(directory, volume, now=None):
         replace_file(path, target / path.name, attempts=1)
     replace_file(pending, image, attempts=1)
     Ledger(directory, volume).recover()
-    record = {'volume': volume, 't': _now(now),
+    record = {'volume': volume, 't': utc_stamp(now),
               'quarantine': str(target.relative_to(directory)), 'moved': moved,
               'last_record': ledger.latest,
               'new_image': {'size': image.stat().st_size, 'sha256': _sha256(image)}}
@@ -388,12 +439,13 @@ def reclaim_scratch(directory, state, grace_hours, now=None, limit=None, hold=No
     notice changed it, and it is left alone.  cancelled() is asked before
     each volume (a closing server).  A failure on one volume is logged and
     the others go on.  Design 99: confirm(volume, since) is the second key,
-    RMM's status from a listing taken after `since` (None: not known yet,
-    asked for; the volume's name goes to `waiting`, a list, when given);
-    only 'SCRATCH' lets the volume be reclaimed; MASTER or USER puts it
-    PRIVATE again (ScratchState.disputed) and calls disputed(volume,
-    status); anything else leaves it alone.  confirm None: the server's
-    word alone (scratch_reclaim confirm "none")."""
+    RMM's status from a listing taken after `since` (SCRATCH since then, or
+    returned again by RMM), and the time of that listing (None: not known
+    yet, asked for; the volume's name goes to `waiting`, a list, when
+    given); only 'SCRATCH' lets the volume be reclaimed; MASTER or USER
+    puts it PRIVATE again (ScratchState.disputed) and calls
+    disputed(volume, status); anything else leaves it alone.  confirm
+    None: the server's word alone (scratch_reclaim confirm "none")."""
     if grace_hours is None:
         return []
     hold = hold or (lambda volume: nullcontext(True))
@@ -402,27 +454,25 @@ def reclaim_scratch(directory, state, grace_hours, now=None, limit=None, hold=No
     for volume, entry in state.snapshot().items():
         if entry['status'] != SCRATCH or entry.get('reclaimed'):
             continue
-        try:
-            since = _epoch(entry['since'])
-        except ValueError:
-            continue
-        if since <= cutoff:
+        since = entry_epoch(entry)
+        if since is not None and since <= cutoff:
             chosen.append((since, volume, entry))
     out = []
     for since, volume, entry in sorted(chosen):
         if (limit is not None and len(out) >= limit) or (cancelled and cancelled()):
             break
-        if confirm is None:
-            word = 'SCRATCH'
-        else:
+        said = 'SCRATCH', None
+        if confirm is not None:
             kind = reclaim_kind(directory, volume)
             if kind is None:
                 continue                        # nothing to free: RMM not asked
-            word = 'SCRATCH' if kind == 'finish' else confirm(volume, since)
-        if word is None:
+            if kind != 'finish':
+                said = confirm(volume, max(since, state.returned_again.get(volume, since)))
+        if said is None:
             if waiting is not None:
                 waiting.append(volume)
             continue                            # RMM's word asked for: next pass
+        word, listed = said
         if word != 'SCRATCH' and word not in RMM_HAS_DATA:
             if word != UNLISTED:                # P3-5: the agent said it once
                 logging.info('ETAPE scratch reclaim of %s waits: RMM says %s', volume, word)
@@ -432,7 +482,7 @@ def reclaim_scratch(directory, state, grace_hours, now=None, limit=None, hold=No
                 continue                        # mounted, retained, or changed
             if word in RMM_HAS_DATA:
                 try:
-                    if state.disputed(volume, word) and disputed is not None:
+                    if state.disputed(volume, word, listed) and disputed is not None:
                         disputed(volume, word)
                 except fence.Fenced:
                     raise                       # HA2 2.2: the pass ends
@@ -465,14 +515,18 @@ def reclaim_scratch(directory, state, grace_hours, now=None, limit=None, hold=No
 
 
 PURGED = '.etape-quarantine-purged.jsonl'
-_QUARANTINED = re.compile(r'(\d{8}-\d{6})-([A-Z0-9]{6})(-scratch)?')
+# What a replacement, a reclaim and an order back to the last committed
+# file (per_drive_rollback) leave.
+PURGEABLE = (None, '-scratch', per_drive_rollback.SUFFIX)
 
 
 def purge_quarantine(directory, days, now=None, cancelled=None):
     """32c: delete the quarantine folders older than days, by the stamp in
     their name (P14b replacements and scratch reclaims alike).  Each one is
     journalled before its files go; a folder holding anything but plain
-    files is left alone.  None = off.  The product's only deletion."""
+    files is left alone.  None = off.  The product's only deletion.  A
+    -rollback folder counts from the end of its order, and stays while that
+    has not ended: it may hold the only copy of the cut original."""
     if days is None:
         return []
     root = Path(directory) / QUARANTINE
@@ -480,20 +534,31 @@ def purge_quarantine(directory, days, now=None, cancelled=None):
         return []
     cutoff = (time.time() if now is None else now) - days * 86400
     out = []
+    try:
+        ended = per_drive_rollback.folders(directory)
+    except OSError as exc:
+        logging.error('ETAPE quarantine: %s not read (%s): no -rollback folder is purged',
+                      per_drive_rollback.JOURNAL, exc)
+        ended = None
     for folder in sorted(root.iterdir()):
         if cancelled and cancelled():
             break
-        match = _QUARANTINED.fullmatch(folder.name)
-        if match is None or folder.is_symlink() or not folder.is_dir():
+        match = QUARANTINED.fullmatch(folder.name)
+        if (match is None or match.group(3) not in PURGEABLE or folder.is_symlink()
+                or not folder.is_dir()):
             continue
         try:
-            if time.mktime(time.strptime(match.group(1), '%Y%m%d-%H%M%S')) > cutoff:
+            put = folder_epoch(folder.name)
+            if match.group(3) == per_drive_rollback.SUFFIX and put is not None:
+                last = put if ended is None else ended.get(folder.name, put)
+                put = None if ended is None or last is None else max(put, last)
+            if put is None or put > cutoff:
                 continue
             files = sorted(folder.iterdir())
             if any(f.is_symlink() or not f.is_file() for f in files):
                 logging.error('ETAPE quarantine %s holds more than files: not purged', folder.name)
                 continue
-            record = {'folder': folder.name, 'volume': match.group(2), 't': _now(now),
+            record = {'folder': folder.name, 'volume': match.group(2), 't': utc_stamp(now),
                       'files': {f.name: f.stat().st_size for f in files}}
             append(state_path(directory, PURGED), record)
             for f in files:

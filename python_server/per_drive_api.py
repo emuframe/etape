@@ -61,7 +61,8 @@ v1, read for the web (design 74a):
   GET /api/v1/status                       also started, pid, protocol,
                                            zos_connected, retained
 Design 74b: the web itself, static files at /ui/ (no token: it asks for
-it and sends it to the API), from --ui-dir.
+it and sends it to the API), from --ui-dir, a whole build at a time
+(per_drive_webfiles).
 Design 74c: every change (POST, PATCH, DELETE that passes the token) is
 recorded with who asked for it (the header X-ETAPE-Operator, as the web
 sends it; "-" without it) and the answer, in the primary library's
@@ -123,9 +124,47 @@ session.  D133 (#407): a refusal before anyone is known (401, a failed
 login) is journalled once a client a minute and the rest counted in one
 line a minute (RefusalLimiter).
 D131 (#405): POST /api/v1/libraries/{name}/volumes/{volume}/release
-{"digest", "discard_uncommitted"}: a retained volume whose image is its
-last commit back to service (GET /api/v1/retained says each one's
-"ledger": state, digest and action).  --api-host other than the loopback needs TLS (--api-tls-cert,
+{"digest", "discard_uncommitted", "overwritten_returns"}: a retained
+volume whose image is its last commit back to service (GET
+/api/v1/retained says each one's "ledger": state, digest and action).
+D163 (#451): when the cut write was going over files of that commit, they
+may be of an earlier use of the volume, already expired: 409 with, besides
+"error", "overwritten" ({from, to, known: false when it is not known where
+it began, the worst case}), "files" (those that would come back, as the
+view of a rollback lists them) and "files_total"; released only with
+"overwritten_returns": its "from", and who accepts it (the user, or
+X-ETAPE-Operator with the token; 400 without).  "warnings" in both:
+EXTENDED, the first of those files is the very one the cut job was
+extending (DISP=MOD).  The answer's "rmm" ({step, commands, notes: [{code,
+text}]}): the RMM commands that leave RMM as it was, in their order, and
+what to look at first (per_drive_release.NOTES).
+POST /api/v1/libraries/{name}/volumes/{volume}/replace {"digest"}: a
+retained volume of a stand-alone library replaced now, or, in one of RMM's,
+a RECOVERY or REJECTED one ordered (202, "already" when it was; the
+operator's name is needed, 400 without): RMM's flow replaces it once RMM
+releases it, which is RMM's to decide.  Until then {"digest", "cancel":
+true} takes the order back (200, "marked": true or, not known yet, null,
+and the RMM "commands" and "notes", as in "rmm").  409: a DIRTY one (its
+flow goes by itself), a CLEAN or MOUNTED one (released if its image is its
+last committed one; if not, nothing here puts it right), a HOLD in RMM
+that is not the server's, no RMM agent.  GET /api/v1/retained says where it
+is in "ledger", "replacement" (per_drive_rmmflow, RmmAgent.replacement;
+null: its journals cannot be read now); a volume with an open order is
+neither released nor taken back.
+REV6 P2-6: a volume whose write was cut, back to its last committed file
+(per_drive_rollback), only by this order; both need volume.replace.
+  GET  /api/v1/libraries/{name}/volumes/{volume}/rollback
+                                           what it would do: the files that
+                                           stay, what is lost, what comes
+                                           back, the RMM commands after it;
+                                           409 when it would not (one view
+                                           at a time: it reads the image)
+  POST /api/v1/libraries/{name}/volumes/{volume}/rollback
+                                           {"digest", "writer_ended": true,
+                                           "overwritten_returns": the first
+                                           file the cut job was writing over,
+                                           when the view says so}
+--api-host other than the loopback needs TLS (--api-tls-cert,
 --api-tls-key) and users.
 Design 76.12 (76c): the registered servers (peers, etape-peers.json).
   GET    /api/v1/peers                     {count, peers: [{name, url}]}
@@ -213,10 +252,11 @@ import re
 import secrets
 import ssl
 import stat
+import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from per_drive_audit import _files as audit_files, _parse as audit_parse, volume_or_none
@@ -225,7 +265,7 @@ from per_drive_config import (_read, expand_volumes, load_server_configuration,
 import per_drive_durability
 import per_drive_fence as fence
 import per_drive_lab
-from per_drive_durability import RecoveryRequired
+from per_drive_durability import EvidenceAborted, RecoveryRequired
 from per_drive_drain import DrainRefused, drain_fields
 from per_drive_layout import ledger_path, state_dir, state_path
 from per_drive_policy import CARTRIDGE, DRIVE_MEDIA, IBM_CAPACITY, LibraryPolicy, describe_devices
@@ -235,11 +275,16 @@ from per_drive_loopback import session_bound
 from per_drive_protocol import CONTROL_DEVICE, VERSION as PROTOCOL_VERSION
 from per_drive_version import product_version
 from per_drive_scratch import initialize_scratch
+from per_drive_times import entry_utc
 import per_drive_standalone as standalone
 import per_drive_release
+import per_drive_rollback
+from per_drive_replacement import approvals
+from per_drive_rmmflow import RmmAgent
 from per_drive_peers import PeerError, Peers
 from per_drive_users import (AuthError, SECURITY_ROLE, UserStore, check_name, check_password,
                              check_roles, token_principal)
+from per_drive_webfiles import NOT_BUILT, WebFiles, WebNotServed
 
 DEFAULT_PORT = 3495
 MAX_PAGE = 1000             # 74a: volumes and audit records an answer gives
@@ -315,6 +360,9 @@ ROUTES = (
     # D131 (#405): a retained volume whose image is its last commit, back
     # to service; who may replace one may release it.
     ('POST', ('libraries', '*', 'volumes', '*', 'release'), 'volume.replace'),
+    # REV6 P2-6: the view reads whole images and shows data set names.
+    ('GET', ('libraries', '*', 'volumes', '*', 'rollback'), 'volume.replace'),
+    ('POST', ('libraries', '*', 'volumes', '*', 'rollback'), 'volume.replace'),
     ('PATCH', ('libraries', '*'), 'library.change'),
     ('DELETE', ('libraries', '*'), 'library.delete'),
     ('GET', ('me',), SELF),
@@ -550,6 +598,10 @@ def restrict_secret(path):
         logging.warning('ETAPE: %s not narrowed to 0600: %s', path, exc)
 
 
+class _TlsRefused(Exception):
+    """A connection that ended in its TLS handshake; its text, the reason."""
+
+
 class _BoundedHTTPServer(ThreadingHTTPServer):
     """D85 (#341): at most MAX_CONNECTIONS connections are served at once
     (one thread each); a connection beyond them is closed at once, so a
@@ -559,6 +611,7 @@ class _BoundedHTTPServer(ThreadingHTTPServer):
 
     def __init__(self, *args, **kwargs):
         self._slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
+        self.refusals = RefusalLimiter(self._log_refused)
         super().__init__(*args, **kwargs)
 
     def process_request(self, request, client_address):
@@ -577,13 +630,51 @@ class _BoundedHTTPServer(ThreadingHTTPServer):
         finally:
             self._slots.release()
 
+    def service_actions(self):
+        super().service_actions()
+        self.refusals.tick()                    # a window that has ended
+
+    def server_close(self):
+        super().server_close()
+        self.refusals.flush()                   # the count of the last window
+
+    def handle_error(self, request, client_address):
+        """A refused TLS handshake (a client that does not trust the
+        certificate, plain HTTP, a port scan) is one line in the log, its
+        reason bounded: the first of each address a minute, and the rest in
+        one line that counts them, with their reasons (RefusalLimiter, as
+        D133).  Any other error keeps its traceback, always."""
+        exc = sys.exc_info()[1]
+        if not isinstance(exc, _TlsRefused):
+            super().handle_error(request, client_address)
+            return
+        reason = ''.join(c if c.isprintable() else '?' for c in str(exc)[:160])
+        self.refusals.refused(dict(client=client_address[0], status=0, reason=reason),
+                              user=reason)      # kept as the names of failed logins are
+
+    @staticmethod
+    def _log_refused(entry):
+        """What RefusalLimiter gives: a refusal, or a window's count."""
+        rest = entry.get('result')
+        if rest is None:
+            logging.warning('ETAPE management API: TLS connection from %s refused: %s',
+                            entry['client'], entry['reason'])
+            return
+        clients = [f'{client} ({sum(n.values())})' for client, n in rest['clients'].items()]
+        if rest['client_count'] > len(clients):
+            clients.append(f'{rest["client_count"] - len(clients)} more addresses')
+        logging.warning('ETAPE management API: %d more TLS connections refused in %s s, from %s: %s',
+                        rest['not_journalled'], rest['window_seconds'], ', '.join(clients),
+                        '; '.join(rest.get('users', ())))
+
 
 class ApiError(Exception):
-    def __init__(self, status, message, retry_after=None, lock=None):
+    def __init__(self, status, message, retry_after=None, lock=None, details=None):
         super().__init__(message)
         self.status, self.message = status, message
         self.retry_after = retry_after      # block 2: Retry-After (429, 423)
         self.lock = lock                    # 423: "lock" of the body, 'address' or 'user'
+        self.details = details or {}        # D163: more of the body, beside "error"
 
 
 class AdminJournal:
@@ -643,6 +734,21 @@ class AdminJournal:
         return out
 
 
+# The ends of a refusal (of the release, of the rollback) that leaves the
+# volume to its replacement.
+REPLACED = ('replaced, not released', 'write over them: it is replaced, not taken back',
+            'replace it')
+
+
+def replaced_there(text, config):
+    """A refusal as the volume's library can follow it: in one of RMM's the
+    replacement waits for RMM."""
+    if getattr(config, 'standalone', False) or not text.endswith(REPLACED):
+        return text
+    return text + ('.  In a library of RMM\'s the operator orders it (replace) and RMM\'s flow does '
+                   'it once RMM releases the volume; a DIRTY one goes by itself')
+
+
 class RefusalLimiter:
     """D133 (#407, review REV6-1118 P2-5): the admin journal is bounded
     against requests refused before anyone is known (no credential, a wrong
@@ -650,7 +756,8 @@ class RefusalLimiter:
     refusal, at most `lines` clients a window) and, at the window's end, one
     line that counts the rest per client and status (the `clients` busiest,
     the others in '*').  Changes, logins, logouts and the refusals of an
-    authenticated user (403) are journalled whole, as before.
+    authenticated user (403) are journalled whole, as before.  The refused
+    TLS handshakes in the server's log have their own (_BoundedHTTPServer).
 
     Before, every such request was one fsynced line: a scanner, a monitor
     without credentials or a web tab whose session ended grew the journal
@@ -770,7 +877,7 @@ class ManagementApi:
         self.config = server_config
         self.host = host
         self.started = time.time()
-        self.ui_dir = Path(ui_dir).resolve() if ui_dir else None      # 74b
+        self.web = WebFiles(ui_dir) if ui_dir else None               # 74b, DEF-7
         self.token = load_token(server_config.primary.tape_directory)
         self.admin = AdminJournal(server_config.primary.tape_directory)   # 74c
         self.refusals = RefusalLimiter(self._journal)                      # D133
@@ -787,15 +894,18 @@ class ManagementApi:
         if host != '127.0.0.1':
             if tls_cert is None:
                 raise ValueError('The management API listens on another address than the '
-                                 'loopback only with TLS (design 76.7)')
+                                 'loopback only with TLS')
             if self.users is None or not self.users.has_users():
                 raise ValueError('The management API listens on another address than the '
-                                 'loopback only with users (design 76.6)')
+                                 'loopback only with users')
         self.config_path = server_config.path
         # The file as the running server has it: at the start, and after a
         # change made live (design 69) on top of exactly that file.
         self._started = _digest(self.config_path)
         self._write_lock = threading.RLock()
+        self._users_lock = threading.Lock()     # the last security administrator: check and change
+        self._viewing = None                # (library, volume) of the rollback view running
+        self._view_lock = threading.Condition()
         self._httpd = _BoundedHTTPServer((host, port), self._handler())
         self.scheme = 'http'
         if tls_cert is not None:
@@ -1259,8 +1369,11 @@ class ManagementApi:
     def _ledger_state(folder, volume):
         """D131 (#405): a retained volume's ledger as the release and the
         replacement name it (per_drive_release.state_of), and what the
-        operator may do: 'release' (POST .../release), 'replace' (a
-        stand-alone volume, or RMM's flow for a DIRTY one) or None."""
+        operator may do: 'release' (POST .../release), 'replace' (POST
+        .../replace; in a library of RMM's an order, and none for a DIRTY
+        one: its flow goes by itself) or None.
+        "rollback": it may go back to its last committed file (the view of
+        POST .../rollback says whether and to what)."""
         if folder is None:
             return None
         try:
@@ -1277,6 +1390,7 @@ class ManagementApi:
             state['action'] = 'replace'
         else:
             state['action'] = None
+        state['rollback'] = per_drive_rollback.offered(folder, volume, state)
         return state
 
     def retained(self):
@@ -1287,17 +1401,25 @@ class ManagementApi:
                 if self._systems_named():
                     holder = store.catalog.holder(volume)
                     holders[volume] = holder[0] if holder else None
-        folders = {config.name: config.tape_directory for config, _ in self._libraries()}
-        alone = {config.name: bool(getattr(config, 'standalone', False))
-                 for config, _ in self._libraries()}
+        served = {config.name: (config, store) for config, store in self._libraries()}
+        folders = {name: config.tape_directory for name, (config, _) in served.items()}
+        alone = {name: bool(getattr(config, 'standalone', False))
+                 for name, (config, _) in served.items()}
         rows = [{'volume': volume, 'library': name, 'source': entry.get('source'),
-                 'reason': entry.get('reason'), 'since': entry.get('since'),
+                 'reason': entry.get('reason'), 'since': entry_utc(entry),
                  'device': mounted.get(volume), 'standalone': alone.get(name, False),
                  'ledger': self._ledger_state(folders.get(name), volume)}
                 for volume, (name, entry) in sorted(self._retained().items())]
         for row in rows:
             # the reason as a code the web translates ("reason" stays the text)
             row['reason_code'] = reason_code(row['source'], row['ledger'])
+            if row['standalone'] is False and 'digest' in (row['ledger'] or {}):
+                try:
+                    word = self._agent(*served[row['library']]).replacement(row['volume'],
+                                                                            row['ledger'])
+                except OSError:
+                    word = None                             # its journals, not read now
+                row['ledger']['replacement'] = word
         if self._systems_named():
             for row in rows:
                 row['system'] = holders.get(row['volume'])      # design 91a
@@ -1359,7 +1481,7 @@ class ManagementApi:
                        'device': None, 'retained': volume in retained}
                 row['state'] = row['status']
                 if isinstance(entry, dict):
-                    row.update(since=entry.get('since'), source=entry.get('source'))
+                    row.update(since=entry_utc(entry), source=entry.get('source'))
                 if volume in mounted:
                     row.update(state='RETAINED' if mounted[volume]['recovery_required']
                                else 'MOUNTED',
@@ -1703,7 +1825,7 @@ class ManagementApi:
                    'device': None}
             row['state'] = row['status']
             if entry:
-                row.update(since=entry.get('since'), source=entry.get('source'))
+                row.update(since=entry_utc(entry), source=entry.get('source'))
             if volume in mounted:
                 # A write cut short keeps the entry, retained (no session).
                 row.update(state='RETAINED' if mounted[volume]['recovery_required'] else 'MOUNTED',
@@ -1812,47 +1934,261 @@ class ManagementApi:
                     record = standalone.replace_dirty(config.tape_directory, volume,
                                                       body['digest'])
                 except (RecoveryRequired, OSError, ValueError) as exc:
-                    raise ApiError(409, f'Volume {volume} not replaced: {exc}') from exc
+                    # The order stands if its approval is in the journal.
+                    stands = (approvals(config.tape_directory).get(volume, {}).get('digest')
+                              == body['digest'])
+                    raise ApiError(409, f'Volume {volume} not replaced'
+                                        + (f' yet: {exc} (the server tries it again every minute)'
+                                           if stands else f': {exc}')) from exc
                 if record is None:
                     raise ApiError(409, f'Volume {volume} is no longer that retained state')
+                self._end_rollback(config, volume)
+                # D200: still held, as the return to scratch does it: a job's
+                # first write, after the hold, makes it PRIVATE and stays.
+                unmarked = None
+                try:
+                    store.standalone.returned(volume)
+                except OSError as exc:
+                    unmarked = exc
             finally:
                 store.catalog.end_retained(volume, record is not None)
             monitor = getattr(store, 'retained_monitor', None)
             if monitor is not None:
                 monitor.forget(volume)
-            try:
-                store.standalone.returned(volume)
-            except OSError as exc:
+            if unmarked is not None:
                 raise ApiError(500, f'Volume {volume} was replaced (old one in '
                                     f'{record["quarantine"]}) but is not marked SCRATCH: '
-                                    f'{exc}') from exc
+                                    f'{unmarked}') from unmarked
         logging.warning('ETAPE stand-alone DIRTY volume %s replaced by the operator '
                         '(quarantine %s)', volume, record['quarantine'])
         self._supply_changed(name)                          # D156
         return 200, {'library': name, 'volume': volume, 'status': 'SCRATCH',
                      'quarantine': record['quarantine'], 'restart_required': False}
 
-    def release_volume(self, name, volume, body):
-        """D131 (#405): POST /api/v1/libraries/{name}/volumes/{volume}/release
-        {"digest": the state's digest (GET /api/v1/retained, "ledger"),
-        "discard_uncommitted": true when writes after the last commit were
-        cut}.  A retained volume (RECOVERY, MOUNTED or CLEAN refused, a
-        ledger damaged in its last line) whose image, read whole, is its
-        last committed one goes back to service with a new CLEAN ledger
-        (per_drive_release); any library, RMM's too.  Refused (409, nothing
-        changed) while its session lives or it is held, and when the image
-        is not its last commit (the replacement then)."""
+    @staticmethod
+    def _agent(config, store):
+        """The library's RMM agent; a disabled one where none is served (it
+        reads the journals, and cancels an order left open)."""
+        return getattr(store, 'rmm', None) or RmmAgent(config.tape_directory)
+
+    def _rmm_listed(self, config, store, volume):
+        """RMM's last listing of it, for per_drive_release.rmm_left: None in
+        a stand-alone library, which has no RMM."""
+        return (None if getattr(config, 'standalone', False)
+                else self._agent(config, store).listed(volume))
+
+    def replace_volume(self, name, volume, body, operator=None):
+        """POST /api/v1/libraries/{name}/volumes/{volume}/replace: done here
+        in a stand-alone library; ordered, or its order cancelled, in one of
+        RMM's (RmmAgent.order).  409 and nothing written while the volume's
+        session lives or it is held, or for any refusal of the agent."""
+        config, _ = self._served(name)
+        if config is None or getattr(config, 'standalone', False):
+            return self.replace_standalone_volume(name, volume, body)
+        config, store = self._rollback_target(name, volume)
+        if (not {'digest'} <= set(body) <= {'digest', 'cancel'}
+                or not isinstance(body['digest'], str)
+                or not re.fullmatch(r'[0-9a-f]{64}', body['digest'])
+                or body.get('cancel', True) is not True):
+            raise ApiError(400, 'The body is {"digest": the retained ledger digest, 64 hex} and, to '
+                                'take the order back, "cancel": true')
+        if not operator:
+            raise ApiError(400, 'The operator that orders it is needed (X-ETAPE-Operator)')
+        agent = self._agent(config, store)
+        with self._write_lock:
+            if store.buffered(volume) or not store.catalog.hold_retained(volume):
+                raise ApiError(409, f'Volume {volume} is mounted, held or its session still '
+                                    'lives')
+            try:
+                if 'cancel' in body:
+                    left = agent.cancel(volume, body['digest'], operator)
+                    return 200, {'library': name, 'volume': volume, 'cancelled': True,
+                                 'agent': agent.enabled, **left}
+                order = agent.order(volume, body['digest'], operator)
+                return 202, {'library': name, 'volume': volume, 'ordered': True,
+                             'already': order['already'], 'operator': order['operator'],
+                             'since': order['t']}
+            except per_drive_release.ReleaseRefused as exc:
+                raise ApiError(exc.status, exc.message) from exc
+            except fence.Fenced:
+                raise
+            except (RecoveryRequired, OSError, ValueError) as exc:
+                raise ApiError(409, f'Volume {volume}: the order could not be written ({exc}): '
+                                    'read it again') from exc
+            finally:
+                store.catalog.end_retained(volume, False)
+
+    @staticmethod
+    def _end_rollback(config, volume):
+        """After a release or a replacement, the volume still held (a mount
+        would change its ledger): an order back to its last committed file
+        that missed only its record is done; any other is over."""
+        try:
+            per_drive_rollback.close_open(config.tape_directory, {volume})
+        except fence.Fenced:
+            raise
+        except OSError as exc:
+            logging.warning('ETAPE rollback of %s left open: %s', volume, exc)
+
+    @classmethod
+    def _keep(cls, store, volume):
+        """D200: files that a release brought back, which the operator
+        accepted: the volume is not SCRATCH any more, or the next reclaim
+        would take them."""
+        if cls._is_scratch(store, volume):
+            try:
+                store.scratch.claimed(volume)
+            except OSError as exc:
+                logging.error('ETAPE scratch state of %s not saved at its release: %s', volume, exc)
+
+    @staticmethod
+    def _is_scratch(store, volume):
+        """The library has the volume as scratch now: RMM (or the operator
+        of a stand-alone one) gave it back."""
+        state = getattr(store, 'scratch', None)
+        return state is not None and state.snapshot().get(volume, {}).get('status') == 'SCRATCH'
+
+    def _rollback_target(self, name, volume):
         config, store = self._served(name)
         if config is None:
             raise ApiError(404, f'No library {name}')
         if not LibraryPolicy.valid_volume(volume):
             raise ApiError(400, 'A VOLSER is six of A-Z 0-9')
-        if (not {'digest'} <= set(body) <= {'digest', 'discard_uncommitted'}
+        if volume not in (store.policy.volumes or ()):
+            raise ApiError(404, f'No volume {volume} in library {name}')
+        return config, store
+
+    def view_rollback(self, name, volume):
+        """GET /api/v1/libraries/{name}/volumes/{volume}/rollback (the
+        module's doc).  It holds nothing: a mount of the volume does not
+        wait for it.  One at a time, and given up as soon as something
+        holds the volume (Windows cannot replace an open image) or the
+        server stops."""
+        config, store = self._rollback_target(name, volume)
+        catalog = store.catalog
+
+        def taken():
+            return (self._closing or catalog.held(volume) or store.buffered(volume)
+                    or catalog.holder(volume) is not None)
+        with self._view_lock:
+            if self._viewing is not None:
+                raise ApiError(409, f'The image of {self._viewing[1]} is being read for another '
+                                    'view: ask again when it ends')
+            self._viewing = (name, volume)
+        try:
+            if taken():
+                raise ApiError(409, f'Volume {volume} is mounted, held or its session still '
+                                    'lives')
+            view = per_drive_rollback.preview(
+                config.tape_directory, volume, abort=taken,
+                scratch=self._is_scratch(store, volume),
+                listed=lambda: self._rmm_listed(config, store, volume))
+        except per_drive_release.ReleaseRefused as exc:
+            raise ApiError(exc.status, replaced_there(exc.message, config)) from exc
+        except EvidenceAborted as exc:
+            raise ApiError(409, f'Volume {volume} was taken while it was read: ask again') from exc
+        except (RecoveryRequired, OSError, ValueError) as exc:
+            raise ApiError(409, f'Volume {volume} could not be read: {exc}') from exc
+        finally:
+            with self._view_lock:
+                self._viewing = None
+                self._view_lock.notify_all()
+        return dict(view, library=name, standalone=bool(getattr(config, 'standalone', False)))
+
+    def rollback_volume(self, name, volume, body, operator):
+        """POST /api/v1/libraries/{name}/volumes/{volume}/rollback: a volume
+        whose write was cut, back to its last committed file
+        (per_drive_rollback), of any library, once its job has ended.  409
+        and nothing changed while its session lives or it is held, or for
+        any of the module's refusals; 500 when it is back and only its
+        record is missing (it stays retained: the same order ends it)."""
+        config, store = self._rollback_target(name, volume)
+        if (not {'digest', 'writer_ended'} <= set(body)
+                <= {'digest', 'writer_ended', 'overwritten_returns'}
                 or not isinstance(body['digest'], str)
                 or not re.fullmatch(r'[0-9a-f]{64}', body['digest'])
-                or not isinstance(body.get('discard_uncommitted', False), bool)):
+                or body['writer_ended'] is not True
+                or type(body.get('overwritten_returns', 2)) is not int):
+            raise ApiError(400, 'The body is {"digest": the retained ledger digest, 64 hex, '
+                                '"writer_ended": true, once the job that wrote has ended} and, when '
+                                'files it was writing over would come back, "overwritten_returns": '
+                                'the first of them')
+        if not operator:
+            raise ApiError(400, 'The operator that asks for it is needed (X-ETAPE-Operator)')
+        with self._write_lock:
+            if store.buffered(volume) or not store.catalog.hold_retained(volume):
+                raise ApiError(409, f'Volume {volume} is mounted, held or its session still '
+                                    'lives')
+            record = None
+            try:
+                with self._view_lock:           # a view of it lets its image go (taken())
+                    if not self._view_lock.wait_for(lambda: self._viewing != (name, volume),
+                                                    timeout=30):
+                        raise ApiError(409, f'Volume {volume} is still being read: ask again')
+                record = per_drive_rollback.rollback(
+                    config.tape_directory, volume, body['digest'], writer_ended=True,
+                    operator=operator, overwritten_returns=body.get('overwritten_returns'),
+                    scratch=self._is_scratch(store, volume),
+                    listed=lambda: self._rmm_listed(config, store, volume))
+                self._agent(config, store).returned(volume)
+            except per_drive_release.ReleaseRefused as exc:
+                if exc.status == 500:           # CLEAN already: no mount before it is closed
+                    store.catalog.retain(volume)
+                raise ApiError(exc.status, replaced_there(exc.message, config)) from exc
+            except fence.Fenced:
+                raise
+            except (RecoveryRequired, OSError, ValueError) as exc:
+                if per_drive_rollback.pending(config.tape_directory, volume) is not None:
+                    store.catalog.retain(volume)    # it began: its ledger may be CLEAN already
+                raise ApiError(409, f'Volume {volume} did not go back ({exc}); nothing is lost: '
+                                    'ask again') from exc
+            finally:
+                store.catalog.end_retained(volume, record is not None)
+            monitor = getattr(store, 'retained_monitor', None)
+            if monitor is not None:
+                monitor.forget(volume)
+        logging.warning('ETAPE volume %s of %s went back to its last committed file by order of '
+                        '%s (%d files; the cut original in %s)', volume, name, operator,
+                        record['files_total'], record['quarantine'])
+        self._supply_changed(name)                          # D156: a stand-alone one's
+        return 200, {'library': name, 'volume': volume, 'rolled_back': True,
+                     **{key: record[key] for key in (
+                         'state', 'labelled', 'files', 'files_total', 'committed', 'lost',
+                         'overwritten', 'warnings', 'rmm', 'resumed', 'quarantine')}}
+
+    def release_volume(self, name, volume, body, operator=None):
+        """D131 (#405): POST /api/v1/libraries/{name}/volumes/{volume}/release
+        {"digest": the state's digest (GET /api/v1/retained, "ledger"),
+        "discard_uncommitted": true when writes after the last commit were
+        cut, "overwritten_returns": the first of the files they were going
+        over, when the refusal says that they come back (D163: its body has
+        "overwritten" and "files"); it needs the operator's name}.  A
+        retained volume (RECOVERY, MOUNTED or CLEAN refused, a ledger damaged
+        in its last line) whose image, read whole, is its last committed one
+        goes back to service with a new CLEAN ledger (per_drive_release); any
+        library, RMM's too.
+        Refused (409, nothing changed) while its session lives or it is
+        held, and when the image is not its last commit (the replacement
+        then)."""
+        config, store = self._served(name)
+        if config is None:
+            raise ApiError(404, f'No library {name}')
+        if not LibraryPolicy.valid_volume(volume):
+            raise ApiError(400, 'A VOLSER is six of A-Z 0-9')
+        if (not {'digest'} <= set(body)
+                <= {'digest', 'discard_uncommitted', 'overwritten_returns'}
+                or not isinstance(body['digest'], str)
+                or not re.fullmatch(r'[0-9a-f]{64}', body['digest'])
+                or not isinstance(body.get('discard_uncommitted', False), bool)
+                or type(body.get('overwritten_returns', 1)) is not int
+                or body.get('overwritten_returns', 1) < 1):
             raise ApiError(400, 'The body is {"digest": the retained ledger digest, 64 hex} and '
-                                'optionally "discard_uncommitted": true')
+                                'optionally "discard_uncommitted": true and, when files that the '
+                                'cut write was going over would come back, "overwritten_returns": '
+                                'the first of them (1 or more)')
+        if 'overwritten_returns' in body and not operator:
+            raise ApiError(400, 'The operator that accepts the files that come back is needed '
+                                '(X-ETAPE-Operator)')
         with self._write_lock:
             if volume not in (store.policy.volumes or ()):
                 raise ApiError(404, f'No volume {volume} in library {name}')
@@ -1864,25 +2200,40 @@ class ManagementApi:
                 try:
                     record = per_drive_release.release(
                         config.tape_directory, volume, body['digest'],
-                        discard_uncommitted=body.get('discard_uncommitted', False))
+                        discard_uncommitted=body.get('discard_uncommitted', False),
+                        overwritten_returns=body.get('overwritten_returns'), operator=operator,
+                        listed=self._rmm_listed(config, store, volume))
+                    if record['overwritten']:
+                        self._agent(config, store).returned(volume)
+                        self._keep(store, volume)
                 except per_drive_release.ReleaseRefused as exc:
-                    raise ApiError(exc.status, exc.message) from exc
+                    text = replaced_there(exc.message, config)
+                    if exc.details is not None:     # D163: or else, in this library
+                        text += (', or replace the volume' if getattr(config, 'standalone', False)
+                                 else ', or replace the volume (in a library of RMM\'s, once RMM '
+                                      'releases it)')
+                    raise ApiError(exc.status, text, details=exc.details) from exc
                 except fence.Fenced:
                     raise
                 except (RecoveryRequired, OSError, ValueError) as exc:
                     raise ApiError(409, f'Volume {volume} not released: {exc}') from exc
+                self._end_rollback(config, volume)
             finally:
                 store.catalog.end_retained(volume, record is not None)
             monitor = getattr(store, 'retained_monitor', None)
             if monitor is not None:
                 monitor.forget(volume)
-        logging.warning('ETAPE volume %s of %s released by the operator (%s%s)', volume, name,
+        back = record['overwritten']
+        logging.warning('ETAPE volume %s of %s released by the operator (%s%s%s)', volume, name,
                         record['state'], ', writes after its last commit dropped'
-                        if record['uncommitted_discarded'] else '')
+                        if record['uncommitted_discarded'] else '',
+                        f', accepting that its files come back from file {back["from"]} on'
+                        if back else '')
         self._supply_changed(name)                          # D156: a stand-alone one's
         return 200, {'library': name, 'volume': volume, 'released': True,
                      'state': record['state'], 'changed': record['changed'],
                      'uncommitted_discarded': record['uncommitted_discarded'],
+                     'overwritten': back, 'warnings': record['warnings'], 'rmm': record['rmm'],
                      'quarantine': record.get('quarantine'), 'image': record['image']}
 
     def add_volumes(self, name, body):
@@ -2096,6 +2447,9 @@ class ManagementApi:
             return self.systems()                       # design 91a
         if len(resource) == 3 and resource[0] == 'libraries' and resource[2] == 'volumes':
             return self.library_volumes(resource[1], query)     # 74a (design 69's too)
+        if (len(resource) == 5 and resource[0] == 'libraries' and resource[2] == 'volumes'
+                and resource[4] == 'rollback'):
+            return self.view_rollback(resource[1], resource[3])
         if resource == ['retained']:
             return self.retained()
         if resource == ['config']:
@@ -2109,23 +2463,21 @@ class ManagementApi:
     # -- the web (74b) ---------------------------------------------------------
     def ui_file(self, path):
         """(status, content type, bytes, cache) of a file of the built web
-        under /ui/; a path with no dot is the app's own route: index.html.
-        Never a file outside ui_dir."""
-        if self.ui_dir is None or not (self.ui_dir / 'index.html').is_file():
-            raise ApiError(404, 'The web is not built (web/dist)')
-        relative = unquote(urlsplit(path).path)[len('/ui'):].lstrip('/')
-        target = (self.ui_dir / relative).resolve() if relative else self.ui_dir / 'index.html'
-        if target != self.ui_dir and self.ui_dir not in target.parents:
+        under /ui/; a path with no dot is the app's own route: index.html."""
+        if self.web is None:
+            raise ApiError(404, NOT_BUILT)
+        try:
+            found = self.web.get(unquote(urlsplit(path).path)[len('/ui'):].lstrip('/'))
+        except WebNotServed as exc:
+            raise ApiError(404, str(exc)) from exc
+        if found is None:
             raise ApiError(404, 'Unknown path')
-        if not target.is_file():
-            if '.' in Path(relative).name:
-                raise ApiError(404, 'Unknown path')
-            target = self.ui_dir / 'index.html'
-        kind = UI_TYPES.get(target.suffix.lower(), 'application/octet-stream')
+        name, data = PurePosixPath(found[0]), found[1]
+        kind = UI_TYPES.get(name.suffix.lower(), 'application/octet-stream')
         # Vite names its assets by content: they never change under a name.
-        immutable = target.parent.name == 'assets' and target.name != 'index.html'
+        immutable = name.parent.name == 'assets' and name.name != 'index.html'
         cache = 'public, max-age=31536000, immutable' if immutable else 'no-store'
-        return 200, kind, target.read_bytes(), cache
+        return 200, kind, data, cache
 
     def _recorded(self, method, path, resource, body, operator, client):
         """74c: a change, recorded with who asked and the answer.  Refused
@@ -2140,7 +2492,7 @@ class ManagementApi:
         entry = dict(operator=operator or '-', client=client or '-', method=method, path=path,
                      request=_shorten(_redacted(body)))
         try:
-            answer = self._write(method, resource, body)
+            answer = self._write(method, resource, body, operator)
         except ApiError as exc:
             self._journal(dict(entry, status=exc.status, result={'error': exc.message}))
             raise
@@ -2183,7 +2535,7 @@ class ManagementApi:
         """76.5: POST /api/v1/login {user, password}: a session, journalled
         (never the password nor the session)."""
         if self.auth_mode() != 'users':
-            raise ApiError(409, 'No users yet: the API takes its single token (design 76.6)')
+            raise ApiError(409, 'No users yet: the API takes its single token')
         if not isinstance(body, dict):
             raise ApiError(400, 'The body is a JSON object')
         name = body.get('user')
@@ -2215,11 +2567,15 @@ class ManagementApi:
         """POST /api/v1/me/password {current, new}: every session of the
         user ends (log in again)."""
         if principal.kind == 'token':
-            raise ApiError(409, 'No users yet: the single token has no password (design 76.6)')
+            raise ApiError(409, 'No users yet: the single token has no password')
         if not isinstance(body, dict):
             raise ApiError(400, 'The body is a JSON object')
         entry = dict(operator=principal.name, client=client or '-', method='POST',
                      path='/api/v1/me/password', request=None)
+        try:
+            self.admin.writable()               # the journal first, as every change
+        except OSError as exc:
+            raise ApiError(503, f'The admin journal cannot be written: {exc}') from exc
         try:
             session, _ = self.users.login(principal.name, body.get('current'), client)
             self.users.logout(session)
@@ -2235,8 +2591,7 @@ class ManagementApi:
         caller's own keys.  A new key only from a session; the change and
         the refusal journalled, never the key."""
         if principal.kind == 'token':
-            raise ApiError(409, 'No users yet: the single token has no API keys of its own '
-                                '(design 76.6)')
+            raise ApiError(409, 'No users yet: the single token has no API keys of its own')
         if method == 'GET' and not rest:
             keys = self.users.keys_of(principal.name)
             return {'count': len(keys), 'keys': keys}
@@ -2309,12 +2664,13 @@ class ManagementApi:
         if 'password' in body:
             check_password(body['password'])
         losing = body.get('active') is False or (roles is not None and SECURITY_ROLE not in roles)
-        if losing and not self.users.security_administrators(besides=name):
-            raise ApiError(409, f'{name} is the last active {SECURITY_ROLE}')
-        if roles is not None:
-            self.users.set_roles(name, roles)
-        if 'active' in body:
-            self.users.set_active(name, body['active'])
+        with self._users_lock:                  # two at once would each see the other one
+            if losing and not self.users.security_administrators(besides=name):
+                raise ApiError(409, f'{name} is the last active {SECURITY_ROLE}')
+            if roles is not None:
+                self.users.set_roles(name, roles)
+            if 'active' in body:
+                self.users.set_active(name, body['active'])
         if 'password' in body:
             self.users.set_password(name, body['password'])
             # REV7 P3-2: a reset by the security administrator (a password
@@ -2354,7 +2710,7 @@ class ManagementApi:
             raise ApiError(409, str(exc)) from exc
         raise ApiError(404, 'Unknown path')
 
-    def _write(self, method, resource, body):
+    def _write(self, method, resource, body, operator=None):
         if resource[:1] == ['ha']:
             return self._ha_write(resource, {} if body is None else body)   # design 103 S5
         if (method == 'POST' and len(resource) == 5 and resource[4] in ('scratch', 'verify')
@@ -2392,10 +2748,13 @@ class ManagementApi:
             return self.verify_volume(resource[1], resource[3])                # design 100
         if (len(resource) == 5 and resource[0] == 'libraries' and resource[2] == 'volumes'
                 and resource[4] == 'replace' and method == 'POST'):
-            return self.replace_standalone_volume(resource[1], resource[3], body)
+            return self.replace_volume(resource[1], resource[3], body, operator)
         if (len(resource) == 5 and resource[0] == 'libraries' and resource[2] == 'volumes'
                 and resource[4] == 'release' and method == 'POST'):
-            return self.release_volume(resource[1], resource[3], body)      # D131
+            return self.release_volume(resource[1], resource[3], body, operator)      # D131
+        if (len(resource) == 5 and resource[0] == 'libraries' and resource[2] == 'volumes'
+                and resource[4] == 'rollback' and method == 'POST'):
+            return self.rollback_volume(resource[1], resource[3], body, operator)
         if len(resource) == 2 and resource[0] == 'libraries':
             if method == 'PATCH':
                 return self.patch_library(resource[1], body)
@@ -2414,7 +2773,10 @@ class ManagementApi:
             def setup(self):
                 super().setup()
                 if isinstance(self.request, ssl.SSLSocket):
-                    self.request.do_handshake()     # 76.7: in this thread, under the timeout
+                    try:
+                        self.request.do_handshake()     # 76.7: in this thread, under the timeout
+                    except OSError as exc:              # an ssl.SSLError is one
+                        raise _TlsRefused(str(exc) or type(exc).__name__) from exc
 
             def _peer(self):
                 """76.12: the Origin of a registered peer's web, or None."""
@@ -2441,7 +2803,7 @@ class ManagementApi:
                 web: yes only for a registered one."""
                 peer = self._peer()
                 if not peer:
-                    self._answer(403, {'error': 'Not a registered server (design 76.12)'})
+                    self._answer(403, {'error': 'Not a registered server'})
                     return
                 self.send_response(204)
                 self.send_header('Access-Control-Allow-Origin', peer)
@@ -2479,7 +2841,7 @@ class ManagementApi:
                     status, body = answer if isinstance(answer, tuple) else (200, answer)
                     self._answer(status, body)
                 except ApiError as exc:
-                    body = {'error': exc.message}
+                    body = dict(exc.details, error=exc.message)
                     if exc.lock:
                         body['lock'] = exc.lock
                     self._answer(exc.status, body, exc.retry_after)

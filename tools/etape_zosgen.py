@@ -658,8 +658,8 @@ WORDS = {
                       "the esoteric {esoteric} to it, and the VLPOOL of DFSMSrmm for its "
                       "volumes;",
         "a_lib_rmm": "- its volumes in DFSMSrmm (TSO):",
-        "a_lib_rmm2": "then the job SCRFULL (SCRFULL.jcl), which tells the server which "
-                      "volumes are scratch;",
+        "a_lib_rmm2": "the server counts them as UNKNOWN until the job SCRFULL of part C, "
+                      "after the ACTIVATE;",
         "a_lib_up": "- OAM and DFSMSrmm active before the ACTIVATE.",
         "a_rest": "{n}. The rest of INSTALL.md, 2.1: JES2 initiators for the tape jobs, "
                   "MAXUSER of IEASYSxx, the TCP/IP send buffer of 1 MB "
@@ -684,6 +684,14 @@ WORDS = {
         "c_ipl": "With PROG={sfx} in IEASYSxx the next IPL should set the APF entry and "
                  "the three exits by itself: check it after that IPL with",
         "c_ipl2": "(one IFG019VM); if not, the SETPROG lines of INSTALL.md, 4.",
+        "c_rmm": "5. Tell the server which volumes DFSMSrmm has as scratch, with two jobs "
+                 "of the release (INSTALL.md, 4, point 4): SCRDALOC, once (it creates "
+                 "their data sets), and then SCRFULL.  In both, {hlq} in place of HLQ in "
+                 "the data set names.  Every step RC 0, and SCRFULL says ETAP464I with "
+                 "how many it sent.  Never before the ACTIVATE: it would send nothing "
+                 "(ETAP465W, RC 8).",
+        "c_rmm_lib": "SCRFULL takes the libraries whose name starts with LIB: for "
+                     "{names}, change that condition first in it, and in SCRDELTA.",
         "d": "D. WHERE TO LOOK FOR THE MESSAGES",
         "d_text": "Almost every ETAPE message has only routing code 11: it is seen in "
                   "SYSLOG or OPERLOG (the SDSF LOG) or on a console that receives routing "
@@ -712,7 +720,9 @@ WORDS = {
                  "OCE_FILESTART and OCE_FILEEND.  With ETAPESRV stopped (P ETAPESRV): "
                  "SET PROG={sfx}, or the SETPROG lines of INSTALL.md, 4; D PROG,EXIT of "
                  "each exit must show one IFG019VM.  Then S ETAPESRV and "
-                 "F ETAPESRV,ACTIVATE.",
+                 "F ETAPESRV,ACTIVATE.  If ETAP105I says S=10, do not reload "
+                 "anything: repeat F ETAPESRV,ACTIVATE after a few seconds "
+                 "(INSTALL.en.md, 7, \"Keep the previous library\").",
         "e_104_with": "(with ETAP105I and ETAP082E)",
         "e_517": "The unit is in the IODF but has no subchannel; the other units go on. "
                  " In IBM Z Development and Test Environment: its line in the device map "
@@ -769,8 +779,8 @@ WORDS = {
                       "mandan el esoterico {esoteric} y el VLPOOL de DFSMSrmm de sus "
                       "volumenes;",
         "a_lib_rmm": "- sus volumenes en DFSMSrmm (TSO):",
-        "a_lib_rmm2": "despues el trabajo SCRFULL (SCRFULL.jcl), que dice al servidor que "
-                      "volumenes son scratch;",
+        "a_lib_rmm2": "el servidor los cuenta como UNKNOWN hasta el trabajo SCRFULL de la "
+                      "parte C, despues del ACTIVATE;",
         "a_lib_up": "- OAM y DFSMSrmm activos antes del ACTIVATE.",
         "a_rest": "{n}. El resto de INSTALL.md, 2.1: iniciadores de JES2 para los "
                   "trabajos de cinta, MAXUSER de IEASYSxx, el buffer de envio de TCP/IP "
@@ -796,6 +806,14 @@ WORDS = {
         "c_ipl": "Con PROG={sfx} en IEASYSxx el siguiente IPL deberia poner por si solo "
                  "la entrada de APF y las tres salidas: comprobarlo tras ese IPL con",
         "c_ipl2": "(un solo IFG019VM); si no, las lineas SETPROG de INSTALL.md, 4.",
+        "c_rmm": "5. Decir al servidor que volumenes tiene DFSMSrmm como scratch, con dos "
+                 "trabajos de la release (INSTALL.md, 4, punto 4): SCRDALOC, una vez (crea "
+                 "sus data sets), y despues SCRFULL.  En los dos, {hlq} en lugar de HLQ "
+                 "en los nombres de data set.  Todos los pasos RC 0, y SCRFULL dice "
+                 "ETAP464I con cuantos ha mandado.  Nunca antes del ACTIVATE: no mandaria "
+                 "nada (ETAP465W, RC 8).",
+        "c_rmm_lib": "SCRFULL toma las librerias cuyo nombre empieza por LIB: para "
+                     "{names}, cambiar antes esa condicion en el, y en SCRDELTA.",
         "d": "D. DONDE MIRAR LOS MENSAJES",
         "d_text": "Casi todos los mensajes de ETAPE tienen solo el codigo de ruta 11: se "
                   "ven en SYSLOG u OPERLOG (el LOG de SDSF) o en una consola que reciba "
@@ -825,7 +843,9 @@ WORDS = {
                  "OCE_FILESTART y OCE_FILEEND.  Con ETAPESRV parado (P ETAPESRV): "
                  "SET PROG={sfx}, o las lineas SETPROG de INSTALL.md, 4; D PROG,EXIT de "
                  "cada salida debe mostrar un solo IFG019VM.  Despues S ETAPESRV y "
-                 "F ETAPESRV,ACTIVATE.",
+                 "F ETAPESRV,ACTIVATE.  Si ETAP105I dice S=10, no recargar nada: "
+                 "repetir F ETAPESRV,ACTIVATE a los pocos segundos (INSTALL.md, 7, "
+                 "\"Guardar la biblioteca anterior\").",
         "e_104_with": "(con ETAP105I y ETAP082E)",
         "e_517": "La unidad esta en el IODF pero no tiene subcanal; las demas siguen.  "
                  "En IBM Z Development and Test Environment: su linea en el mapa de "
@@ -868,8 +888,8 @@ C_ES = {
                "gestiona SMS (SMS puede ponerla en otro volumen que el que pidio "
                "VOLUME: entonces el miembro PROGxx necesita SMS).  Si no, S ETAPESRV "
                "acaba sin autorizacion.",
-    "c_5": "5. La pagina Puesta en marcha de la web comprueba el resto: z/OS "
-           "conectado, las unidades en servicio, la primera cinta escrita.",
+    "c_last": "{n}. La pagina Puesta en marcha de la web comprueba el resto: z/OS "
+              "conectado, las unidades en servicio, la primera cinta escrita.",
 }
 
 # The messages of part E, as ETAPE_MESSAGES.md gives them.
@@ -914,6 +934,7 @@ def _prefix(first: str) -> str:
 def _steps_en_c(a: dict) -> list[str]:
     """Part C in English: the steps of the job as they always were."""
     sfx = a["prog_suffix"]
+    scratch = _scratch_step(a, WORDS["en"])
     return [
         "0. BEFORE the job, if an ETAPESRV is running (a second run of the",
         "   job, an upgrade): F ETAPESRV,DEACTIVATE and P ETAPESRV.  The STC",
@@ -939,7 +960,8 @@ def _steps_en_c(a: dict) -> list[str]:
     ] + _setprog_notes(a, WORDS["en"]) + [
         "3. S ETAPESRV                  ETAP005I READY FOR COMMANDS",
         "4. F ETAPESRV,ACTIVATE         ETAP014I TCP CONNECTED OK, ETAP010I",
-        "5. The web's Getting started page checks the rest:",
+        *scratch,
+        f"{6 if scratch else 5}. The web's Getting started page checks the rest:",
         "   z/OS connected, the units in service, the first tape written.",
     ]
 
@@ -947,6 +969,7 @@ def _steps_en_c(a: dict) -> list[str]:
 def _steps_es_c(a: dict) -> list[str]:
     w = dict(WORDS["es"], **C_ES)
     sfx = a["prog_suffix"]
+    scratch = _scratch_step(a, w)
     return [
         *_wrap(w["c_0"], 0, 3),
         f"     {a['hlq']}.ETAPE.CONFIG",
@@ -961,8 +984,23 @@ def _steps_es_c(a: dict) -> list[str]:
         *_setprog_notes(a, w),
         "3. S ETAPESRV                  ETAP005I READY FOR COMMANDS",
         "4. F ETAPESRV,ACTIVATE         ETAP014I TCP CONNECTED OK, ETAP010I",
-        *_wrap(w["c_5"], 0, 3),
+        *scratch,
+        *_wrap(w["c_last"].format(n=6 if scratch else 5), 0, 3),
     ]
+
+
+def _scratch_step(a: dict, w: dict) -> list[str]:
+    """Part C, step 5: the scratch jobs of the DFSMSrmm libraries (none: no
+    step).  After ETAPEINS, whose library has their program, and after the
+    ACTIVATE, without which they send nothing."""
+    names = [r["library"] for r in a["ranges"] if not r["standalone"]]
+    if not names:
+        return []
+    lines = _wrap(w["c_rmm"].format(hlq=a["hlq"]), 0, 3)
+    others = [name for name in names if not name.startswith("LIB")]
+    if others:
+        lines += _wrap(w["c_rmm_lib"].format(names=", ".join(others)), 3)
+    return lines
 
 
 def _setprog_notes(a: dict, w: dict) -> list[str]:

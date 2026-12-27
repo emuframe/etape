@@ -1,9 +1,8 @@
 # Emuframe Tape Server (ETAPE): guia de administracion
 
 Para quien instala, configura y opera ETAPE en z/OS.  La instalacion (requisitos de z/OS y del servidor)
-esta en `INSTALL.md`; los mensajes uno a uno, en `ETAPE_MESSAGES.md`.  Esta guia cuenta
-el producto tal como es el 05-11-2026; cada dato sale del codigo (fichero y
-etiqueta entre parentesis donde ayuda a comprobarlo).
+esta en `INSTALL.md`; los mensajes uno a uno, en `ETAPE_MESSAGES.md`.  Esta guia es la de
+ETAPE 0.1.3.
 
 English: `ETAPE_ADMIN_GUIDE.en.md`.
 
@@ -85,7 +84,7 @@ Mensajes esperados del ACTIVATE: un `ETAP505I` por rango de libreria (o
 `ETAP525I` si es stand-alone; con `DEVICES=`, `ETAP490I` con los pools),
 `ETAP510I nnn UNIT(S) VARIED ONLINE BY ETAPE`, `ETAP440I` (la direccion del
 servidor, en cada intento), `ETAP014I TCP CONNECTED OK` y, el ultimo,
-`ETAP010I ETAPE 0.1.1 ACTIVATED` (con la version del producto): solo sale
+`ETAP010I ETAPE 0.1.3 ACTIVATED` (con la version del producto): solo sale
 cuando ETAPE sirve sus unidades (nucleo, unidades y servidor).  Tras un IPL,
 el primer ACTIVATE dice ademas una vez `ETAP567I` y `ETAP574I` (los pares
 name/token) y, con un bloque de paso nuevo, `ETAP569I`.  En un sistema que
@@ -142,10 +141,10 @@ ellas.
 
 1. `F ETAPESRV,DEACTIVATE`: espera `ETAP011I`.  Pone OFFLINE sus unidades
    libres (`ETAP512I`).
-2. `P ETAPESRV`: `ETAP099I ETAPE 0.1.1 ENDED`.
+2. `P ETAPESRV`: `ETAP099I ETAPE 0.1.3 ENDED`.
 
 Al arrancar la STC dice el nombre del producto y su version:
-`ETAP000I EMUFRAME TAPE SERVER` y `ETAP001I ETAPE 0.1.1 STARTED` (seccion
+`ETAP000I EMUFRAME TAPE SERVER` y `ETAP001I ETAPE 0.1.3 STARTED` (seccion
 11), y `ETAP005I READY FOR COMMANDS` cuando ya acepta ordenes: desde ahi,
 `F ETAPESRV,ACTIVATE`.  Sus ordenes VARY las da con IEEVARYD, sin consola
 propia.
@@ -173,15 +172,20 @@ de una STC (CANCEL, ABEND) el gancho de ETAPE sigue en el camino de la E/S
 del sistema: acaba con error la E/S de una unidad que un trabajo tiene
 (nunca la da al dispositivo) y pasa a IBM la de las demas.  La STC
 siguiente lo reclama en su ACTIVATE y lo deja puesto hasta instalar el
-suyo.  Si ese ACTIVATE falla despues de la reclamacion, ETAPE queda
-inactivo con su gancho puesto.  `P ETAPESRV` lo dice al parar:
+suyo.  Si ese ACTIVATE se rechaza antes de la reclamacion (un error en
+ETAPECFG, por ejemplo), nada cambia y lo dice con `ETAP082E` y `ETAP622W`
+(9.4).  Si falla despues, ETAPE queda inactivo con ese gancho puesto, y lo
+dice tambien (R=1).  `P ETAPESRV` lo repite al parar:
 `ETAP622W ETAPE INACTIVE, ITS STARTIO HOOK STAYS R=n` (R=1: ninguna
 instancia, `F ETAPESRV,DEACTIVATE` lo quita; R=2: el de una instancia
 muerta, el siguiente ACTIVATE lo reclama).  Un `F ETAPESRV,DEACTIVATE` sin
 ACTIVATE en esa STC lo quita cuando ninguna de sus unidades esta asignada
 (`ETAP096I STARTIO HOOK REMOVED`); con una asignada lo rechaza como un
 DEACTIVATE activo (`ETAP515W`, `ETAP516W`); si no lo puede probar dice
-`ETAP622W` con R=2 o R=3 y no toca nada.  Las unidades quedan como
+`ETAP622W` con R=2 o R=3 y no toca nada.  Tras un `ETAP622W` con R=1, no
+cambiar `UNITS=` hasta que ese DEACTIVATE responda `ETAP096I`: una unidad que
+un trabajo aun tiene, fuera del `UNITS=` nuevo, perderia la proteccion de
+ETAPE.  Las unidades quedan como
 estaban (en linea tras una muerte).  Un ACTIVATE de la misma version
 tambien lo sustituye, sin pasar por el vector de IBM.
 
@@ -194,6 +198,12 @@ tambien lo sustituye, sin pasar por el vector de IBM.
   STC muere de todos modos, ver 9.4.
 - Cambiar ETAPECFG solo con la STC parada (la tiene asignada con
   `DISP=OLD`).
+- **Un solo ETAPESRV en cada z/OS.**  Lo asegura la DD `ETAPECFG` con
+  `DISP=OLD`: un segundo ETAPESRV espera (`IEF099I`) hasta que acaba el
+  primero, y se puede cancelar mientras espera (`$C Snnnn`, con el numero de
+  su STC) sin tocar el activo.  No cambiarla a `SHR`, ni anadirle
+  `FREE=CLOSE`, ni tener dos procedimientos con distinto data set de
+  ETAPECFG: dos ETAPESRV activos a la vez no estan soportados.
 - Tras un DEACTIVATE, un ACTIVATE en la misma STC reconecta y vuelve a
   servir las unidades, cuantas veces haga falta.  Si el
   servidor no contesta sale `ETAP013E`: con el servidor arriba, otro
@@ -204,10 +214,14 @@ tambien lo sustituye, sin pasar por el vector de IBM.
   trabajo que se fue no se hace al volver el servidor.
 - Tras aplicar mantenimiento de z/OS (PTF de IOS, del nucleo o de
   DFSMSdfp) o subir de nivel: ETAPE entra en la E/S por una rutina de IOS
-  que no es interfaz de programacion y recibe PTF.  Antes de volver a
-  trabajos de verdad, un ACTIVATE sin ETAP713E ni ETAP565E, el inventario
-  de campos de IBM en el nivel nuevo, la regresion y la prueba de
-  recuperacion sin IPL.
+  que no es interfaz de programacion y recibe PTF.  En cada nivel de z/OS
+  que ETAPE admite, el proyecto ha comprobado los campos de IBM que usa y
+  ha pasado su regresion; lo que el mantenimiento de la instalacion cambia
+  dentro de un nivel, no lo ha visto.  Antes de volver a trabajos de
+  verdad: un ACTIVATE sin `ETAP565E`, `ETAP713E`, `ETAP714E` ni `ETAP444E`;
+  el trabajo de prueba `ETAPTEST.jcl` (`INSTALL.md`, 6), RC 0; y CANCEL,
+  `FAIL,UNIT=` y DEACTIVATE con un trabajo normal
+  (`ETAPE_ZOS_INTERFACES.md`, 3.8, dice como).
 - Reinicio planificado del servidor de cintas: sin trabajos de cinta,
   `DEACTIVATE`, reiniciar el servidor y `ACTIVATE` en la misma STC (sin `P` ni `S`).
   Si cambian las unidades o las librerias, ademas `P`, ETAPECFG y `S`
@@ -304,7 +318,7 @@ antes.  Con ellas:
   conexion se repite en el acto por la otra linea.  Nunca vuelve sola
   (sin vaivenes): vuelve en el siguiente ACTIVATE o con
   `F ETAPESRV,SERVER,PRIMARY`.  Una conexion ya abierta sigue por su
-  linea; si esa linea cae, su E/S acaba como siempre (ERA 47, sin
+  linea; si esa linea cae, su E/S acaba como siempre (con error, sin
   repetir escrituras) y los montajes que esperan reintentan por la nueva.
 - Solo cuenta el connect: un servidor (o una puerta) que contesta y
   rechaza el HELO no cambia de linea (`ETAP592E`).  Antes de cambiar por
@@ -379,14 +393,17 @@ STC parada y se vuelve a arrancar, sin IPL.
 ### 4.1 Arranque
 
 ```
-python per_drive_server.py CONFIGURACION.json --host 127.0.0.1 --port 3491 --api-port 3495
+python per_drive_server.py CONFIGURACION.json --host DIRECCION --port 3490 --api-port 3495
 ```
+
+`DIRECCION` es aquella por la que llega z/OS, normalmente el `SERVERIP`
+de ETAPECFG.  Sin `--host` es 127.0.0.1, donde z/OS no puede conectar.
 
 | Opcion | Por defecto | Para que |
 |---|---|---|
 | `CONFIGURACION.json` | (obligatoria) | El fichero de 4.2. |
 | `--host`, `--port` | `127.0.0.1`, `3490` | Donde escucha ETP2 (las sesiones de ETAPESRV). |
-| `--api-port` | sin API | Puerto de la API y la web (3495 en el laboratorio; 0, cualquiera libre). |
+| `--api-port` | sin API | Puerto de la API y la web (3495 es el que usan las herramientas; 0, cualquiera libre). |
 | `--api-host` | `127.0.0.1` | Otra direccion solo con TLS y al menos un usuario (seccion 7.4). |
 | `--api-tls-cert`, `--api-tls-key` | - | Certificado y clave PEM: la API por HTTPS (TLS 1.2 o superior). |
 | `--ui-dir` | `web/dist` del repositorio | La web construida, servida en `/ui/`. |
@@ -558,9 +575,24 @@ cerrojo `.etape-server.lock` (un solo servidor por carpeta) y
 | `.etape-scratch.json` | Que volumenes son scratch (en stand-alone, el catalogo). |
 | `.etape-scratch-reclaimed.jsonl`, `.etape-quarantine-purged.jsonl` | Diarios de la recuperacion de espacio y de la purga de cuarentena. |
 | `.etape-retained.json`, `.etape-rmm-journal.jsonl`, `.etape-rmm-errors.jsonl` | Volumenes retenidos y los pasos de RMM hechos. |
-| `.etape-replace-approvals.jsonl`, `.etape-replaced.jsonl` | Sustituciones de volumenes DIRTY aprobadas y hechas. |
+| `.etape-replace-approvals.jsonl`, `.etape-replaced.jsonl` | Sustituciones de volumenes retenidos aprobadas y hechas. |
+| `.etape-replace-orders.jsonl` | Sustituciones que el operador pidio en una libreria de RMM, y las que cancelo (6.5): quien y cuando. |
 | `.etape-released.jsonl` | Volumenes retenidos que el operador libero (6.5). |
+| `.etape-rolledback.jsonl` | Volumenes que el operador devolvio a su ultimo fichero confirmado (6.5): quien, cuando, que se perdio y donde esta el original. |
+| `.VOLSER.etape-writing` | El ultimo montaje que escribio y donde empezo su ultima escritura dentro de lo que el volumen ya tenia confirmado: dice que ficheros volverian (6.5). |
 | `.etape-standalone.jsonl` | Cambios del catalogo stand-alone. |
+
+Las horas de estos ficheros, y las de las carpetas de `quarantine/`
+(`AAAAMMDD-HHMMSSZ-VOLSER`), son UTC y acaban en `Z`, como las de la API y
+la auditoria.  Una hora sin `Z` es la local de la maquina: la escribio la
+0.1.1 o una anterior, y el servidor lee las dos.  `.etape-scratch.json`
+lleva las dos de cada volumen (`since`, local, y `since_utc`), porque la
+0.1.1 solo sabe leer la primera; el repaso de imagenes
+(`.etape-scrub.json`, 6.5) sigue en hora local.  Si se vuelve a la 0.1.1
+(`INSTALL.md`, 7.3): su purga no reconoce las carpetas con `Z`, que se
+quedan ocupando sitio, y, en una maquina al oeste de Greenwich, un volumen
+sustituido poco antes y retenido otra vez queda en `HOLD` en RMM mas
+tarde, como mucho las horas de diferencia con UTC.
 
 Solo en la libreria principal: `.etape-api-token`, `audit/` (auditoria),
 `admin/etape-admin-AAAAMM.jsonl` (diario de administracion),
@@ -676,7 +708,7 @@ lee entero cada volumen que quedo MOUNTED, retiene los DIRTY y dice `ETAPE
 HA: NODE b SERVES EPOCH n (m VOLUMES OF EPOCH n-1 VERIFIED, k RETAINED)`
 (k: todos los retenidos al arrancar).  Las dos lineas van al diario de
 administracion (`ha.takeover`).  Los escritores que estaban en vuelo en el
-nodo muerto acaban con ERA 47 (sin repeticion) y su volumen queda retenido;
+nodo muerto acaban con error de E/S (sin repeticion) y su volumen queda retenido;
 los lectores vuelven solos.  `--powered-off` es una declaracion del
 operador: si la maquina solo estaba congelada y vuelve, su servidor cae al
 primer intento de escribir o al siguiente latido (salida 76, nada
@@ -974,22 +1006,29 @@ JESMSGLG de la STC.
 
 | Orden | Que hace | Mensajes |
 |---|---|---|
-| `ACTIVATE` | Lee ETAPECFG, instala lo necesario, pone ONLINE sus unidades y conecta con el servidor; activo sin servidor, vuelve a conectar | `ETAP010I`; sin servidor `ETAP013E`; reintento `ETAP575I`; ya activo `ETAP081W`; rechazo `ETAP082E`/`ETAP083E`; P y S `ETAP576E` |
-| `DEACTIVATE` | Termina las E/S huerfanas, pone OFFLINE sus unidades libres y desinstala; rechazada con unidades asignadas.  Sin ACTIVATE en la STC, quita el gancho de STARTIO que ETAPE dejo puesto (2.2) si ninguna unidad suya esta asignada | `ETAP011I`; `ETAP515W`/`ETAP516W`; repetir si `ETAP537W`; no activo `ETAP084W`, o `ETAP096I` (gancho quitado) o `ETAP622W` (se queda) |
+| `ACTIVATE` | Lee ETAPECFG, instala lo necesario, pone ONLINE sus unidades y conecta con el servidor; activo sin servidor, vuelve a conectar | `ETAP010I`; sin servidor `ETAP013E`; reintento `ETAP575I`; ya activo `ETAP081W`; rechazo `ETAP082E`/`ETAP083E`, y con `ETAP250E` antes un `DEACTIVATE` (9.7); P y S `ETAP576E` |
+| `DEACTIVATE` | Termina las E/S huerfanas, pone OFFLINE sus unidades libres y desinstala; rechazada con unidades asignadas.  Sin ACTIVATE en la STC, quita el gancho de STARTIO que ETAPE dejo puesto (2.2) si ninguna unidad suya esta asignada.  Tras un ACTIVATE que dijo `ETAP250E`, acaba de deshacerlo (`ETAP251I`, 9.7) | `ETAP011I`; `ETAP515W`/`ETAP516W`; repetir si `ETAP537W`; no activo `ETAP084W`, o `ETAP096I` (gancho quitado) o `ETAP622W` (se queda) |
 | `STATUS` | El resumen: unidades y rangos, unidades por estado, conexion con el servidor y solo las unidades con un problema (las 32 primeras) | `ETAP020I` inactivo / `ETAP021I` activo (detras, `ETAP742W` si `EMULATOR=NO` y la maquina no es un 1090, 2.1; tambien con `DETAIL`), `ETAP556I`-`ETAP560I`, `ETAP057I`, `ETAP561I` al final |
 | `STATUS,UNIT=dddd` | Las lineas de esa unidad (recuperacion, montaje, cesion, progreso) | las de `STATUS,DETAIL` de esa unidad y `ETAP561I`; `ETAP543W`/`ETAP492W` si la unidad no vale |
 | `STATUS,DETAIL` | La salida entera de antes (unas 18 lineas por unidad: unas 4.650 con 256), para soporte y para las herramientas | termina en `ETAP068I` |
-| `FAIL,UNIT=dddd` | Termina con error (ERA 47) la E/S retenida de esa unidad; el trabajo acaba con su error de E/S | `ETAP314I`/`ETAP318I`; huerfana terminada `ETAP319I`; rechazada `ETAP321E`; sin E/S retenida `ETAP315W`; repetir si `ETAP320W`; unidad ajena `ETAP492W` |
-| `FAIL,UNIT=ALL` | Lo mismo en todas las unidades | `ETAP452I`; repetir si `ETAP453W` |
-| `RECOVER,UNIT=dddd` | Devuelve al servicio una unidad aislada (PH02); con ETAPE activo, tambien una fuera de linea, que pone en linea, y una que aun tiene el volumen de un trabajo que ya se fue: primero lo descarga y lo devuelve al servidor | `ETAP450I`, antes `ETAP631I` si descargo un volumen; el volumen no se pudo descargar `ETAP632E ... R=n` (1 z/OS no publico la unidad no preparada, 2 el servidor no lo devolvio o no contesto en 60 s, 3 el servidor fallo hace menos de 60 s: repetir despues o hacer un ciclo) y `ETAP272E R=4`; borrada pero sin poder ponerla en linea `ETAP602W` (el siguiente ACTIVATE la pone); aun asignada o con E/S de IOS `ETAP451E`; con ETAPE inactivo `ETAP446I`; rechazada `ETAP272E R=n` (abajo) |
-| `RECOVER,UNIT=ALL` | Lo mismo, una a una, para todas las unidades en PH02 | `ETAP596I RECOVER nnn CLEARED nnn REFUSED nnn OFFLINE`; `STATUS` dice cuales siguen en PH02.  Con muchas unidades fuera de linea el gestor espera mientras tanto (un VARY por unidad): mejor sin carga |
-| `RECOVER,READERS` | Quita los lectores sin dueno que un fallo dejo en las tablas de ETAPE: los que hacen que `DEACTIVATE` diga `ETAP299W`/`ETAP292W` sin trabajos de cinta, o `ACTIVATE` `ETAP582E` o `ETAP297E` (9.7).  Antes lo demuestra: ninguna unidad de ETAPE asignada, la entrada cerrada y cuatro segundos sin movimiento; con ETAPE activo pone sus unidades fuera de linea y otra vez en linea (unos segundos: mejor sin carga).  Sin nada que quitar responde enseguida y no toca nada | `ETAP731I` (nada que quitar); `ETAP732W` por unidad y `ETAP733W` el resumen; no hecha `ETAP734E R=n` (abajo); quedan lectores `ETAP735W` o `ETAP736W` (repetir sin cintas en uso); una unidad que no sale de linea `ETAP741W`; `ETAP737E`: seguir con `DEACTIVATE` |
+| `FAIL,UNIT=dddd` | Termina con un error permanente la E/S retenida de esa unidad (9.1, punto 2; las lineas `ETAP313I` y `ETAP319I` dicen siempre ERA 47, el de una 3480); el trabajo acaba con su error de E/S | `ETAP314I`/`ETAP318I`; huerfana terminada `ETAP319I`; rechazada `ETAP321E`; sin E/S retenida `ETAP315W`; repetir si `ETAP320W`; unidad ajena `ETAP492W` |
+| `FAIL,UNIT=ALL` | Lo mismo en todas las unidades | `ETAP452I`; `ETAP453W`: alguna unidad estaba ocupada o lo rechazo, repetir; si sigue, `FAIL,UNIT=dddd` de cada unidad en uso dice cual |
+| `RECOVER,UNIT=dddd` | Devuelve al servicio una unidad aislada (PH02: `ETAP307W`, `ETAP454W`) (para `ETAP347W`, 9.4); con ETAPE activo, tambien una fuera de linea, que pone en linea, y una que aun tiene el volumen de un trabajo que ya se fue: primero lo descarga y lo devuelve al servidor | `ETAP450I`, antes `ETAP631I` si descargo un volumen; el volumen no se pudo descargar `ETAP632E ... R=n` (1 z/OS no publico la unidad no preparada, 2 el servidor no lo devolvio o no contesto en 60 s, 3 el servidor fallo hace menos de 60 s: repetir despues o hacer un ciclo) y `ETAP272E R=4`; borrada pero sin poder ponerla en linea `ETAP602W` (el siguiente ACTIVATE la pone); aun asignada o con E/S de IOS `ETAP451E`; con ETAPE inactivo `ETAP446I`, o `ETAP447E` si la unidad no esta fuera de linea y libre; algo la usa todavia `ETAP448E` (9.7); rechazada `ETAP272E R=n` (abajo) |
+| `RECOVER,UNIT=ALL` | Lo mismo, una a una, para todas las unidades en PH02 | `ETAP596I RECOVER nnn CLEARED nnn REFUSED nnn OFFLINE`; `STATUS` dice cuales siguen en PH02 (las 32 primeras; con ETAPE inactivo y mas de 8, solo cuantas).  Con muchas unidades fuera de linea el gestor espera mientras tanto (un VARY por unidad): mejor sin carga |
+| `RECOVER,READERS` | Quita los lectores sin dueno que un fallo dejo en las tablas de ETAPE: los que hacen que `DEACTIVATE` diga `ETAP299W`/`ETAP292W` sin trabajos de cinta, o `ACTIVATE` `ETAP582E`, `ETAP297E` o `ETAP104E` con `S=10` (9.7).  Antes lo demuestra: ninguna unidad de ETAPE asignada, la entrada cerrada y cuatro segundos sin movimiento; con ETAPE activo pone sus unidades fuera de linea y otra vez en linea (unos segundos: mejor sin carga).  Sin nada que quitar responde enseguida y no toca nada | `ETAP731I` (nada que quitar); `ETAP732W` por unidad y `ETAP733W` el resumen; no hecha `ETAP734E R=n` (abajo); quedan lectores `ETAP735W` o `ETAP736W` (repetir sin cintas en uso); una unidad que no sale de linea `ETAP741W`; `ETAP737E`: seguir con `DEACTIVATE` |
 | `TRACE` | Vuelca el anillo de traza | `ETAP100I`-`ETAP103I` |
 | `TRACE,OCE=ON` / `OCE=OFF` | Mensajes de diagnostico de la salida OCE en cada OPEN, EOV y CLOSE (ACTIVATE los apaga) | `ETAP086I`/`ETAP087I` |
 | `TRACE,PERF=ON` / `PERF=OFF` | Mensajes de rendimiento del gestor: cada vaciado (`ETAP072I`), cada ventana de lectura (`ETAP079I`) y los contadores cada 256 sucesos (`ETAP820I`-`ETAP831I`); ACTIVATE los apaga | `ETAP547I`/`ETAP548I`; ETAPE inactivo `ETAP549W` |
 | `EVENTS,UNIT=dddd` | Vuelca el anillo de eventos de una unidad (para soporte) | - |
 | `SERVER` | Las dos direcciones del servidor, la que toman las conexiones nuevas, los cambios automaticos desde el ACTIVATE y la identidad del almacen | `ETAP616I SERVER PRIMARY a.b.c.d:p BACKUP e.f.g.h:q` (o `NONE`), `ETAP617I SERVER IN USE PRIMARY\|BACKUP SWITCHES nnnnn STORE` (32 hexadecimales o `NOT SEEN`); ETAPE inactivo `ETAP619W` |
 | `SERVER,PRIMARY` / `SERVER,BACKUP` | Las conexiones nuevas a `SERVERIP` o a `SERVERIP2` (las abiertas siguen por su linea); no cuenta como cambio | `ETAP614I SERVER PRIMARY\|BACKUP a.b.c.d:p FOR NEW CONNECTIONS`; `BACKUP` sin `SERVERIP2`: `ETAP615W` y nada cambia; ETAPE inactivo `ETAP619W` |
+
+En el resumen de `STATUS`, `PROBLEMS` tiene una letra por problema: `R`, una
+E/S retenida; `M`, un montaje que espera; `T`, un fallo de la conexion; `C`,
+una recuperacion en curso; `P`, la unidad aislada (PH02, 9.4), y `F`, su ultimo
+montaje se rechazo (por ejemplo, sin volumenes scratch: `ETAP553E`).  Con solo
+`F` (`STATE F`, `PROBLEMS -----F`) no hay nada que hacer en la unidad: da
+servicio, y el montaje siguiente quita la `F`.
 
 `F ETAPESRV,SCRVOL,...` la usa la salida de RMM; no es para el operador.
 `CORE`, `SHADOW` y `TEST,...` son de diagnostico y laboratorio; las
@@ -1004,11 +1043,12 @@ mensaje: `ETAP543W` (UNIT= sin cuatro digitos hexadecimales), `ETAP492W`
 `ETAP272E RECOVERY REQUEST REJECTED R=n`: 1 UNIT= no hexadecimal, 2 ningun
 ACTIVATE desde el IPL o una tabla de otra version, 3 no es una unidad
 de ETAPECFG, 4 PH02 en linea rechazado, 5 PH02 rechazado con ETAPE
-inactivo, 6 la recuperacion de la unidad rechazada.  `ETAP252E RETAINED
-ROLLBACK NOT RELEASED R=n` (el DEACTIVATE que reintenta un ACTIVATE
-retenido): 1 el par name/token del ECT apunta a otra tabla, 2 un modulo retirado aun la posee,
+inactivo, 6 la recuperacion de la unidad rechazada (la salida: 9.4).
+`ETAP252E RETAINED ROLLBACK NOT RELEASED R=n` (el DEACTIVATE que acaba de
+deshacer un ACTIVATE, tras `ETAP250E` o `ETAP297E`): 1 el par name/token
+del ECT apunta a otra tabla, 2 un modulo retirado aun la posee,
 3 su SIOT no esta o no es de esta version, 4 fallo un paso (vease el
-mensaje anterior).
+mensaje anterior; con `ETAP299W` queda un lector, 9.7).
 
 `ETAP734E RECOVER,READERS NOT DONE R=n`: 1 ningun ACTIVATE desde el IPL o
 una tabla de otra version, 2 una unidad de ETAPE asignada (`ETAP515W` o
@@ -1126,19 +1166,26 @@ caducidad (EXPROC del `EDGHSKP`).  `ETAPUX20` avisa en ese momento a
 ETAPESRV y este al servidor, que marca el volumen scratch.  Si la salida no
 estaba (tras un IPL hay que anadirla a mano, `INSTALL.md`) o la STC no
 estaba activa, el job `SCRDELTA` reenvia los volumenes vueltos a scratch en
-los ultimos 3 dias (`ETAP464I`; `ETAP465W` si ETAPESRV no esta): lanzarlo
-despues de cada EXPROC o a diario.  `SCRFULL` hace lo mismo sin ventana
-(tras dar de alta volumenes con `RMM AV`, que no avisa: hasta entonces el
-servidor los cuenta como UNKNOWN).
+los ultimos 3 dias (`ETAP464I`; `ETAP465W` si ETAPESRV no esta).  Lanzarlo a
+diario; si solo se lanza despues de cada EXPROC, al menos 10 minutos despues
+de que el EXPROC acabe.  El servidor no marca un volumen grabado menos de
+10 minutos antes de su aviso: sigue PRIVATE hasta la vez siguiente, y solo
+un trabajo de los 3 dias siguientes lo vuelve a mandar.  `SCRFULL` hace lo
+mismo sin ventana (tras dar de alta volumenes con `RMM AV`, que no avisa:
+hasta entonces el servidor los cuenta como UNKNOWN).  No lanzar los dos a la
+vez: usan el mismo extracto de RMM.
 
 ### 6.3 Recuperacion de espacio y cuarentena
 
 Con `scratch_reclaim`, el servidor mueve a `quarantine/` la imagen de un
 volumen que lleva `grace_hours` en scratch y deja en su lugar una imagen
 vacia con las etiquetas del primer fichero (RMM las comprueba al montarla:
-EDG4026I).  Lo de la cuarentena se borra pasados `quarantine_days`.  Cada
-paso queda en sus diarios (4.3).  Mientras se mueve un volumen, un montaje
-de ese volumen espera.
+EDG4026I).  Lo de la cuarentena se borra pasados `quarantine_days` (el
+original que aparta una vuelta atras, 6.5, contados desde que acabo; nunca
+antes de que acabe).  Las carpetas `-release` (lo que aparta una
+liberacion, 6.5) no se purgan: se borran a mano cuando ya no hagan falta.
+Cada paso queda en sus diarios (4.3).  Mientras se mueve un volumen, un
+montaje de ese volumen espera.
 
 La recuperacion tiene dos llaves (`"confirm": "rmm"`, por defecto): antes
 de mover la imagen, el servidor pregunta a RMM por el volumen (por su
@@ -1149,6 +1196,64 @@ el volumen vuelve a PRIVATE en el servidor y no se toca; mientras RMM no
 contesta, espera a la pasada siguiente.  Con `"confirm": "none"` basta lo
 que sabe el servidor (el aviso de scratch que recibio).  La purga de la
 cuarentena no depende de esta clave.
+
+La devolucion de scratch se ha probado con RMM en modo `PROTECT`, el que toma
+por omision; los otros modos (`OPMODE`) no se han probado.
+
+**El servidor y z/OS, con la misma hora UTC.**  `SCRDELTA` y `SCRFULL`
+mandan con cada volumen la hora en que RMM lo devolvio, en UTC.  El
+servidor la compara con la ultima vez que el volumen se grabo, o que RMM le
+dijo que tenia datos: si la devolucion es anterior, el volumen esta en uso y
+sigue PRIVATE.  La zona horaria de cada maquina y el horario de verano no
+importan; los relojes, si.  Admite dos minutos de diferencia; con mas:
+
+- z/OS por delante del servidor: un volumen devuelto y vuelto a grabar
+  dentro de esa diferencia puede constar otra vez como scratch.  Con
+  `"confirm": "rmm"` el servidor pregunta antes de recuperarlo y vuelve a
+  PRIVATE; con `"confirm": "none"`, sus datos van a la cuarentena y se
+  borran a los `quarantine_days`.
+- z/OS por detras: un volumen devuelto antes de que pase esa diferencia
+  desde que se grabo por ultima vez se queda PRIVATE.
+
+Comprobarlo: la hora UTC de `D T` en z/OS (`IEE136I LOCAL: ... UTC:
+TIME=hh.mm.ss ...`) y la de `date -u` en el servidor (`docker exec
+etape-server date -u`; en Windows, `(Get-Date).ToUniversalTime()` en
+PowerShell) son la misma.  Si una devolucion llega con una hora futura, el
+servidor no la usa y el log lo dice (`its return is ... in the future`).
+
+- **El paso SELECT acaba con RC 12** en el `COUNT` (`TOOLMSG`): RMM no dio el
+  extracto en UTC, y no se manda nada.  Mirar que el paso EXTRACT lleva su
+  `SYSIN` con `RPTEXT TZ(UTC,+00:00)`.
+- **Un trabajo propio.**  Si la instalacion tiene su copia de `SCRDELTA` o
+  de `SCRFULL`, lo mas simple es tomar los de esta version y volver a poner
+  su condicion y sus nombres.  Para conservar la suya, tres cambios que van
+  juntos: el `SYSIN` del paso EXTRACT; la DD `UTCHEAD` y el `COUNT` del paso
+  SELECT, que comprueban que el extracto esta en UTC; y `SCRVCNTL` entero,
+  con su condicion en el segundo `OUTFIL`, que suma 40 a la hora para
+  decirle al servidor que es UTC.  Nunca el 40 sin los otros dos: una hora
+  local pasaria por UTC.
+- **Un trabajo de una version anterior** manda la hora local de z/OS.  El
+  servidor no sabe su zona y la toma por el instante mas antiguo que puede
+  ser: nunca pasa a scratch un volumen vuelto a grabar, pero uno devuelto
+  sigue PRIVATE si se grabo poco antes de volver (menos de 13 horas con z/OS
+  en UTC+1, menos de 19 en UTC-5).  El log lo dice con cada uno (`the job
+  that sent it does not give the time in UTC`).  Es la red de seguridad: el
+  aviso de `ETAPUX20` no lleva hora y no cambia.
+- **El cambio de hora.**  Si RMM no tiene activada su hora comun (`Common
+  Time` en `RMM LISTCONTROL CNTL`), da las horas de antes del cambio con una
+  de diferencia.  No lanzar los dos trabajos en la hora siguiente al cambio
+  de otono.
+- **Varios z/OS en un servidor** (4.2.1) pueden estar en zonas distintas,
+  salvo los que comparten el control data set de RMM sin la hora comun: esos,
+  con la misma hora local.
+- **Un z/OS con el reloj TOD en hora local** da como UTC su hora local.  Lo
+  suyo es poner el TOD en UTC.  Si no se puede, en los dos trabajos, el
+  `BUILD` de `SCRVOLS` sin el 40, y la hora se toma como la de un trabajo
+  anterior, con las mismas lineas en el log:
+  `BUILD=(9,6,X,240,10,X,250,6,X,156,8,X,250,6,80:X)`.
+- La zona del servidor solo cuenta para las horas del log y las que se
+  guardan sin `Z` (4.3): las del repaso de imagenes y las que quedan de la
+  0.1.1 o anteriores.  Mientras queden de estas, no cambiarla.
 
 ### 6.4 Unidades stand-alone
 
@@ -1182,9 +1287,9 @@ juego), TAPEVOL inactiva si no se usa, o volumenes gestionados por RMM.
 **Los trabajos nombran siempre el esoterico de ETAPE en `UNIT=`**, tambien
 al leer un fichero catalogado.  Quien elige la unidad es z/OS: sin
 `UNIT=`, de un fichero catalogado toma solo el tipo (3490, 3590...) y vale
-cualquier unidad en linea de ese tipo, tambien las que no son de ETAPE (en
-el laboratorio, otras 3490 del sistema, 0580-0584: el montaje se queda
-esperando a un operador, `IEF233A`).  Pasa igual con unidades reales sin
+cualquier unidad en linea de ese tipo, tambien las que no son de ETAPE (por
+ejemplo, otras 3490 del sistema: el montaje se queda esperando a un
+operador, `IEF233A`).  Pasa igual con unidades reales sin
 libreria; las de una libreria SMS (MTL) no tienen el problema, porque z/OS
 solo lleva un volumen de libreria a las unidades de su libreria.  Un
 esoterico nuevo de ETAPE tambien va a la ACS de STORCLAS (que lo deje sin
@@ -1199,7 +1304,8 @@ Gestion, con la API (`tools/etape_standalone.py`, o la web):
 python tools/etape_standalone.py add LIBSA SA0000 100        crea 100 volumenes scratch
 python tools/etape_standalone.py scratch LIBSA SA0005        devuelve uno escrito a scratch
 python tools/etape_standalone.py list LIBSA                  estado de todos
-python tools/etape_standalone.py replace LIBSA SA0005        sustituye uno DIRTY (se pierde lo escrito)
+python tools/etape_standalone.py replace LIBSA SA0005        sustituye uno DIRTY (se pierde todo lo que tenia)
+python tools/etape_standalone.py rollback LIBSA SA0005       ensena que quedaria al volver uno atras (6.5)
 ```
 
 La herramienta toma la clave de `--token-file`, o la del estado de la
@@ -1295,10 +1401,18 @@ resumen (`digest`) que nombra ese estado y lo que se puede hacer
 
 | Estado | Que paso | Que hacer |
 |---|---|---|
-| `DIRTY` | Una escritura cortada (la sesion se perdio entre dos FSYN). | **Sustituir**: stand-alone, el operador (web o `replace`); de RMM, el flujo de RMM cuando RMM lo libera.  Lo escrito se pierde. |
-| `RECOVERY` | Un fallo que pudo cambiar la imagen o el diario (un disco lleno al escribir, un error al confirmar). | **Liberar** (`release`) si la imagen sigue siendo la ultima confirmada; si no, sustituir (stand-alone). |
-| `REJECTED` | El diario no se puede leer: una linea danada. | Danada solo la ultima linea: **liberar**; antes: sustituir (stand-alone). |
-| `MOUNTED`, `CLEAN` | La imagen no se pudo comprobar contra la ultima confirmada al acabar la sesion o al arrancar: no se pudo leer (un error pasajero: sin ficheros, un fichero ocupado), falta o no coincide. | **Liberar**: la lee entera y, si es la ultima confirmada, la devuelve tal cual (o el siguiente arranque). |
+| `DIRTY` | Una escritura cortada (la sesion se perdio entre dos FSYN). | **Volver al ultimo fichero confirmado** (web o `rollback`), si el trabajo que escribia ya acabo: quedan los ficheros anteriores.  Si el servidor dice que no se puede, o no se quiere lo que vuelve, **sustituir**: stand-alone, el operador (web o `replace`); de RMM, el flujo de RMM cuando RMM lo libera; se pierde todo lo que tenia el volumen. |
+| `RECOVERY` | Un fallo que pudo cambiar la imagen o el diario (un disco lleno al escribir, un error al confirmar). | **Liberar** (`release`) si la imagen sigue siendo la ultima confirmada; con escrituras cortadas detras de ella, volver al ultimo fichero confirmado; si no, sustituir (en una libreria de RMM, por orden del operador, abajo). |
+| `REJECTED` | El diario no se puede leer: una linea danada. | Danada solo la ultima linea: **liberar**; antes: sustituir (en una libreria de RMM, por orden del operador, abajo). |
+| `MOUNTED`, `CLEAN` | La imagen no se pudo comprobar contra la ultima confirmada al acabar la sesion o al arrancar: no se pudo leer (un error pasajero: sin ficheros, un fichero ocupado), falta o no coincide. | **Liberar**: la lee entera y, si es la ultima confirmada, la devuelve tal cual (o el siguiente arranque).  Si no lo es, ninguna orden lo sustituye: reponer su imagen buena desde una copia, con el servidor parado; sin ella, sigue retenido. |
+
+**Que hacer primero, para no perder datos.**  Volver al ultimo fichero
+confirmado (o liberar, si no hubo escrituras cortadas): conserva todo lo que
+el volumen tenia confirmado y solo descarta la escritura que se corto.
+Sustituir, solo cuando nada de lo que tiene hace falta: sus ficheros se
+pierden para z/OS.  En una libreria de RMM, si no se sabe todavia, poner un
+`HOLD` (`RMM CHANGEVOLUME VOLSER HOLD`): el volumen espera, y ni RMM lo caduca
+ni el servidor lo sustituye.
 
 Un error pasajero al **leer** (sin ficheros abiertos,
 un programa de copias o un antivirus con la imagen, un `EIO` de una
@@ -1314,19 +1428,295 @@ cualquier libreria, tambien de RMM; o `POST
 permiso de sustituir): el servidor lee la imagen entera y, si es
 exactamente la ultima confirmada, le da un diario nuevo `CLEAN`; no se
 pierde nada.  El diario viejo y los restos quedan en
-`quarantine/AAAAMMDD-HHMMSS-VOLSER-release/` y la liberacion en
+`quarantine/AAAAMMDD-HHMMSSZ-VOLSER-release/` y la liberacion en
 `etape-state/.etape-released.jsonl` y en el diario de administracion.  Si
 despues de esa confirmacion hubo escrituras que se cortaron (un `RECOVERY`
 que viene de un `DIRTY`), la liberacion las descarta y hay que decirlo
 (`--discard-uncommitted`, `"discard_uncommitted": true`) **cuando el
 trabajo que escribia ya ha acabado**: como en una unidad real, quedan los
 ficheros anteriores y el trabajo que escribia fallo.  Si la imagen no es
-la ultima confirmada (una cola de bytes, otro contenido), no se libera:
-se sustituye.
+la ultima confirmada, no se libera: con una cola de escrituras cortadas
+vuelve al ultimo fichero confirmado; con otro contenido, un `RECOVERY` o un
+`REJECTED` se sustituye, y a un `MOUNTED` o un `CLEAN` se le repone su imagen
+buena desde una copia (la tabla).  Lo que queda por hacer en RMM lo dice la
+respuesta, como tras una vuelta atras (mas abajo, punto 4).
+
+Si el trabajo cortado estaba **escribiendo encima de ficheros del
+volumen** (lo normal en un scratch reutilizado: desde el fichero 1),
+liberarlo los devuelve, y pueden ser de un uso anterior, ya caducado, que
+RMM y el catalogo quiza ya no tengan.  El servidor lo rechaza, dice cuales
+son y solo los devuelve si un operador lo acepta de forma expresa, con el
+numero del primero y su nombre (`--overwritten-returns K --operator NOMBRE`;
+en la API, `"overwritten_returns": K`; en la web, una casilla).  Si no se
+quieren, se sustituye el volumen: en una stand-alone, en el acto (web, en
+ese mismo aviso, o `replace`); en una de RMM, con la orden de mas abajo,
+cuando RMM lo libera.
+
+Si no se sabe donde empezo la escritura (un volumen cortado con la 0.1.1,
+un disco lleno que no dejo anotarlo), se toma el peor caso, el fichero 1.
+La ultima linea danada de un diario `REJECTED` pudo ser la de una escritura
+asi: cuando pudo serlo, se pide lo mismo.  Lo aceptado queda en
+`.etape-released.jsonl`; despues, revisar RMM y el catalogo como tras una
+vuelta atras (mas abajo, puntos 1, 3, 4 y 5).
+
+**Volver al ultimo fichero confirmado** (web, o `python
+tools/etape_standalone.py rollback LIB VOLSER`, de cualquier libreria,
+tambien de RMM; `GET` y `POST
+/api/v1/libraries/LIB/volumes/VOLSER/rollback`, con el permiso de
+sustituir).  El volumen queda exactamente como en su ultima confirmacion
+(el ultimo FSYN que z/OS recibio bien) y vuelve a servicio; lo escrito
+despues se pierde.  Nunca ocurre solo: lo pide el operador, y solo
+**cuando el trabajo que escribia ya ha acabado**, porque el servidor no
+puede saberlo y a un trabajo que siguiera vivo le ocultaria una escritura
+perdida.  Son dos pasos:
+
+```
+python tools/etape_standalone.py rollback LIB VOLSER
+python tools/etape_standalone.py rollback LIB VOLSER --writer-ended --operator ANA
+```
+
+El primero solo lee (la imagen entera: en una cinta grande tarda) y dice
+que ficheros quedan, que se pierde (que fichero y cuantos bloques se
+escribieron despues de la ultima confirmacion) y que habra que hacer en
+RMM.  El segundo lo hace y queda anotado, con el nombre del operador, en
+`etape-state/.etape-rolledback.jsonl` y en el diario de administracion
+(con usuarios, 7, el nombre anotado es el de la clave con la que entra la
+herramienta, no el de `--operator`).  La imagen cortada se guarda entera en
+`quarantine/AAAAMMDD-HHMMSSZ-VOLSER-rollback/` antes de cambiar nada; es
+para mirarla, ninguna orden la devuelve.  Si el servidor cae a mitad, el
+volumen sigue retenido o ya ha vuelto: se pide otra vez y acaba.  Hace
+falta sitio en disco para una copia de lo confirmado.
+
+El servidor lo rechaza, y no cambia nada, cuando lo que volveria no es
+seguro:
+
+- No hay nada confirmado con datos (un scratch nuevo cortado en su primer
+  fichero): se sustituye.
+- La imagen no empieza por la confirmada: se sustituye.
+- Hay mas datos que los del diario, pero el diario no dice que se cortara
+  una escritura: es un `etape-state` mas viejo que las imagenes (una copia
+  de seguridad mezclada).  Hay que reponer el que va con ellas.
+- RMM ya lo ha dado por perdido y su sustitucion esta en marcha, o la
+  libreria ya lo tiene como scratch: sus ficheros han caducado y el
+  siguiente montaje scratch escribiria encima.
+- Su sustitucion esta pedida (mas abajo): antes, cancelar esa orden.
+
+Si el trabajo cortado estaba **escribiendo encima de ficheros del
+volumen**, esos ficheros y los que les seguian vuelven.  El servidor los
+enumera y pide aceptarlos (`--overwritten-returns K`, el primero de ellos).
+Desde el fichero 1 vuelven todos, y pueden ser de un uso anterior del
+volumen, ya caducado: aceptarlo solo si son los que se quieren.  Si no se
+sabe donde empezo la escritura, se toma el peor caso, el fichero 1.
+
+- **Al ampliar un fichero** (`DISP=MOD`) vuelve como estaba antes del
+  trabajo, y con el los que le seguian.  Es el mismo fichero: **no se borra
+  de RMM ni del catalogo** (nada de `DELETEDATASET`, punto 1).  Comprobar
+  que lo tienen, cerrar el volumen si consta abierto (punto 3) y repetir la
+  ampliacion.  Si algo de lo anadido llego a confirmarse, el fichero queda
+  con ello e INCOMPLETO (punto 2), y tampoco se borra.
+- **Al reescribir la cinta desde el principio** casi nunca llega a tiempo:
+  el OPEN de z/OS confirma las etiquetas nuevas, y desde ahi los ficheros
+  viejos no existen, como en una cinta real.
+- Si el fichero 1 vuelve con otro nombre que el que RMM tiene anotado,
+  arreglar RMM (punto 5) antes de que el volumen vuelva a scratch: RMM lo
+  rechazaria al montarlo (`EDG4026I`).
+
+Despues, en z/OS, revisar que creen RMM y el catalogo del volumen
+(`RMM LISTVOLUME VOLSER ALL`; las autorizaciones son las de *DFSMSrmm
+Managing and Using Removable Media*):
+
+1. **El fichero que se corto.**  Lo normal es repetir el trabajo que lo
+   escribia.  Si no se va a repetir, el catalogo puede seguir apuntando a
+   el (`DISP=(NEW,CATLG)` cataloga tambien cuando el paso acaba mal) y RMM
+   tenerlo anotado: `RMM DELETEDATASET 'dsn' VOLUME(VOLSER) FILESEQ(n)
+   FORCE` lo quita de los dos.  **Cuidado: quita tambien todos los
+   ficheros posteriores del volumen.**  Si el trabajo se repite sobre la
+   **misma cinta** y RMM lo rechaza con `EDG4051I` (S413-08:
+   `MASTEROVERWRITE(ADD)` no deja reescribir un fichero que RMM tiene
+   anotado), ese mismo `DELETEDATASET` lo permite: el fichero vuelve a ser
+   nuevo para RMM.
+2. **Un ultimo fichero incompleto** (la orden lo dice: la confirmacion
+   llego a mitad de el).  No tiene etiquetas de fin: leerlo entero acaba en
+   error.  Hay que volver a escribirlo.  Si el trabajo lo estaba ampliando,
+   dentro esta lo que tenia antes: no borrarlo de RMM ni del catalogo.
+3. **El volumen abierto en RMM.**  RMM no libera un volumen que le consta
+   abierto (`EDG2404W`).  Si ya no lo usa nadie: `RMM CHANGEVOLUME VOLSER
+   CLOSE`.
+4. **Lo que el servidor dejo en RMM.**  La respuesta da los mandatos
+   exactos, los que hagan falta y en su orden, y que mirar antes (la web los
+   deja listos para copiar).  ETAPE no los manda: que hacer al liberar un
+   volumen es politica de RMM.
+   - **Si RMM ya lo esta liberando** (*pending release* en `RMM LISTVOLUME
+     VOLSER`), el siguiente proceso de expiracion lo pasa a scratch y lo que
+     tiene se pierde.  Recuperarlo antes, en este orden: `RMM CHANGEVOLUME
+     VOLSER REPLACE(NO)`, si iba a sustituirse; `... RETPD(n)`, con n los
+     dias que aun debe guardarse (o `EXPDT(aaaa/ddd)`); y solo entonces
+     `... HOLD`, que RMM rechaza antes de eso.  `REPLACE(NO)` solo no lo
+     conserva, y no cambia la accion que tiene al liberar: despues, tambien
+     el mandato que sigue.  El servidor pudo listarlo hace media hora: si la
+     respuesta dice que se mire antes, mirarlo.
+   - `... RELEASEACTION(SCRATCH)`, si lo habia marcado para sustituir.  El
+     servidor no sabe que accion tenia el volumen: toma `SCRATCH`; si era
+     otra (`RETURN`), dar esa.  Darlo antes de repetir el trabajo: hasta
+     entonces RMM, en modo `PROTECT`, no deja escribir en el volumen
+     (`EDG4059I`, y el trabajo acaba con `S413-08`).
+   - `... ERROR(WRITE(n)) FORCE`, que quita el error de escritura que anoto.
+     Sin el, el siguiente EXPROC lo marcaria otra vez para sustituir
+     (`REPLACE(PERM(1))`, lo que hace RMM sin una politica propia).
+   - **Un EXPROC que paso mientras estaba retenido** pudo ponerle ya, por ese
+     error, `REPLACE` como accion al liberar, y el servidor puede no saberlo: no
+     lista otra vez un volumen que guarda con su `HOLD`.  La respuesta lo avisa.
+     Despues de quitar el error, mirarlo con `RMM LISTVOLUME VOLSER`; si dice
+     `Replace = Y` en `Action on release`: `RMM CHANGEVOLUME VOLSER
+     RELEASEACTION(SCRATCH)`.  Con esa accion, RMM no deja que ningun trabajo
+     escriba en el, y al caducar no lo pasa a scratch.
+   - `... HOLD`, si lo quito una marca del servidor (la de una version anterior,
+     que se lo quitaba a un `DIRTY`), o si han vuelto
+     ficheros y RMM no lo tiene: darlo enseguida.  Con `rmm_agent` encendido, el
+     que quito su marca lo pone tambien el servidor, en unos minutos; si un
+     trabajo tiene el volumen montado, cuando acabe.
+   - **Un `HOLD` que sigue puesto.**  El servidor quita el que puso cuando el
+     volumen ha vuelto a servicio.  Lo deja, y lo dice en la respuesta y en su
+     log, si no le consta haberlo puesto (cayo justo entonces), si RMM ha
+     cambiado el volumen despues, o si RMM lo tenia como scratch y han vuelto
+     ficheros suyos: sin ese `HOLD`, RMM lo entregaria, antes o despues,
+     y se escribiria encima.  Cuando ya no haga falta: `... NOHOLD`.  En el
+     ultimo caso, si no hace falta ningun fichero del volumen, tambien `...
+     RELEASEACTION(SCRATCH)` y `RMM DELETEVOLUME VOLSER RELEASE`; si un trabajo ha
+     escrito otro despues, no: `RELEASE` suelta el volumen entero, y con `NOHOLD`
+     basta para que RMM lo guarde hasta su fecha.
+   - **Vuelven ficheros y RMM tiene el volumen como scratch.**  RMM lo entrega y
+     se escribe encima.  La respuesta lo avisa si es asi o si el servidor no lo
+     sabe (`rmm_agent` apagado, sin listar desde que arranco o desde el corte, o RMM
+     rechazo su `HOLD`): mirarlo enseguida con `RMM LISTVOLUME VOLSER` y, si es
+     scratch, `RMM CHANGEVOLUME VOLSER STATUS(USER) HOLD`.  Con `rmm_agent`
+     encendido, el servidor lo mira otra vez y lo hace el, normalmente en un
+     minuto.
+   - **No vuelve ninguno, y RMM tenia el volumen como scratch.**  Si RMM no
+     tiene ningun data set en el, el servidor se lo devuelve en unos minutos
+     (`NOHOLD` y `DELETEVOLUME RELEASE`).  Una cinta scratch ya usada conserva en
+     `RMM LISTVOLUME` los data sets de su ultimo uso: a esa solo le quita el
+     `HOLD`, y sigue en `USER` hasta la fecha que RMM tiene para ella.  Para no
+     esperar: `RMM DELETEVOLUME VOLSER RELEASE`.  Si
+     mientras estuvo retenido paso un proceso de expiracion, RMM pudo marcarlo
+     para sustituir, por el error de escritura que el servidor anoto; entonces no
+     pasa a scratch.  Mirarlo a los pocos minutos: si esta *pending release* con
+     `REPLACE` como accion pendiente, `RMM CHANGEVOLUME VOLSER REPLACE(NO)`, que
+     RMM no admite antes.
+5. **Los ficheros que vuelven** (`--overwritten-returns`).  Al escribir
+   encima de un fichero, RMM lo descataloga con todos los posteriores del
+   volumen (`UNCATALOG(Y)`, lo que toma por defecto en modo PROTECT).
+   Volver a definirlos en RMM y en el catalogo los que hagan falta.  Si son
+   de un uso anterior de la cinta, RMM tiene anotado en su lugar el fichero
+   del trabajo cortado, y hasta arreglarlo tampoco deja leerlos (S413-08:
+   `EDG4029I` el primero, `EDG4038I` los que siguen).  En este orden: `RMM
+   DELETEDATASET 'dsn' VOLUME(VOLSER) FILESEQ(1) FORCE`, con el nombre del
+   cortado, y por cada fichero, desde el primero, `RMM ADDDATASET 'dsn'
+   VOLUME(VOLSER) FILESEQ(n) FORCE`, con el nombre completo: el servidor solo
+   ve los 17 ultimos caracteres, los de la etiqueta.
+6. **Un conjunto de varios volumenes** queda incompleto: la orden es de un
+   solo volumen.
 
 **Sustituir** (stand-alone; web o `replace`, que tambien toma un
-`RECOVERY` o un diario rechazado): queda una imagen nueva y lo que tenia
-va a la cuarentena (se pierde para z/OS).
+`RECOVERY` o un diario rechazado): queda una imagen nueva, y la vieja, con
+su diario, va a `quarantine/AAAAMMDD-HHMMSSZ-VOLSER/`.  Para z/OS se
+pierde; el fichero se guarda alli `quarantine_days` o, sin ese limite,
+hasta que se borra a mano (6.3).  Si falla (otro programa tiene abierta la
+imagen, el disco lleno), la respuesta lo dice y la orden queda dada: el
+servidor lo reintenta cada minuto.
+
+**En una libreria de RMM** el volumen se sustituye cuando RMM lo libera:
+queda una imagen nueva y la vieja va a la cuarentena, igual que arriba.  Lo
+hace el flujo de RMM (`rmm_agent`): un `DIRTY`, el solo; un `RECOVERY` o un
+`REJECTED`, solo si el operador lo pide (web, **Sustituir con RMM**, o la
+herramienta; `POST /api/v1/libraries/LIB/volumes/VOLSER/replace` con
+`{"digest": ...}` y, para cancelar, ademas `"cancel": true`):
+
+```
+python tools/etape_standalone.py replace LIB VOLSER
+python tools/etape_standalone.py replace LIB VOLSER --operator ANA
+python tools/etape_standalone.py replace LIB VOLSER --cancel --operator ANA
+```
+
+El primero solo dice como esta.  El segundo lo pide: el flujo pone en RMM
+`RELEASEACTION(REPLACE) NOHOLD` y espera a que RMM lo libere con sus
+reglas; si el volumen es parte de un conjunto, RMM decide por el conjunto.
+Para no esperar, si lo que tiene ya no vale: `RMM DELETEVOLUME VOLSER
+RELEASE`; el servidor lo ve en media hora como mucho
+(`pending_every_seconds`, 4.2), o en un minuto si se repite la orden.  **Si
+RMM no tiene ningun data set en el, no hay espera**: se sustituye en minutos
+y puede no haber tiempo de cancelarla.  (Una cinta scratch ya usada si espera:
+`RMM LISTVOLUME` conserva los data sets de su ultimo uso.)  (Un `DIRTY` si espera, si un operador
+recupero antes ficheros suyos que RMM no conoce: abajo, `RETURNED`.)  La orden
+queda, con el nombre del operador, en `etape-state/.etape-replace-orders.jsonl`.
+
+El tercero la cancela mientras RMM no lo haya liberado: el volumen sigue
+retenido, y la respuesta da los mandatos que dejan RMM como estaba (arriba,
+punto 4: darlos cuanto antes, porque RMM puede estar liberandolo ya).
+Mientras hay una orden, el volumen no se libera ni vuelve atras.
+
+**Un `HOLD` de la instalacion.**  Dice que lo que tiene el volumen no debe
+caducar, y el servidor no lo quita nunca: con uno puesto, el volumen no se
+marca ni se sustituye.  De un `RECOVERY` o un `REJECTED` se rechaza la orden;
+un `DIRTY`, que el flujo sustituye solo, espera (`waiting`: `HOLD`).
+
+- *Si lo que tiene puede caducar*, quitarlo: `RMM CHANGEVOLUME VOLSER
+  NOHOLD`.  La orden de un `RECOVERY` o un `REJECTED` se pide otra vez al
+  minuto.  Un `DIRTY` sigue solo: el servidor lo ve en media hora como mucho
+  (`pending_every_seconds`, 4.2), tambien si se quito con el servidor parado.
+  Para no esperar, `replace LIB VOLSER --operator`: contesta que no hace falta
+  una orden, y mira el volumen cada minuto durante un cuarto de hora.  Antes de
+  marcarlo le pone un `HOLD` suyo, que quita la marca.
+- *Si no*, dejarlo.  El volumen sigue retenido, sin tomar ninguna unidad;
+  para usar otra vez lo que tiene, volver al ultimo fichero confirmado: el
+  `HOLD` se queda como estaba.
+
+El servidor solo toma por suyo el `HOLD` que tiene anotado.  Si cae, o pasa el
+servicio al otro nodo, entre ponerlo en RMM y anotarlo, o si ETAPESRV acaba
+con la marca mandada y sin contestar, el volumen espera como con uno de la
+instalacion: si nadie puso ninguno, quitarlo igual, y sigue.
+
+Con `rmm_agent` apagado el servidor no ve lo que pasa en RMM.  Antes de
+encenderlo otra vez, mirar los `HOLD` puestos mientras tanto en volumenes que
+han vuelto a servicio: si el servidor habia puesto ahi uno suyo antes, toma
+por suyo el de ahora y lo quita.
+
+Las versiones anteriores si se lo quitaban a un `DIRTY`, al marcarlo: a uno
+que ya estaba marcado (`step`: `mark`) al poner esta version, RMM puede
+liberarlo.  Para conservarlo, volver al ultimo fichero confirmado y dar los
+mandatos de la respuesta, que incluyen ese `HOLD`.
+
+Si no avanza, la web y `GET /api/v1/retained` (`replacement`) dicen en que
+paso esta (`step`) y el ultimo error de RMM (`error`):
+
+- *Abierto en RMM* (`waiting`: `OPEN`): cerrarlo (arriba, punto 3).
+- *Con un `HOLD` que no es del servidor*, o que no sabe si lo es porque RMM ha
+  cambiado el volumen despues (`waiting`: `HOLD`, tambien antes de pedirla y
+  en un `DIRTY`): quitarlo, si lo que tiene puede caducar (arriba).
+- *Marcado, y alguien ha cambiado despues su accion al liberar en RMM*: el
+  servidor lo marca otra vez solo, y su log lo dice.  Para no sustituirlo,
+  cancelar la orden.
+- *RMM no lo conoce* (`LISTVOLUME RC 12 reason 18`): darlo de alta como los
+  demas (6.1).
+- *Con ficheros que un operador recupero antes y que RMM no conoce* (`waiting`:
+  `RETURNED`, un `DIRTY`): el servidor no lo sustituye solo; tampoco mientras
+  siga puesto el `HOLD` que los guarda.  Volver atras otra
+  vez o, si no hacen falta, `RMM CHANGEVOLUME VOLSER NOHOLD` (si tiene un
+  `HOLD`), `RMM CHANGEVOLUME VOLSER RELEASEACTION(REPLACE)` y `RMM DELETEVOLUME
+  VOLSER RELEASE`; el servidor lo ve en media hora como mucho y lo sustituye.
+- *Con una vuelta atras que no acabo* (`waiting`: `ROLLBACK`, un `DIRTY`):
+  pedirla otra vez.  Mientras tanto el servidor no lo sustituye, durante un dia
+  desde que se pidio.
+- *`rmm_agent` apagado* (`agent`: `false`): encenderlo (4.2).
+
+Antes de volver a una version anterior del servidor, cancelar las ordenes
+abiertas, dar esos mandatos y esperar a que el paso (`step`) de cada volumen
+cuya orden se cancelo sea `hold` (`observed`, si tiene un `HOLD` de la
+instalacion) antes de parar el servidor: la version anterior no lee las
+ordenes, y el volumen se quedaria marcado en RMM y sin su `HOLD`.  Y un
+`DIRTY` que espera por un `HOLD` de la instalacion, volver antes a su ultimo
+fichero confirmado, o dejar `rmm_agent` apagado: la version anterior se lo
+quita.
 
 **En la web** (Retenidos), cada volumen con su estado, el motivo y que
 hacer, en palabras: los da `GET /api/v1/retained`, que ademas del diario
@@ -1339,14 +1729,22 @@ tenia montado),
 pudo comprobar contra la ultima confirmada, porque falta, no se pudo leer
 o no coincide; un `MOUNTED` es el de un servidor que paro con la cinta
 montada) u
-`OTHER`.  Los botones, con el permiso de sustituir: **Liberar**, cuando
+`OTHER`.  Los botones, con el permiso de sustituir: **Volver atras**,
+cuando el servidor lo ofrece (`rollback` en su `ledger`: hubo escrituras
+cortadas; ensena lo que se pierde, pide marcar que el trabajo que escribia
+ya acabo, aceptar los ficheros que vuelven, si los hay, y escribir el
+VOLSER); **Liberar**, cuando
 el servidor lo propone (`action` `release`; si hay escrituras sin
 confirmar, la web pide marcar que el trabajo que escribia ya acabo, que
-es `discard_uncommitted`), y **Sustituir**, en una libreria stand-alone
-cuando el servidor lo propone (`replace`; hay que escribir el VOLSER).
-Un volumen de una libreria de RMM que hay que sustituir lo sustituye el
-flujo de RMM cuando RMM lo libera.  Un enlace abre la auditoria de ese
-volumen.
+es `discard_uncommitted`, y, si volverian ficheros que ese trabajo pisaba,
+los ensena y pide aceptarlo o sustituir el volumen);
+**Sustituir**, en una libreria stand-alone, un `DIRTY`, un `RECOVERY` o un
+`REJECTED` (hay que escribir el VOLSER), y, en una de RMM, **Sustituir con
+RMM** (un `RECOVERY` o un `REJECTED`; hay que escribir el VOLSER) y
+**Cancelar la orden**, mientras se pueda.  Los mandatos de RMM que quedan
+por dar tras una de estas ordenes se muestran al acabar, para copiarlos, con
+lo que hay que mirar antes.
+Un enlace abre la auditoria de ese volumen.
 
 **Comprobar la imagen** (la lista de volumenes de una libreria, con el
 permiso `volume.verify`; `POST /api/v1/libraries/LIB/volumes/VOLSER/verify`):
@@ -1417,6 +1815,13 @@ de hasta 4 TB vale tambien con compresion.
 - La web va ya construida (`web/dist`) y la sirve el propio servidor: no
   hace falta Node.js ni otro servidor web.  Solo quien la cambia la vuelve
   a construir (`npm ci && npm run build` en `web/`).
+- El servidor sirve la web siempre entera: la tiene en memoria y toma una
+  nueva, sin reiniciar, cuando estan todos los ficheros que nombra
+  `web/dist/etape-web.json` (nombre, tamano y SHA-256); mientras se copia o
+  se construye sigue con la anterior.  Al arrancar con una copia incompleta
+  responde 404 "The web is not complete" y el log del servidor dice que
+  ficheros faltan o no son los suyos: volver a copiar `web/dist` entera.
+  Las cintas y la API no dependen de ello.
 - Desde otra maquina: un tunel SSH o la API en la red con TLS
   (`INSTALL.md`, 5.1; 7.4).
 - `GET /api/v1/status` dice, ademas del estado de las librerias, las
@@ -1504,7 +1909,7 @@ lo que el rol no permite se rechaza (403) y queda en el diario.
 | Rol | Puede |
 |---|---|
 | `consulta` (Consulta, en la web) | Ver todo lo que no es auditoria ni diario de cambios |
-| `operador` (Operador) | Ver, leer la auditoria, devolver volumenes a scratch (stand-alone), aprobar sustituciones, liberar y sustituir volumenes retenidos y comprobar una imagen |
+| `operador` (Operador) | Ver, leer la auditoria, devolver volumenes a scratch (stand-alone), aprobar sustituciones, volver atras, liberar y sustituir volumenes retenidos (6.5) y comprobar una imagen |
 | `admin-librerias` (Administrador de librerias) | Ver, auditoria y diario, anadir volumenes, crear, modificar y eliminar librerias y comprobar una imagen |
 | `admin-seguridad` (Administrador de seguridad) | Ver, diario, gestionar usuarios y servidores registrados (no toca ninguna cinta: para trabajar con cintas, otro usuario con `operador` y `admin-librerias`) |
 | `auditor` (Auditor) | Ver, auditoria y diario de cambios y comprobar una imagen |
@@ -1711,8 +2116,10 @@ En orden:
    unidad queda libre y se reutiliza.  ETAPE termina sola en ~1 minuto
    una E/S que ya no tiene dueno (`ETAP325W ORPHAN I/O ENDED`).
 2. Si la E/S esta retenida esperando al servidor: `F ETAPESRV,FAIL,UNIT=dddd`;
-   el trabajo recibe `IOS000I dddd,...,FEN,...` (ERA 47) en el mismo
-   segundo y termina con su error de E/S.
+   el trabajo recibe en el mismo segundo el error permanente de su tipo de
+   unidad y termina con su error de E/S: `IOS000I dddd,...,FEN,...` en una
+   3480 (ERA 47), `...,EQC` en una 3490E (ERA 2C) y `...,IOE` en una 3590
+   (equipment check).  Si contesta `ETAP321E`, cancelar el trabajo.
 3. Un trabajo con FORCE: su E/S la libera el barrido de ETAPE
    (`ETAP350W REQUESTER GONE - RETAINED I/O FREED`).
 4. Si z/OS muestra `IOS003A dddd,INTERVENTION REQUIRED`, la espera ya es de
@@ -1728,7 +2135,7 @@ unidad que no responde) y ETAPE reconecta esa unidad, vuelve a montar el
 volumen y repite la lectura por su posicion.  Las demas unidades siguen.
 `ETAP310W ... SERVER SESSION LOST - READ WAITING` (cada minuto),
 `ETAP311I ... READ RESUMED` al volver; `ETAP312E ... READ RECOVERY FAILED`
-si no se puede: `F ETAPESRV,FAIL,UNIT=dddd` acaba esa lectura con ERA 47
+si no se puede: `F ETAPESRV,FAIL,UNIT=dddd` acaba esa lectura con error
 (`ETAP313I`), y tambien cada E/S siguiente del volumen hasta que se
 descarga, como un volumen cercado de una 3490E; el trabajo termina solo con
 su error de E/S (o cancelarlo).  La unidad queda cercada para esa
@@ -1739,6 +2146,8 @@ RELEASED AT ITS UNLOAD`, y la unidad vuelve a servir sin ninguna orden.
 ### 9.3 El servidor cae a mitad de una escritura
 
 El trabajo acaba con error (`ETAP226E`) y el volumen queda retenido (6.5); la unidad sigue sirviendo.
+No hacer nada con la unidad: retira sola su conexion perdida cuando el
+trabajo la descarga (`ETAP339I`).  Si sale `ETAP347W`, 9.4.
 Al volver el servidor, los trabajos siguientes montan con normalidad.  Un
 trabajo que espera su montaje mientras tanto se trata como en 2.3
 (cancelarlo o `FAIL,UNIT=`).
@@ -1748,7 +2157,9 @@ trabajo que espera su montaje mientras tanto se trata como en 2.3
 - Parada ordenada con E/S retenidas: `F ETAPESRV,FAIL,UNIT=ALL`, despues
   `DEACTIVATE` y `P`.
 - Si ETAPESRV muere de todos modos (CANCEL, ABEND): `S ETAPESRV` y
-  `F ETAPESRV,ACTIVATE`.  La nueva STC reclama la anterior y libera los
+  `F ETAPESRV,ACTIVATE`, con las salidas OCE como estan (no se recargan
+  antes, ni con ETAPE activo: `INSTALL.md`, 7, "Guardar la biblioteca
+  anterior").  La nueva STC reclama la anterior y libera los
   trabajos que esperaban.  Una unidad que no puede probar queda aislada
   (`ETAP307W`/`ETAP308I`, o `ETAP454W DEAD INSTANCE ABANDONED`): vuelve con
   `F ETAPESRV,RECOVER,UNIT=dddd` (o todas con `RECOVER,UNIT=ALL`) cuando
@@ -1757,13 +2168,35 @@ trabajo que espera su montaje mientras tanto se trata como en 2.3
   fuera de linea: el RECOVER la pone en linea (si el VARY no puede,
   `ETAP602W` y la pone el siguiente ACTIVATE).  `ETAP308I` dice el paso
   segun el estado: con ETAPE activo, RECOVER en linea; con ETAPE
-  inactivo, RECOVER y despues ACTIVATE.
+  inactivo, RECOVER y despues ACTIVATE.  Una unidad aislada no impide
+  recargar las salidas OCE ni el ACTIVATE siguiente: se recupera antes o
+  despues.  (Hasta la 0.1.2 si podia impedirlo, con `ETAP104E` y `ETAP105I`
+  con `S=10`: con esas versiones, recuperarlas todas antes; `INSTALL.md`,
+  7.1, punto 1.)
+- Con `ETAP454W DEAD INSTANCE ABANDONED`, el almacenamiento de la
+  instancia muerta se queda hasta el siguiente IPL, porque una E/S que
+  nadie puede dar por acabada podria usarlo aun: unos 290 KB de CSA y 128
+  MB del comun de 64 bits cada vez.  ETAPE sigue sin el IPL; si se repite,
+  planificar uno y avisar a soporte.
 - La reclamacion deja el gancho de ETAPE en el
   camino de la E/S hasta que la nueva STC instala el suyo: un trabajo que
   aun tiene una unidad y hace E/S en ese momento termina con su error de
   E/S, sin `IOS003A`.  Si el ACTIVATE falla despues de la reclamacion, el
   gancho se queda (2.2): `F ETAPESRV,DEACTIVATE` sin unidades asignadas lo
   quita, o el siguiente ACTIVATE lo sustituye.
+- **Si ese ACTIVATE se rechaza antes de la reclamacion**, deja todo como
+  estaba.  Pasa con un error en ETAPECFG (`ETAP529E`, por ejemplo), con un
+  z/OS o una maquina no admitidos o con las salidas OCE (`ETAP104E`).
+  Responde `ETAP082E` y `ETAP622W` con R=2: el gancho de la STC que murio
+  sigue puesto, y la E/S a una unidad que un trabajo tiene sigue acabando
+  con su error.  (Con un error en `UNITS=` o `DEVICES=` dice solo
+  `ETAP083E`, y tampoco toca nada.)  Corregir la causa y repetir
+  `F ETAPESRV,ACTIVATE`.  Si la causa esta en ETAPECFG, la STC tiene el
+  miembro asignado: `P ETAPESRV` (repite `ETAP622W` y acaba), corregirlo,
+  `S ETAPESRV` y `F ETAPESRV,ACTIVATE`.  Un `F ETAPESRV,DEACTIVATE` no sirve
+  aqui: responde `ETAP622W` con R=2 y no quita nada.  Todo esto, desde la
+  0.1.2: la 0.1.1 y la 0.1.0 dicen `ETAP250E`, y con ellas se hace de otro
+  modo (`INSTALL.md`, 7, "Guardar la biblioteca anterior").
 - Un trabajo que hace E/S en una unidad de ETAPE
   con la STC muerta (o en la ventana de la reclamacion) recibe el error de
   E/S de una unidad de cinta real y termina solo, como con un error
@@ -1780,14 +2213,63 @@ trabajo que espera su montaje mientras tanto se trata como en 2.3
   Por eso, al actualizar (INSTALL.md, seccion 7, "Guardar la biblioteca
   anterior") se guarda la biblioteca de carga anterior hasta que la nueva
   haya hecho un DEACTIVATE normal; y si la STC murio, primero un ciclo con
-  la version que murio (`S`, `ACTIVATE`, `DEACTIVATE`, `P`; o su
-  `F ETAPESRV,DEACTIVATE` sin ACTIVATE, sin unidades asignadas) y despues
-  la nueva.  Mientras tanto ningun trabajo espera: la E/S de una unidad de
+  la version que murio y las salidas como estan (`S`, `ACTIVATE`,
+  `DEACTIVATE`, `P`; o, sin ACTIVATE ni unidades asignadas, su
+  `F ETAPESRV,DEACTIVATE`, si responde `ETAP096I`) y despues la nueva.
+  Mientras tanto ningun trabajo espera: la E/S de una unidad de
   ETAPE asignada acaba con su error de E/S.  Sin la biblioteca anterior la
   unica salida seria un IPL.
 - `ETAP550W UNIT dddd ONLINE BUT READY`: el VARY de ETAPE la dejo
   preparada y sus montajes fallarian; `V dddd,OFFLINE` y el siguiente
   ciclo la pone ONLINE no preparada.
+- `ETAP511W UNIT dddd NOT ONLINE RC= RS=`: z/OS no puso esa unidad en linea
+  (los codigos son los de su servicio IEEVARYD).  Las demas sirven.  El
+  siguiente ACTIVATE lo intenta otra vez: sin trabajos de cinta,
+  `DEACTIVATE` y `ACTIVATE`.  Nunca un VARY ONLINE a mano (9.6).
+- `ETAP347W UNIT dddd NOT RETIRED AFTER ITS UNLOAD` (tras un `ETAP226E`):
+  ETAPE lo vuelve a intentar solo cada pocos segundos.  Sin un `ETAP339I` de
+  esa unidad en los dos minutos siguientes: esa unidad
+  queda fuera de servicio y los trabajos que la reciben fallan (S413-08,
+  `ETAP488I`); las demas siguen.  `V dddd,OFFLINE` ya.  Sin trabajos de
+  cinta: `F ETAPESRV,DEACTIVATE` y `F ETAPESRV,ACTIVATE`, sin `P` ni `S`.
+  Si el DEACTIVATE se rechaza una y otra vez, el ultimo punto de esta lista.
+  `RECOVER,UNIT=` no sirve aqui (`ETAP272E R=6`).
+- `ETAP488I UNIT dddd MOUNT NOT ADMITTED ...`: esa unidad no tomo un montaje
+  y su trabajo falla (S413-08).  Si se repite en la misma unidad:
+  `V dddd,OFFLINE`, para que no la reciba otro trabajo, y como `ETAP347W`.
+- `ETAP538E MOUNT CONTEXT CHANGED - OWNER RETAINED`: una unidad no admite mas
+  montajes.  Cancelar el trabajo que espera en ella, `V dddd,OFFLINE` y, sin
+  trabajos de cinta, el ultimo punto de esta lista.
+- `ETAP272E ... R=6` a un `RECOVER,UNIT=dddd`: la unidad no esta aislada y
+  esta orden no tiene nada que recuperar en ella.  Si la unidad sirve, no
+  hacer nada.  Si no sirve: sin trabajos de cinta, `DEACTIVATE` y `ACTIVATE`
+  en la misma STC; si el DEACTIVATE se rechaza una y otra vez, el ultimo
+  punto de esta lista.
+- `ETAP255W DEACTIVATE REJECTED - A UNIT STILL HAS WORK`: un montaje, una
+  lectura, una escritura o una descarga de alguna unidad no ha acabado; ETAPE
+  sigue activo y sus unidades vuelven a estar en linea.  Esperar un minuto y
+  repetir el DEACTIVATE.  Si sale otra vez sin trabajos de cinta:
+  `F ETAPESRV,FAIL,UNIT=ALL` y otra vez el DEACTIVATE.  Con el servidor
+  parado, tambien lo retiene una lectura que ETAPE aun recupera: acaba al
+  volver el servidor.
+- `ETAP239W DEACTIVATE REJECTED - AUX OR LAYOUT NOT CLEAR`: una E/S de
+  alguna unidad no ha acabado todavia; ETAPE sigue activo y sus unidades
+  vuelven a estar en linea.  Esperar un momento y repetir el DEACTIVATE.
+- `ETAP300W OCE PST RECEIPT ACTIVE` con `ETAP292W` (y `ETAP240W` a un `P`):
+  queda pendiente el final de una E/S.  Repetir el DEACTIVATE.  Si sale
+  tambien `ETAP299W`, antes `F ETAPESRV,RECOVER,READERS`; con `ETAP300W`
+  solo, `RECOVER,READERS` no lo quita (contesta `ETAP731I`): si no se va
+  sin trabajos de cinta en marcha, el ultimo punto de esta lista.
+- `ETAP540W`, `ETAP248E`, `ETAP249E` o `ETAP423E`: el DEACTIVATE se paro a
+  medias y sus unidades siguen fuera de linea.  Repetir
+  `F ETAPESRV,DEACTIVATE` hasta `ETAP011I` (o `ETAP251I`); un ACTIVATE antes
+  no se atiende.  Si no acaba en unos minutos, o con `ETAP298E`, el punto
+  siguiente.
+- Si el DEACTIVATE se rechaza una y otra vez (`ETAP239W`, `ETAP255W`,
+  `ETAP300W`) **sin ningun trabajo de cinta en marcha**: `C ETAPESRV`,
+  `S ETAPESRV` y `F ETAPESRV,ACTIVATE`.  Si el ACTIVATE dice `ETAP454W`,
+  `F ETAPESRV,RECOVER,UNIT=dddd` de la unidad aislada.  No hace falta un
+  IPL.
 
 ### 9.5 Un CANCEL dentro del OPEN, el CLOSE o el EOV (limitacion conocida)
 
@@ -1834,9 +2316,15 @@ sin dueno.  ETAPE sigue sirviendo, pero:
 - `F ETAPESRV,DEACTIVATE` responde `ETAP299W OCE GATE READERS ACTIVE` y
   `ETAP292W` una y otra vez, **sin ningun trabajo de cinta en marcha**;
 - tras una STC muerta, el ACTIVATE de la nueva responde `ETAP297E OWNER
-  RECLAIM RETAINED`; o un ACTIVATE responde `ETAP582E`, siempre;
+  RECLAIM RETAINED`, o `ETAP104E` y `ETAP105I` con `S=10` si las salidas
+  OCE se recargaron antes, y sigue igual al repetirlo (`INSTALL.md`, 7,
+  "Guardar la biblioteca anterior", ultimos puntos); o un ACTIVATE responde
+  `ETAP582E`, siempre, solo o con `ETAP250E ACTIVATE ROLLBACK RETAINED`;
 - `RECOVER,UNIT=dddd` de una unidad aislada responde `ETAP448E` sin que
-  nadie la use.
+  nadie la use.  (Si `RECOVER,READERS` contesta entonces `ETAP731I NO
+  STRANDED READER`, algo de esa unidad no ha acabado: esperar un minuto y
+  repetir `RECOVER,UNIT=dddd`; si `ETAP448E` vuelve, sin trabajos de cinta,
+  `DEACTIVATE`, `ACTIVATE` y `RECOVER,UNIT=dddd`.)
 
 No hace falta un IPL:
 
@@ -1859,13 +2347,34 @@ No hace falta un IPL:
    unidad fue cancelado en su CLOSE y ETAPE soltara lo suyo cuando su
    iniciador acabe (9.5: `$P Inn` y `$S Inn`).
 4. Repetir lo que se rechazaba: el DEACTIVATE, el RECOVER,UNIT= o el
-   ACTIVATE (tras `ETAP297E`, otra vez `F ETAPESRV,ACTIVATE` en la STC
-   nueva: ahora reclama la anterior).
+   ACTIVATE (tras `ETAP297E` o `ETAP104E`, otra vez `F ETAPESRV,ACTIVATE`
+   en la STC nueva: ahora reclama la anterior; tras `ETAP104E`, no probado
+   en z/OS).  Tras un ACTIVATE que dijo `ETAP250E`, antes
+   `F ETAPESRV,DEACTIVATE`, que acaba de deshacerlo (`ETAP251I RETAINED
+   ACTIVATE ROLLBACK RELEASED`), y despues el ACTIVATE (abajo).  Si con
+   `ETAP251I` sale `ETAP622W` con R=1, queda puesto el gancho de la STC que
+   murio antes: ese ACTIVATE lo sustituye (2.2).
    Si `ETAP297E` se repite, esa STC no acaba con `P ETAPESRV` (`ETAP252E`
    con R=4 y `ETAP240W`): `C ETAPESRV` la acaba sin cambiar nada de la
    anterior, y un START nuevo y su ACTIVATE lo intentan otra vez.
-   Si el DEACTIVATE dice ahora `ETAP300W`, queda el final pendiente de
-   una E/S: `C ETAPESRV`, `S ETAPESRV` y `ACTIVATE` (9.4).
+   Si el DEACTIVATE dice `ETAP300W`, ahora o sin nada de esto, queda
+   pendiente el final de una E/S: si sigue asi sin ningun trabajo de cinta
+   en marcha, `C ETAPESRV`, `S ETAPESRV` y `ACTIVATE` (9.4).
+
+**Tras `ETAP250E ACTIVATE ROLLBACK RETAINED`** (un ACTIVATE que fallo, por
+ejemplo con `ETAP582E`, y no se pudo deshacer entero porque un lector
+seguia dentro), todo ACTIVATE responde `ETAP428E ECT ALREADY OWNED` hasta
+que se deshace.  Cuando el lector se ha ido, solo o con
+`RECOVER,READERS`: `F ETAPESRV,DEACTIVATE` (`ETAP251I`) y despues
+`F ETAPESRV,ACTIVATE`.  Si ese DEACTIVATE responde `ETAP252E` con R=4 y
+`ETAP299W`, el lector sigue ahi: punto 2.  Un `ETAP582E` sin `ETAP250E` se
+deshizo entero: basta repetir el ACTIVATE.
+
+Hasta la 0.1.2, ese DEACTIVATE responde `ETAP084W` y no deshace nada: con
+esas versiones, `C ETAPESRV`, `S ETAPESRV` y `ACTIVATE`.  Lo mismo se
+prueba primero cuando una de ellas dejo un sistema que responde `ETAP428E`
+a todo ACTIVATE; solo si la STC nueva sigue respondiendo `ETAP428E`
+necesita ese sistema un IPL.
 
 `ETAP731I NO STRANDED READER`: no habia ninguna cuenta puesta y la orden
 no hizo nada (ni cerro la entrada ni saco unidades de linea).  Un
@@ -1880,8 +2389,10 @@ dueno es siempre el rastro de un error anterior.
 `ETAPE_MESSAGES.md` es el catalogo completo (se genera de los fuentes).  El sufijo: `ETAPnnnI` informacion, `W` aviso, `E` error.
 
 Casi todos los mensajes llevan solo la ruta 11 (tambien `ETAP010I` y
-`ETAP082E`): la consola que deba verlos necesita la ruta 11.  Los que piden
-algo al operador sobre una unidad (por ejemplo `ETAP307W`, `ETAP553E`, `ETAP578E`) llevan ademas la 2.  `ETAP441I` sale en cada
+`ETAP082E`): la consola que deba verlos necesita la ruta 11.  Algunos
+de los que piden algo al operador sobre una unidad (por ejemplo `ETAP307W`,
+`ETAP553E`, `ETAP578E`) llevan ademas la 2; otros, como `ETAP550W` y
+`ETAP746W`, solo la 11.  `ETAP441I` sale en cada
 montaje; `ETAP071I`, `ETAP094I`, `ETAP097I`, `ETAP144I` y `ETAP158I`, solo
 con `DEBUG=YES` (seccion 2).
 
@@ -1918,25 +2429,33 @@ operador, y en ETAPE el operador es ETAPE, que no los reconoce.
 
 Para automatizar la consola, los que piden atencion del operador:
 
-- ACTIVATE rechazado: `ETAP082E`/`ETAP083E`, `ETAP565E` (version de z/OS
+- ACTIVATE rechazado: `ETAP082E`/`ETAP083E`, `ETAP333E` (falta ECSA fija para
+  el nucleo de canal, unos 3,1 MB), `ETAP565E` (version de z/OS
   no admitida), `ETAP716E` (tipo de maquina distinto de 1090 con
   `EMULATOR=YES`, 2.1), `ETAP529E`/`ETAP530E` (ETAPECFG), `ETAP104E`, `ETAP504E`,
-  `ETAP507E` y `ETAP571E` (recargar las salidas OCE: INSTALL.md, 7),
+  `ETAP507E` y `ETAP571E` (recargar las salidas OCE: INSTALL.md, 7; si la
+  STC anterior acabo mal o `ETAP105I` dice `S=10`, antes leer alli "Guardar
+  la biblioteca anterior"),
   `ETAP713E` (otro producto cambio el vector de STARTIO),
   `ETAP444E` (lo
   cambio mientras ETAPE se instalaba; ETAPE no lo toca: repetir el
   ACTIVATE cuando ese producto se haya ido), `ETAP582E` (los
   lectores de STARTIO no salieron: repetir el ACTIVATE; si se repite,
-  `F ETAPESRV,RECOVER,READERS`, 9.7, y avisar a soporte).
+  `F ETAPESRV,RECOVER,READERS`, 9.7, y avisar a soporte), `ETAP250E` (el
+  ACTIVATE rechazado no se pudo deshacer entero: `DEACTIVATE` y despues
+  `ACTIVATE`, 9.7).
 - Servidor: `ETAP013E` (sin conexion: otro ACTIVATE), `ETAP576E` (P y S),
   `ETAP577W` (el cierre de la conexion no acabo), `ETAP310W`/`ETAP312E`
   (lectura esperando o sin recuperar), `ETAP226E` (fallo de la
   conexion en una escritura o en un posicionamiento: cada E/S siguiente
   del volumen acaba con error y la unidad se retira al descargar).
 - Unidades: `ETAP515W`/`ETAP516W` (DEACTIVATE con unidades asignadas),
-  `ETAP307W`/`ETAP454W` (unidades aisladas), `ETAP355E` (lectura cercada:
+  `ETAP307W`/`ETAP454W` (unidades aisladas), `ETAP347W`/`ETAP488I`/`ETAP538E`
+  (una unidad fuera de servicio, 9.4), `ETAP355E` (lectura cercada:
   `FAIL,UNIT=`; con `ETAP226E` no hace falta, la E/S siguiente acaba
-  sola con error), `ETAP550W` (unidad que sigue preparada).
+  sola con error), `ETAP550W` (unidad que sigue preparada), `ETAP746W`
+  (ETAPE acabo una E/S y el final no llega a su trabajo: cancelarlo si no
+  avanza).
 - `ETAP728E UNIT dddd CLOSE BSF NOT CONFIRMED - FILEEND FAILED`: el BSF
   con que el CLOSE de un fichero de salida coloca la cinta acabo con
   error; el CLOSE acaba con error (`ETAP073E` y el ABEND U0326 del
@@ -1952,8 +2471,11 @@ Para automatizar la consola, los que piden atencion del operador:
   la unidad queda libre sin ciclo.  Sin accion.
 - `ETAP622W ETAPE INACTIVE, ITS STARTIO HOOK STAYS R=n` (2.2): el
   gancho de ETAPE sigue en el camino de la E/S sin ninguna instancia
-  activa; R=1 `F ETAPESRV,DEACTIVATE` lo quita (sin unidades asignadas),
-  R=2 el siguiente ACTIVATE reclama la instancia muerta, R=3 no se pudo
+  activa; R=1 (tambien tras un ACTIVATE que fallo y se deshizo) el
+  siguiente ACTIVATE lo sustituye, o `F ETAPESRV,DEACTIVATE` lo quita (sin
+  unidades asignadas),
+  R=2 el siguiente ACTIVATE reclama la instancia muerta (tras un ACTIVATE
+  rechazado, corregir antes la causa: 9.4), R=3 no se pudo
   probar el vector de IBM o una unidad: un ACTIVATE lo sustituye.
 - `ETAP578E`: una peticion acabo con equipment check porque la tabla de
   STARTIO de ETAPE no sirve (una vez por unidad mientras sea la misma
@@ -1965,7 +2487,10 @@ Para automatizar la consola, los que piden atencion del operador:
 - `ETAP599W nnn UNITS IN PH02 - F ETAPESRV,RECOVER,UNIT=ALL` (o, con ETAPE
   inactivo, `RECOVER,UNIT=ALL, ACTIVATE`): con mas de 8 unidades en PH02,
   un resumen en lugar de las tres lineas por unidad (`ETAP307W` y
-  `ETAP308I`); `STATUS` dice cuales.
+  `ETAP308I`).  Con ETAPE activo, `STATUS` nombra las 32 primeras unidades
+  con un problema (`ETAP559I`, `P` de PH02) y `STATUS,UNIT=dddd` responde
+  por una cualquiera (`ETAP307W`); con ETAPE inactivo solo hay el numero.
+  No hace falta la lista: la orden las hace todas.
 - `ETAP594W STARTIO SIOT COPY DIFFERS - ECT COPY USED` (DEACTIVATE o
   STOP): la copia del vector de STARTIO de IBM que guarda la tabla de
   ETAPE no coincide con la del ECT (algo escribio en la memoria comun de
@@ -2035,12 +2560,14 @@ Para automatizar la consola, los que piden atencion del operador:
 
 ## 11. Version del producto
 
-ETAPE se numera 0.MENOR.PARCHE (hoy **0.1.1**, un arreglo de
-la beta publica).  Un cambio del producto es una version nueva: el MENOR sube cuando
-cambia el comportamiento y el PARCHE con un arreglo; 1.0.0 llegara cuando el producto cumpla sus
+ETAPE se numera 0.MENOR.PARCHE (hoy **0.1.3**, arreglos y mejoras
+pequenas de la beta publica).  Un cambio del producto es una version nueva:
+el MENOR sube cuando cambia el comportamiento, y el PARCHE con arreglos o
+mejoras pequenas que no cambian la configuracion, las cintas ni el
+protocolo; 1.0.0 llegara cuando el producto cumpla sus
 criterios de estabilidad.  Una sola
 fuente, el fichero `VERSION`: la STC la dice al
-arrancar (`ETAP001I ETAPE 0.1.1 STARTED`), en el ACTIVATE y el DEACTIVATE
+arrancar (`ETAP001I ETAPE 0.1.3 STARTED`), en el ACTIVATE y el DEACTIVATE
 (`ETAP010I`, `ETAP011I`) y al acabar (`ETAP099I`); el servidor al arrancar
 (`"product"` en su linea de escucha) y la API en `GET /api/v1/status`
 (`product`), que la web muestra en el Resumen.  No es la version del

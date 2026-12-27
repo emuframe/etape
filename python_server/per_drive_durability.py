@@ -307,7 +307,7 @@ def _compute_evidence(path, name, abort=None):
     return dict(name=name, sha256=digest.hexdigest(), size=size, records=count)
 
 
-def committed_prefix(directory, volume, image):
+def committed_prefix(directory, volume, image, abort=None):
     """P21-4 (design 35.3 point 5): whether VOLSER.aws begins with the
     committed image `image` (a ledger's evidence): its first `size` bytes
     hash to `sha256`.  An append the server did not live to commit leaves
@@ -316,7 +316,8 @@ def committed_prefix(directory, volume, image):
     server did not live to commit replaced the final tape mark first; its
     first record carries that tape mark's previous length, so the committed
     image is rebuilt from it: 'ok' with 'final_tapemark_replaced' and the
-    tail counted from that tape mark.  Reads only; never repairs."""
+    tail counted from that tape mark.  Reads only; never repairs.  abort:
+    as in _compute_evidence (EvidenceAborted, the file closed)."""
     validate_volume(volume)
     path = Path(directory) / (volume + '.aws')
     if image['name'] != path.name:
@@ -331,6 +332,8 @@ def committed_prefix(directory, volume, image):
     digest, left = hashlib.sha256(), head
     with path.open('rb') as stream:
         while left:
+            if abort is not None and abort():
+                raise EvidenceAborted(path.name)
             chunk = stream.read(min(left, 1024 * 1024))
             if not chunk:
                 break
@@ -370,7 +373,8 @@ def torn_fragment(fragment):
     """D131 (#405): bytes after a ledger's last newline that are the start
     of an append a crash cut before its fsync returned (so never answered):
     a beginning of a record's bytes, or zeros (blocks a file system had not
-    written yet), shorter than a line.  Anything else is damage."""
+    written yet), shorter than a line.  Anything else is damage, and so is
+    what may have been the DIRTY of a cut write (Ledger._never_ended)."""
     if not fragment or len(fragment) >= MAX_LINE:
         return False
     if not fragment.strip(b'\x00'):
@@ -465,7 +469,8 @@ class Ledger:
         """Every record of `data` in order, each verified (its envelope,
         checksum and transition), into latest, digest and records; the
         first that does not verify stops it and is described in damage
-        ({line, offset, reason, last: it is the file's last line}).  A torn
+        ({line, offset, reason, last: it is the file's last line, length:
+        the bytes from it to the end of the file}).  A torn
         last append (torn_fragment) is no damage: torn says where it is.
         Before D131 the reader stopped the same way at the first bad line
         and a torn one was a rejection too."""
@@ -475,12 +480,13 @@ class Ledger:
             newline = data.find(b'\n', offset, offset + MAX_LINE)
             if newline < 0:
                 fragment = data[offset:]
-                if torn_fragment(fragment):
+                if torn_fragment(fragment) and self._never_ended(fragment):
                     self.torn = (offset, len(fragment))
                     return
                 self.damage = {'line': line_number, 'offset': offset,
                                'reason': 'Incomplete or oversized ledger record',
-                               'last': data.find(b'\n', offset) < 0}
+                               'last': data.find(b'\n', offset) < 0,
+                               'length': len(data) - offset}
                 return
             line = data[offset:newline + 1]
             try:
@@ -493,11 +499,44 @@ class Ledger:
                 self._validate(record)
             except (ValueError, TypeError, KeyError) as exc:
                 self.damage = {'line': line_number, 'offset': offset, 'reason': str(exc),
-                               'last': newline + 1 == len(data)}
+                               'last': newline + 1 == len(data), 'length': len(data) - offset}
                 return
             self.latest, self.digest = record, checksum
             self.records.append((record, checksum))
             offset = newline + 1
+
+    def next_line(self, state, owner=None):
+        """The bytes of the record that would follow the latest one with this
+        state and owner, its image unchanged."""
+        record = dict(self.latest, schema=1, seq=self.latest['seq'] + 1, previous=self.digest,
+                      state=state, owner=owner)
+        checksum = hashlib.sha256(canonical(record)).hexdigest()
+        return canonical(dict(record=record, sha256=checksum)) + b'\n'
+
+    def may_hold_dirty(self, length):
+        """D163 (#451): whether the `length` bytes after the records that
+        verify may hold a DIRTY.  Damage writes over bytes and moves none, so
+        their length says what they were: after a MOUNTED, no DIRTY only when
+        they are as long as the CLEAN or the RECOVERY that could follow;
+        after a CLEAN, whose next record is a MOUNTED, a DIRTY needs a second
+        record in them.  Nothing follows a RECOVERY."""
+        state = self.latest['state'] if self.latest else None
+        if state == 'CLEAN':
+            return length >= 2 * len(self.next_line('CLEAN'))
+        return state == 'MOUNTED' and length not in (
+            len(self.next_line('CLEAN')), len(self.next_line('RECOVERY', self.latest['owner'])))
+
+    def _never_ended(self, fragment):
+        """D163: whether what looks like a torn append was one, and not what
+        a damage (the last sector of the file lost) left of the DIRTY of a
+        cut write: dropped, that volume would be back on its last commit
+        without a word.  Where there may have been a DIRTY, only the exact
+        beginning of a record that could follow is an append that never
+        ended."""
+        return not self.may_hold_dirty(len(fragment)) or any(
+            self.next_line(state, owner).startswith(fragment)
+            for state, owner in (('CLEAN', None), ('DIRTY', self.latest['owner']),
+                                 ('RECOVERY', self.latest['owner'])))
 
     @classmethod
     def scan(cls, directory, volume):

@@ -1,5 +1,5 @@
-"""P14b (design 24): replace approved DIRTY volumes at server startup and,
-32e-3, while it runs (HotReplacement).
+"""P14b (design 24): replace approved retained volumes at server startup
+and, 32e-3, while it runs (HotReplacement).
 
 A DIRTY volume keeps the image of its last FSYN, but the server refuses it
 for good: after a restart ETAPESRV remounts and FSYNs, so handing back that
@@ -9,6 +9,16 @@ the volume can be needed any more: it came from scratch, or RMM itself
 released it with the REPLACE action (every data set on it expired).  The
 approval names the exact DIRTY record (the ledger digest), so it can never
 replace a later DIRTY of the same volser.
+
+A RECOVERY volume, or one whose ledger the server rejects, only once an
+operator has ordered it: the order (ORDERS, one line each) names that exact
+state, and opens the same way through RMM.  It ends when the state it names
+does, when it is carried out, or with the operator's cancel.  An order back
+to its last committed file that a cut left half way stops the replacement of
+a DIRTY one for a day (per_drive_rollback.half_way).  The same state
+may come back (its image and ledger put back by hand from quarantine): what
+was approved or ordered then is over.  So a mark in RMM has an id, its
+approval and the replacement carry it, and the order's.
 
 Here, holding the folder lock and before any request is admitted, the
 server moves the volume's image, ledger and leftover candidates into
@@ -20,7 +30,6 @@ import hashlib
 import json
 import logging
 import threading
-import time
 from pathlib import Path
 
 import per_drive_fence as fence
@@ -28,26 +37,67 @@ import tape_init
 from per_drive_durability import (Ledger, RecoveryRequired, committed_prefix, leftover,
                                   replace_file, sync_directory, validate_volume)
 from per_drive_layout import ledger_path, state_path
+from per_drive_times import by_age, folder_stamp, utc_stamp
 
 APPROVALS = '.etape-replace-approvals.jsonl'
 REPLACED = '.etape-replaced.jsonl'
+ORDERS = '.etape-replace-orders.jsonl'
+RMM_JOURNAL = '.etape-rmm-journal.jsonl'    # per_drive_rmmflow's two
+RMM_ERRORS = '.etape-rmm-errors.jsonl'
 QUARANTINE = 'quarantine'
+# The texts without which a line of each journal names nothing.
+NEEDS = {APPROVALS: ('volume', 'digest'), REPLACED: ('volume', 'digest'),
+         ORDERS: ('event', 'id', 'volume', 'digest'),
+         RMM_JOURNAL: ('volume', 'action'), RMM_ERRORS: ('volume',)}
+_SAID = set()                   # (file, line) told already: the passes read them all again
+
+
+def _skipped(path, line, text):
+    if (str(path), line) not in _SAID:
+        _SAID.add((str(path), line))
+        logging.warning('ETAPE %s: %s', Path(path).name, text)
+
+
+def whole_lines(data, path):
+    """The JSON objects of the whole lines of a journal (path).  What
+    follows the last newline is an append a cut left half done, never
+    answered; a line that is not one, or lacks a text of NEEDS, is skipped.
+    Each is said once, and no reader stops for it (D172: the start of the
+    server did)."""
+    out = []
+    lines = data.split(b'\n')
+    if lines[-1]:
+        _skipped(path, lines[-1], 'its last line is cut half way and is not read')
+    for number, line in enumerate(lines[:-1], start=1):
+        if not line.strip():
+            continue
+        try:
+            record = json.loads(line)
+            if not isinstance(record, dict):
+                raise ValueError('not a record')
+            for key in NEEDS.get(Path(path).name, ()):
+                if not isinstance(record.get(key), str):
+                    raise ValueError(f'no {key}')
+        except ValueError as exc:
+            _skipped(path, line, f'line {number} skipped: {exc}')
+            continue
+        out.append(record)
+    return out
 
 
 def _lines(path):
+    path = Path(path)
     try:
-        text = Path(path).read_text(encoding='utf-8')
+        return whole_lines(path.read_bytes(), path)
     except FileNotFoundError:
         return []
-    return [json.loads(line) for line in text.splitlines() if line.strip()]
 
 
 def approvals(directory):
-    """The latest approval of each volume: {volume: {digest, basis, t}}."""
-    out = {}
-    for record in _lines(state_path(directory, APPROVALS)):
-        out[record['volume']] = record
-    return out
+    """The latest approval of each volume: {volume: {digest, basis, t, id
+    (of its mark; an earlier version had none) and order (its id, if an
+    operator ordered it)}}."""
+    return {r['volume']: r for r in _lines(state_path(directory, APPROVALS))}
 
 
 def replaced(directory):
@@ -55,9 +105,60 @@ def replaced(directory):
     return {(r['volume'], r['digest']) for r in _lines(state_path(directory, REPLACED))}
 
 
-def append(path, record):
-    fence.make_dir(Path(path).parent, exist_ok=True)
-    fence.append_record(path, (json.dumps(record, sort_keys=True) + '\n').encode('utf-8'))
+def mark_key(record):
+    """What ties a mark, its approval and its replacement: the id, or the
+    volume and its state in the lines of an earlier version."""
+    return record.get('id') or (record['volume'], record.get('digest'))
+
+
+def carried_out(directory, lines=_lines):
+    """The mark_key() of every approval already carried out."""
+    return {mark_key(r) for r in lines(state_path(directory, REPLACED))}
+
+
+def _record(directory, volume, approval, folder, image, now, **more):
+    """The line of a replacement: whose it is, and what was done."""
+    whose = {name: approval[name] for name in ('id', 'order') if approval.get(name)}
+    return {'volume': volume, 'digest': approval['digest'], 'basis': approval.get('basis'),
+            't': utc_stamp(now), 'quarantine': str(folder.relative_to(directory)),
+            'new_image': {'size': image.stat().st_size, 'sha256': _sha256(image)}, **whose, **more}
+
+
+def orders(directory, lines=_lines):
+    """The last line of each volume in the orders journal: {volume: {event
+    ('order' or 'cancel'), id, digest, state, operator, t}}.  lines: who
+    reads the file (the flow keeps it while it does not change)."""
+    return {r['volume']: r for r in lines(state_path(directory, ORDERS))}
+
+
+def ordered(directory, volume, digest, lines=_lines):
+    """The operator's open order to replace the volume in the state this
+    digest names, or None: neither cancelled nor carried out."""
+    last = orders(directory, lines).get(volume, {})
+    if last.get('event') != 'order' or last['digest'] != digest or any(
+            r.get('order') == last['id'] for r in lines(state_path(directory, REPLACED))):
+        return None
+    return last
+
+
+def still_ordered(order):
+    """Why a volume with an open order neither is released nor goes back."""
+    return (f'its replacement was ordered by {order.get("operator")} ({order.get("t")}): cancel '
+            'that order first')
+
+
+def append(path, *records, short='Short write'):
+    """The records, on disk in one write.  A half done one of a cut goes
+    first: the new one would join it."""
+    path = Path(path)
+    fence.make_dir(path.parent, exist_ok=True)
+    data = path.read_bytes() if path.exists() else b''
+    if data and not data.endswith(b'\n'):
+        with fence.open_write(path, 'r+b') as stream:
+            stream.truncate(data.rfind(b'\n') + 1)
+            stream.fsync()
+    fence.append_record(path, ''.join(json.dumps(record, sort_keys=True) + '\n'
+                                      for record in records).encode('utf-8'), short=short)
 
 
 def _sha256(path):
@@ -126,11 +227,11 @@ def finish_cut(directory, volume, kind, suffix, now=None):
     a fresh ledger.  Returns (folder, moved, image); moved is read from the
     folder (the cut lost the digests the first pass had taken)."""
     directory = Path(directory)
-    folders = sorted((directory / QUARANTINE).glob(f'*-{volume}{suffix}'))
+    folders = by_age((directory / QUARANTINE).glob(f'*-{volume}{suffix}'))
     if folders:
         target = folders[-1]
     else:
-        stamp = time.strftime('%Y%m%d-%H%M%S', time.localtime(now))
+        stamp = folder_stamp(now)
         target = directory / QUARANTINE / f'{stamp}-{volume}{suffix}'
         fence.make_dir(target, parents=True, exist_ok=False)
     for path in volume_files(directory, volume):
@@ -145,8 +246,9 @@ def journal_installed(directory, volume, approval, now=None):
     """P3-4 (REV5-1111): a replacement cut after its template took the
     image's place (install_template) and before its journal record.  A
     folder of the volume in quarantine (-VOLUME, the newest first) holds
-    the approved DIRTY ledger (its last record's digest is the approval's),
-    and the volume is the template with a CLEAN ledger, or none yet (cut
+    the approved ledger (the approval names its last record's digest or,
+    D173, for a rejected ledger, whose last line may not even read, the
+    file's), and the volume is the template with a CLEAN ledger, or none yet (cut
     before install_template rooted it: rooted now).  Without the record
     the RMM flow's approve -> confirm-replace / return-scratch never ran,
     and RMM kept the volume held or pending replacement.  The record,
@@ -156,24 +258,21 @@ def journal_installed(directory, volume, approval, now=None):
     if not image.exists():
         return None
     name = ledger_path(directory, volume).name
-    for folder in sorted((directory / QUARANTINE).glob(f'*-{volume}'), reverse=True):
+    for folder in reversed(by_age((directory / QUARANTINE).glob(f'*-{volume}'))):
         try:
-            last = _lines(folder / name)[-1]
-        except (OSError, ValueError, IndexError):
+            last = (_lines(folder / name) or [{}])[-1]
+            if approval['digest'] in (last.get('sha256'), _sha256(folder / name)):
+                break
+        except OSError:
             continue
-        if isinstance(last, dict) and last.get('sha256') == approval['digest']:
-            break
     else:
         return None
     if Ledger(directory, volume).latest is None:
         Ledger(directory, volume).recover()
     moved = {path.name: {'size': path.stat().st_size, 'sha256': _sha256(path), 'from': 'read'}
              for path in sorted(folder.iterdir()) if path.is_file()}
-    record = {'volume': volume, 'digest': approval['digest'], 'basis': approval.get('basis'),
-              't': time.strftime('%Y-%m-%dT%H:%M:%S', time.localtime(now)),
-              'quarantine': str(folder.relative_to(directory)), 'moved': moved,
-              'last_record': last.get('record'), 'committed_prefix': None, 'resumed': True,
-              'new_image': {'size': image.stat().st_size, 'sha256': _sha256(image)}}
+    record = _record(directory, volume, approval, folder, image, now, moved=moved,
+                     last_record=last.get('record'), committed_prefix=None, resumed=True)
     append(state_path(directory, REPLACED), record)
     logging.warning('ETAPE replacement of %s journalled after a cut (quarantine %s)',
                     volume, record['quarantine'])
@@ -190,11 +289,8 @@ def replace_one(directory, volume, approval, now=None):
     validate_volume(volume)
     if cut_after_moves(directory, volume, 'replace'):
         target, moved, image = finish_cut(directory, volume, 'replace', '', now)
-        record = {'volume': volume, 'digest': approval['digest'], 'basis': approval.get('basis'),
-                  't': time.strftime('%Y-%m-%dT%H:%M:%S', time.localtime(now)),
-                  'quarantine': str(target.relative_to(directory)), 'moved': moved,
-                  'last_record': None, 'committed_prefix': None, 'resumed': True,
-                  'new_image': {'size': image.stat().st_size, 'sha256': _sha256(image)}}
+        record = _record(directory, volume, approval, target, image, now, moved=moved,
+                         last_record=None, committed_prefix=None, resumed=True)
         append(state_path(directory, REPLACED), record)
         logging.warning('ETAPE replacement of %s finished after a cut (quarantine %s)',
                         volume, record['quarantine'])
@@ -203,8 +299,8 @@ def replace_one(directory, volume, approval, now=None):
         ledger = Ledger(directory, volume)      # RecoveryRequired if unreadable
     except RecoveryRequired:
         # D131 (#405): a ledger the server rejects is replaced only by an
-        # approval of exactly that file (its SHA-256: the operator's, design
-        # 69; RMM's flow approves DIRTY records only).
+        # approval of exactly that file (its SHA-256): the operator's (design
+        # 69), or RMM's flow for the operator's order.
         ledger = Ledger.scan(directory, volume)
         if ledger.damage is None and ledger.latest is not None:
             raise
@@ -213,13 +309,16 @@ def replace_one(directory, volume, approval, now=None):
     else:
         if ledger.latest is None or ledger.latest['state'] == 'CLEAN':
             return journal_installed(directory, volume, approval, now)
-        # D131: RECOVERY too (the operator's replacement of a stand-alone
-        # volume whose image is not its last commit).
+        # D131: RECOVERY too, by the operator's order.
         if ledger.latest['state'] not in ('DIRTY', 'RECOVERY'):
             return None                         # nothing (or no longer) retained
         if ledger.digest != approval['digest']:
-            return None                         # approved a different DIRTY
-    stamp = time.strftime('%Y%m%d-%H%M%S', time.localtime(now))
+            return None                         # approved a different state
+        if ledger.latest['state'] == 'DIRTY' and approval.get('basis') != 'operator':
+            from per_drive_rollback import half_way     # it imports this module
+            if half_way(directory, volume, ledger.digest):
+                return None                     # the operator is taking it back
+    stamp = folder_stamp(now)
     target = directory / QUARANTINE / f'{stamp}-{volume}'
     files = volume_files(directory, volume)
     # P21-4 (design 35.3 point 5): the image of the last FSYN is the first
@@ -239,27 +338,23 @@ def replace_one(directory, volume, approval, now=None):
     # volume without one (ledgers are made at first mount), and the guard
     # confirms in RMM only a CLEAN ledger, which RMM would never mount: a
     # deadlock (07-10, ET0KXM).
-    install_template(directory, volume, pending)
-    record = {'volume': volume, 'digest': approval['digest'], 'basis': approval.get('basis'),
-              't': time.strftime('%Y-%m-%dT%H:%M:%S', time.localtime(now)),
-              'quarantine': str(target.relative_to(directory)), 'moved': moved,
-              'last_record': ledger.latest, 'committed_prefix': prefix,
-              'new_image': {'size': (directory / f'{volume}.aws').stat().st_size,
-                            'sha256': _sha256(directory / f'{volume}.aws')}}
+    image = install_template(directory, volume, pending)
+    record = _record(directory, volume, approval, target, image, now, moved=moved,
+                     last_record=ledger.latest, committed_prefix=prefix)
     append(state_path(directory, REPLACED), record)
     return record
 
 
 def replace_approved(directory, volumes=None):
-    """At startup, before recovery: every approved, still-matching DIRTY.
+    """At startup, before recovery: every approved, still-matching state.
     Returns the journal records; a failure on one volume is logged and the
     others go on (it stays retained, as before)."""
-    done = replaced(directory)
+    done = carried_out(directory)
     out = []
     for volume, approval in sorted(approvals(directory).items()):
         if volumes is not None and volume not in volumes:
             continue
-        if (volume, approval['digest']) in done:
+        if mark_key(approval) in done:
             # Replaced by a build that left the ledger to the first mount:
             # root it now (idempotent; nothing else is touched).
             if not ledger_path(directory, volume).exists() and \
@@ -276,13 +371,13 @@ def replace_approved(directory, volumes=None):
             logging.error('ETAPE replacement of %s not done: %s', volume, exc)
             continue
         if record is not None:
-            logging.warning('ETAPE replaced DIRTY volume %s (quarantine %s)', volume, record['quarantine'])
+            logging.warning('ETAPE replaced volume %s (quarantine %s)', volume, record['quarantine'])
             out.append(record)
     return out
 
 
 class HotReplacement:
-    """32e-3 (design 32.11): replace approved DIRTY volumes while the server
+    """32e-3 (design 32.11): replace approved volumes while the server
     runs, not only at startup (a DIRTY waited for the next restart).
 
     Every `interval` seconds, each approval not yet replaced: the catalog
@@ -291,13 +386,14 @@ class HotReplacement:
     (busy), replace_one does what startup does (quarantine, a new SL image,
     a CLEAN ledger, the journal), and the volume leaves retention (the
     catalog entry, the monitor's startup entry).  The approval names the
-    exact DIRTY record, so nothing newer is ever replaced; a failure leaves
+    exact state, so nothing newer is ever replaced; a failure leaves
     the volume retained and is tried again on a later pass.
     """
 
     def __init__(self, directory, catalog, monitor=None, volumes=None, busy=None, emit=None,
-                 interval=60.0):
+                 interval=60.0, standalone=None):
         self.directory = Path(directory)
+        self.standalone = standalone        # D200: the scratch catalog of a stand-alone library
         self.catalog, self.monitor, self.volumes = catalog, monitor, volumes
         self.busy = busy or (lambda volume: False)
         self.emit = emit or (lambda event: None)
@@ -307,14 +403,15 @@ class HotReplacement:
 
     def run_once(self):
         """One pass; the journal records of the volumes replaced."""
-        done = replaced(self.directory)
+        done = carried_out(self.directory)
         out = []
+        volumes = self.volumes() if callable(self.volumes) else self.volumes
         for volume, approval in sorted(approvals(self.directory).items()):
             if self._stop.is_set():
                 break
-            if self.volumes is not None and volume not in self.volumes:
+            if volumes is not None and volume not in volumes:
                 continue
-            if (volume, approval['digest']) in done:
+            if mark_key(approval) in done:
                 continue
             if self.busy(volume) or not self.catalog.hold_retained(volume):
                 continue                        # in use: a later pass
@@ -322,6 +419,8 @@ class HotReplacement:
             try:
                 if not self.busy(volume):
                     record = replace_one(self.directory, volume, approval)
+                    if record is not None and self.standalone is not None:
+                        self.standalone.replaced(volume)    # still held: no write yet
             except fence.Fenced:
                 raise                           # HA2 2.2: the pass ends
             except (RecoveryRequired, OSError, ValueError) as exc:
@@ -332,7 +431,7 @@ class HotReplacement:
                 continue
             if self.monitor is not None:
                 self.monitor.forget(volume)
-            logging.warning('ETAPE replaced DIRTY volume %s while running (quarantine %s)',
+            logging.warning('ETAPE replaced volume %s while running (quarantine %s)',
                             volume, record['quarantine'])
             self.emit({'event': 'volume_replaced', 'volume': volume, 'hot': True,
                        'quarantine': record['quarantine'], 'moved': sorted(record['moved'])})

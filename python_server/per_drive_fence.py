@@ -307,6 +307,12 @@ def replace(source, target):
     os.replace(source, target)
 
 
+def link(source, target):
+    """os.link (a second name of the same file) under the permit."""
+    check()
+    os.link(source, target)
+
+
 def remove(path, missing_ok=False):
     check()
     Path(path).unlink(missing_ok=missing_ok)

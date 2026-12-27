@@ -616,7 +616,7 @@ class _Line:
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description='ETAPE door (design 103)')
+    parser = argparse.ArgumentParser(description='ETAPE door')
     parser.add_argument('--listen', type=parse_endpoint, required=True,
                         help='where z/OS connects (HOST:PORT)')
     parser.add_argument('--server', type=parse_endpoint,

@@ -162,10 +162,11 @@ Los avisos salen arriba:
 
 ![Una libreria](docs/web-guide/img/es-05-library.jpg)
 
-La pagina de cada libreria: su tipo y modo, las unidades (libres, con
-sesion, con volumen), los volumenes por estado, la capacidad de cada medio
-(la de IBM o la que se le dio), la carpeta de imagenes y su espacio en
-disco; y la lista de volumenes, con filtro por estado y prefijo.
+La pagina de cada libreria: su tipo y modo, las unidades (sin sesion,
+listas, con volumen; z/OS solo puede montar en una con sesion, que abre
+ETAPESRV en su ACTIVATE), los volumenes por estado, la capacidad de cada
+medio (la de IBM o la que se le dio), la carpeta de imagenes y su espacio
+en disco; y la lista de volumenes, con filtro por estado y prefijo.
 
 Segun el rol:
 
@@ -176,7 +177,8 @@ Segun el rol:
   varios).  Anadir volumenes vale al momento; crear, modificar o eliminar
   una libreria, en el siguiente arranque del servidor.
 - `operador`: en una libreria stand-alone, devolver un volumen a scratch;
-  liberar y sustituir volumenes retenidos (abajo); comprobar una imagen.
+  volver atras, liberar y sustituir volumenes retenidos (abajo); comprobar
+  una imagen.
 - `admin-librerias` y `auditor` tambien pueden comprobar una imagen.
 
 **Devolver a scratch** (stand-alone): si el volumen tiene datos (PRIVATE)
@@ -195,15 +197,32 @@ nunca se monto, no se lee.  No cambia nada.
 **Retenidos** (los volumenes que esperan una decision tras un fallo): de
 cada uno, su estado, el motivo y que hacer, en palabras.
 
+- **Volver atras**: tras una escritura cortada, devuelve el volumen a su
+  ultimo fichero confirmado (tambien en una libreria de RMM).  Primero lee
+  la imagen y ensena que ficheros quedan, que se pierde y que habra que
+  hacer en RMM; si no es seguro, dice por que y no cambia nada.  Hay que
+  marcar que el trabajo que escribia ya acabo, aceptar los ficheros que
+  ese trabajo estaba pisando, si vuelven, y escribir el VOLSER.  La
+  imagen cortada se guarda en la cuarentena (`ETAPE_ADMIN_GUIDE.md`, 6.5).
 - **Liberar**: cuando el servidor lo propone, lee la imagen entera y, si
   es la ultima confirmada, la devuelve a servicio sin perder nada (tambien
   en una libreria de RMM).  Si hubo escrituras sin confirmar, hay que
   marcar que el trabajo que escribia ya acabo: lo escrito despues de la
   ultima confirmacion se descarta.
-- **Sustituir** (stand-alone): una imagen nueva en blanco; lo que tenia va
-  a la cuarentena y se pierde para z/OS.  Hay que escribir el VOLSER.  En
-  una libreria de RMM lo sustituye el flujo de RMM cuando RMM lo libera
+- **Sustituir** (stand-alone): una imagen nueva en blanco; la que tenia va
+  a la cuarentena y se pierde para z/OS.  Alli se guarda los dias que diga
+  la configuracion o, sin ese limite, hasta que se borra a mano.  Hay que
+  escribir el VOLSER.  En un `RECOVERY` o un `REJECTED` se ofrece junto a
+  volver atras y liberar: es la salida cuando el servidor rechaza las dos.
+- **En una libreria de RMM** el volumen se sustituye cuando RMM lo libera,
+  y la imagen vieja se guarda igual.  Un `DIRTY`, sin pedirlo.  Un
+  `REJECTED` o un `RECOVERY`, con **Sustituir con RMM** (hay que escribir
+  el VOLSER); la lista dice quien lo pidio y en que paso esta, y **Cancelar
+  la orden** lo deja como estaba mientras RMM no lo haya liberado
   (`ETAPE_ADMIN_GUIDE.md`, 6.5).
+- Si queda algo por hacer en RMM, el dialogo ensena al acabar los mandatos
+  exactos, para copiarlos, y que mirar antes.  Hay que copiarlos entonces:
+  despues solo los encuentra quien ve **Cambios**.
 - Un enlace abre la **Auditoria** de ese volumen.
 
 Cada cambio se revisa antes de mandarlo (que se pide y a que ruta de la

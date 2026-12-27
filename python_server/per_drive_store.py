@@ -1,7 +1,7 @@
 """The store of one library: its AWS tape images, their ledgers and the
 mounts of its units (PerDriveStore).  It starts no listener."""
 from collections import OrderedDict
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 import dataclasses
 import hashlib
 import itertools
@@ -16,6 +16,7 @@ import aws_format
 import aws_index
 import per_drive_fence as fence
 import per_drive_lab
+import per_drive_writepoint
 from etape_server import AWSTape, TapeBlock
 from per_drive_durability import Ledger, RecoveryRequired, image_evidence, record_evidence
 from per_drive_layout import ledger_path, state_path
@@ -270,6 +271,8 @@ class PerDriveStore:
                     tape.committed_cut = cut if appendable and digest is not None else None
                     tape.mode = mode
                     tape.write_through = None
+                    tape.write_first, tape.write_note = None, None
+                    tape.write_marked = tape.write_tried = False
                     stage['mounted'] = True
                     ledger.append('MOUNTED', evidence, owner)
                     try:
@@ -684,6 +687,7 @@ class PerDriveStore:
             entries = [(base+i, self._entry_block(b)) for i, b in enumerate(blocks)]
             if tape.write_entries_rejection_reason(entries):
                 return False
+            self._note_write(volume, tape, ledger, owner, base)
             if ledger.latest['state'] != 'DIRTY':
                 ledger.append('DIRTY', ledger.latest['image'], owner)
             if not tape.write_entries_at(entries):
@@ -692,6 +696,42 @@ class PerDriveStore:
                 self._wt_write(volume, tape, ledger)
             return True
         return self._operate(owner, volume, mutate)
+
+    # -- where the writes since the last commit began (per_drive_writepoint) --------
+
+    def _note_write(self, volume, tape, ledger, owner, base):
+        """Before a write at `base`, and before its DIRTY record: the mark of
+        this mount, once, and where a write inside what is committed begins
+        (its final tape mark is not: a new file goes over it).  Kept on the
+        tape: write_first, the lowest record written since the commit;
+        write_marked, this mount's mark is on disk; write_tried, it may be
+        (a note that failed after its rename is there); write_note, the
+        ledger record its last note names."""
+        dirty = ledger.latest['state'] == 'DIRTY'
+        if dirty and tape.write_first is not None and base >= tape.write_first:
+            return
+        records = tape.persisted_blocks
+        at_end = base >= records or (base == records - 1 and tape.blocks[base].is_tapemark)
+        after = ledger.latest['previous'] if dirty else ledger.digest
+        # At the end only the mark is needed, or again when the last note
+        # would be taken for this write's (two commits of the same image
+        # leave the same ledger record).
+        if not at_end or not tape.write_marked or tape.write_note == after:
+            note = () if at_end else (after, base)
+            tried, tape.write_tried = tape.write_tried, True
+            try:
+                per_drive_writepoint.record(self.directory, volume, owner, *note, last=dirty)
+                tape.write_marked, tape.write_note = True, note[0] if note else None
+            except OSError as exc:
+                if isinstance(exc, fence.Fenced) or (tried and not at_end):
+                    raise               # the disk may say the end: this write is not done
+                # What is there is another mount's (not known: the order
+                # refuses) or, at the end, an older note of this one (it
+                # began before: it refuses, or asks).
+                logging.warning('ETAPE %s: where this write begins could not be noted (%s): if it '
+                                'is cut, the volume may not go back to its last committed file',
+                                volume, exc)
+        tape.write_first = base
 
     # -- S1 (design 62): what a WBAS writes goes to disk as it arrives ---------------
 
@@ -1260,6 +1300,9 @@ class PerDriveStore:
                     return dict(plan, after=committed['size'], outcome='unchanged')
                 try:
                     ledger.append('MOUNTED', committed, owner)
+                    # Nothing committed is written over: a conversion cut
+                    # here goes back to it (per_drive_rollback).
+                    per_drive_writepoint.record(self.directory, volume, owner)
                     ledger.append('DIRTY', committed, owner)
                     ledger.append('MOUNTED', actual, owner)
                     published = publish_committed(ledger)
@@ -1268,6 +1311,8 @@ class PerDriveStore:
                     # The server's semantics: RECOVERY, the volume retained.
                     self._record_failure(owner, ledger)
                     raise
+                with suppress(OSError):
+                    per_drive_writepoint.forget(self.directory, volume)
                 self.catalog.detach(owner, volume, lambda: True)
                 return dict(plan, after=published['size'], outcome='converted')
             finally:

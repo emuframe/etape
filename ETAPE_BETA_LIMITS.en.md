@@ -1,6 +1,6 @@
 # Emuframe Tape Server (ETAPE): known limits of the beta
 
-What ETAPE 0.1.1 does not do yet, what is not measured, and what to know
+What ETAPE 0.1.3 does not do yet, what is not measured, and what to know
 before putting it in front of real work.  Each point says what happens,
 what to do and where the detail is.  ETAPE is not an IBM product: IBM
 neither supports nor endorses it (`ETAPE_ZOS_INTERFACES.en.md`, 4).
@@ -105,6 +105,11 @@ Espanol: `ETAPE_BETA_LIMITS.md`.
   one serves 128 activations and is reused while neither the build nor
   the unit ranges change.  With more than 1 MB, `ETAP573W`: plan an IPL
   (`INSTALL.en.md`, 2.1).
+- **About 290 KB of CSA and 128 MB of 64-bit common storage until the
+  IPL** each time an STC dies and the next ACTIVATE cannot prove that its
+  I/O has ended (`ETAP454W DEAD INSTANCE ABANDONED`): an I/O still under
+  way could use them.  ETAPE goes on without the IPL; if it happens again,
+  plan one (`ETAPE_ADMIN_GUIDE.en.md`, 9.4).
 - **Pending measurements of the I/O entry:** the IOCSCP entry with a unit
   filter, and the MIH, path recovery, ERP and EOV situations
   (`ETAPE_ZOS_INTERFACES.en.md`, 2.6).
@@ -141,8 +146,14 @@ Espanol: `ETAPE_BETA_LIMITS.md`.
   `F ETAPESRV,FAIL,UNIT=dddd` ends it with an I/O error
   (`ETAPE_ADMIN_GUIDE.en.md`, 9.1).
 - **A cut write is not repeated.**  The volume stays retained and the
-  operator decides: release it or replace it (`ETAPE_ADMIN_GUIDE.en.md`,
-  6.5).
+  operator decides: release it, take it back to its last committed file or
+  replace it.  When a job writes a tape again from its start, the tape's old
+  files almost never come back: the OPEN already commits the new labels, as
+  on a real tape (`ETAPE_ADMIN_GUIDE.en.md`, 6.5).
+- **The UTC time of z/OS and that of the server must be the same**, within
+  two minutes, with RMM libraries.  A z/OS system with its TOD clock in
+  local time needs a change in `SCRDELTA` and `SCRFULL`
+  (`ETAPE_ADMIN_GUIDE.en.md`, 6.3).
 - **Never a manual VARY ONLINE** of an ETAPE unit with the STC active: it
   is left ready without a tape and its mount fails.  The ACTIVATE varies
   the units online (`ETAPE_ADMIN_GUIDE.en.md`, 9.6).
@@ -152,6 +163,13 @@ Espanol: `ETAPE_BETA_LIMITS.md`.
 - **Sizes:** blocks of up to 65,535 bytes on 3480 and 3490E and 262,144
   on 3590; a cartridge of up to 4 TB (`ETAPE_ADMIN_GUIDE.en.md`, 4.2 and
   6.6).
+- **Long channel programs:** up to 256 CCWs in one data chain, up to 31
+  jumps inside it (each TIC counts one, and every 16 CCWs in a row one
+  more), and about 950 different CCWs in the whole program.  Beyond that
+  the program ends with an I/O error (a program check, or a permanent
+  equipment check: ERA 47 on a 3480, 2C on a 3490E), never with wrong data.  It concerns programs that build very long channel
+  programs of their own (EXCP); the longest one seen in the tests has 16
+  CCWs.  BSAM with `NCP=255` and `MULTACC` is not tested.
 
 ## 5. Version
 

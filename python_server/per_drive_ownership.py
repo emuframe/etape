@@ -189,6 +189,11 @@ class OwnershipCatalog:
             self._maintenance.discard(volume)
             self._condition.notify_all()
 
+    def held(self, volume):
+        """Reserved now (hold_for_maintenance, hold_retained)."""
+        with self._lock:
+            return volume in self._maintenance
+
     def hold_retained(self, volume):
         """32e-3: reserve a retained volume for its replacement: its entry
         is recovery_required and its session is gone, or it has none (a
@@ -215,6 +220,17 @@ class OwnershipCatalog:
                     del self._volumes[volume]
             self._maintenance.discard(volume)
             self._condition.notify_all()
+
+    def retain(self, volume):
+        """Inside hold_retained's reservation: the volume stays refused
+        after it (recovery_required) although its ledger may be CLEAN
+        already: an order on it did not end (per_drive_rollback).  One
+        refused since the start of the server has no entry: it gets one,
+        of no session."""
+        with self._lock:
+            if volume not in self._volumes:
+                self._volumes[volume] = Mount(Owner(b'', 0, 0), volume, 'W',
+                                              recovery_required=True)
 
     @contextmanager
     def maintenance(self, volume):

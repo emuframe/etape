@@ -1,6 +1,6 @@
 # Emuframe Tape Server (ETAPE): limites conocidos de la beta
 
-Lo que ETAPE 0.1.1 no hace todavia, lo que no esta medido y lo que hay que
+Lo que ETAPE 0.1.3 no hace todavia, lo que no esta medido y lo que hay que
 saber antes de ponerlo delante de trabajo real.  Cada punto dice que pasa,
 que hacer y donde esta el detalle.  ETAPE no es un producto de IBM: IBM no
 lo soporta ni lo respalda (`ETAPE_ZOS_INTERFACES.md`, 4).
@@ -102,6 +102,11 @@ English: `ETAPE_BETA_LIMITS.en.md`.
   uno sirve 128 activaciones y se reutiliza mientras no cambien el build
   ni los rangos de unidades.  Con mas de 1 MB, `ETAP573W`: planificar un
   IPL (`INSTALL.md`, 2.1).
+- **Unos 290 KB de CSA y 128 MB del comun de 64 bits hasta el IPL** cada
+  vez que una STC muere y el ACTIVATE siguiente no puede probar que su E/S
+  ha acabado (`ETAP454W DEAD INSTANCE ABANDONED`): una E/S aun en curso
+  podria usarlos.  ETAPE sigue sin el IPL; si se repite, planificar uno
+  (`ETAPE_ADMIN_GUIDE.md`, 9.4).
 - **Medidas pendientes de la entrada de E/S:** la entrada IOCSCP con filtro
   de unidad y las situaciones MIH, recuperacion de caminos, ERP y EOV
   (`ETAPE_ZOS_INTERFACES.md`, 2.6).
@@ -139,7 +144,14 @@ English: `ETAPE_BETA_LIMITS.en.md`.
   proposito.  Si el servidor no vuelve, `F ETAPESRV,FAIL,UNIT=dddd` la
   termina con error de E/S (`ETAPE_ADMIN_GUIDE.md`, 9.1).
 - **Una escritura cortada no se repite.**  El volumen queda retenido y el
-  operador decide: liberarlo o sustituirlo (`ETAPE_ADMIN_GUIDE.md`, 6.5).
+  operador decide: liberarlo, volver a su ultimo fichero confirmado o
+  sustituirlo.  Si un trabajo reescribe una cinta desde el principio, sus
+  ficheros de antes casi nunca vuelven: el OPEN ya confirma las etiquetas
+  nuevas, como en una cinta real (`ETAPE_ADMIN_GUIDE.md`, 6.5).
+- **La hora UTC de z/OS y la del servidor tienen que ser la misma**, con
+  dos minutos de margen, si hay librerias de RMM.  Un z/OS con el reloj TOD
+  en hora local pide un cambio en `SCRDELTA` y `SCRFULL`
+  (`ETAPE_ADMIN_GUIDE.md`, 6.3).
 - **Nunca un VARY ONLINE a mano** de una unidad de ETAPE con la STC
   activa: queda preparada sin cinta y su montaje falla.  Las unidades las
   pone en linea el ACTIVATE (`ETAPE_ADMIN_GUIDE.md`, 9.6).
@@ -148,6 +160,14 @@ English: `ETAPE_BETA_LIMITS.en.md`.
   (`ETAPE_ADMIN_GUIDE.md`, 4.4).
 - **Tamanos:** bloques de hasta 65.535 bytes en 3480 y 3490E y 262.144 en
   3590; un cartucho de hasta 4 TB (`ETAPE_ADMIN_GUIDE.md`, 4.2 y 6.6).
+- **Programas de canal largos:** hasta 256 CCW en una cadena de datos,
+  hasta 31 saltos dentro de ella (cada TIC cuenta uno, y cada 16 CCW
+  seguidas otro mas), y unas 950 CCW distintas en todo el programa.  Mas
+  alla, el programa acaba con error de E/S (un program check, o un error
+  permanente de la unidad: ERA 47 en una 3480, 2C en una 3490E), nunca con
+  datos equivocados.  Afecta a los programas que construyen
+  programas de canal propios muy largos (EXCP); el mas largo visto en las
+  pruebas tiene 16 CCW.  BSAM con `NCP=255` y `MULTACC` no esta probado.
 
 ## 5. Version
 

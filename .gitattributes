@@ -1,2 +1,3 @@
 zos/ export-ignore
 .github/ export-ignore
+web/dist/** -text

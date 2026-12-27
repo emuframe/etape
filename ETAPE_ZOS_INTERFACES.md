@@ -3,8 +3,8 @@
 Para programadores de sistemas z/OS y para quien revise ETAPE desde IOS o
 DFSMS.  Cuenta que usa ETAPE de z/OS, por que entra en la E/S por la
 entrada de STARTIO, con que salvaguardas, y que se puede esperar de IBM y
-de ETAPE.  Version del producto: 0.1.1, beta publica.
-Estado a 20-11-2026.  English: `ETAPE_ZOS_INTERFACES.en.md`.
+de ETAPE.  Version del producto: 0.1.3, beta publica.
+English: `ETAPE_ZOS_INTERFACES.en.md`.
 
 Reglas de este documento:
 
@@ -33,9 +33,8 @@ Reglas de este documento:
 
 ## 1. Lo que ETAPE usa de z/OS
 
-La lista sale de los fuentes del build.  `tools/ibm_field_inventory.py`
-la regenera y `ETAPE_IBM_FIELDS_INVENTORY.md` la da campo a campo, con su
-linea de codigo.
+La lista sale de los fuentes del build: de ellos genera el proyecto un
+inventario, campo a campo, que no se publica.
 
 ### 1.1 Interfaces de programacion documentadas
 
@@ -83,23 +82,20 @@ usa una UIM propia ni un tipo de unidad propio (ver 2.4).
 | La extension de clase de cinta de la UCB (`UCBCX`, macro `IECUCBCX`) | Leer, de la copia que da `UCBSCAN`, la identidad de la unidad | Macro marcada como material restringido; no esta en Data Areas |
 | `PSAGSCH7`, `PSALCLLI` (PSA); `CVTRLSTG`, `CVTEXT2` (CVT); algunos campos de SDWA, ASCB y ASSB | La entrada global de SCHEDULE para el SRB de una E/S y si se tiene el bloqueo local (PSA); el tamano de la memoria real, que acota sus lecturas de almacenamiento real (CVT); datos de recuperacion (SDWA) | Data Areas vols. 1, 3 y 4: fuera de la lista de interfaz de cada area |
 
-La lista completa, con cada uso y su linea, esta en
-`ETAPE_IBM_FIELDS_INVENTORY.md`, seccion 2.1.
+La lista completa, con cada uso, esta en el inventario del proyecto.
 
-### 1.3 Cuantos campos y como se comprueban
+### 1.3 Como se comprueban los campos
 
-- ETAPE usa **179 campos de IBM**.  La prueba de campos de cada nivel
-  (seccion 3.3) los mide todos.
 - De los accesos que el inventario atribuye a un campo de IBM, ninguno
-  usa un numero sin comprobar: **546 usos** por el simbolo de la macro de
-  IBM y **200 usos numericos** que el propio ensamblado compara con la
-  macro de IBM (seccion 3.2).
-- El inventario lista ademas 75 accesos numericos cuyo bloque no puede
-  probar.  Unos son areas propias de ETAPE con el nombre de un campo de
-  IBM; otros pueden ser bloques de IBM (sobre todo el IOSB) a los que se
-  llega por un registro cargado lejos.  Estan listados para revision
-  (inventario, 7.7); hasta revisarlos no se puede afirmar que no quede
-  ningun numero sin guarda.
+  usa un numero sin comprobar: usan el simbolo de la macro de IBM o un
+  numero que el propio ensamblado compara con la macro de IBM (seccion
+  3.2).  La prueba de campos los mide en cada nivel (seccion 3.3).
+- El inventario lista ademas varias docenas de accesos numericos cuyo
+  bloque no puede probar.  Unos son areas propias de ETAPE con el nombre
+  de un campo de IBM; otros pueden ser bloques de IBM (sobre todo el IOSB)
+  a los que se llega por un registro cargado lejos.  Estan listados para
+  revision; hasta revisarlos no se puede afirmar que no quede ningun
+  numero sin guarda.
 
 ## 2. Por que STARTIO, y por que la palabra IOCSSCQ
 
@@ -280,10 +276,10 @@ escapa en ese caso.
 
 ### 3.2 Guardas de ensamblado sobre los campos de IBM
 
-- Los campos de IBM se alcanzan por el simbolo de su macro (546 usos) o
-  por un numero que el ensamblado comprueba contra la macro (200 usos).
-  Si el desplazamiento de IBM no es el escrito, el ensamblado falla.
-  Quedan 75 accesos numericos por revisar (1.3).
+- Los campos de IBM se alcanzan por el simbolo de su macro o por un
+  numero que el ensamblado comprueba contra la macro.  Si el
+  desplazamiento de IBM no es el escrito, el ensamblado falla.  Quedan
+  accesos numericos por revisar (1.3).
 - Los desplazamientos de IOCOM y de la CVT que usa la instalacion salen de
   las macros de IBM.  Una guarda de ensamblado comprueba que IOCOMWPT e
   IOCSSCQ forman una doble palabra alineada; si un nivel de z/OS lo
@@ -293,13 +289,15 @@ escapa en ese caso.
 
 ### 3.3 La prueba de campos de cada nivel
 
-- `ETAPE_ZOS_IBM_FIELD_PROBE.jcl` es un trabajo que solo ensambla (no
-  crea modulos) con las macros de ese nivel.  `tools/ibm_field_inventory.py
-  --probe` compara el resultado con el modelo.
-- 179 campos.  En z/OS 3.1 y en z/OS 3.2 (en un sistema 3.2 y con las
-  macros de 3.2): **ningun campo usado cambia**.  En 3.2 cambian cinco
-  campos que ETAPE no usa (finales de bloque que crecen, un campo
-  reservado y una constante).
+- La pasa el proyecto: un trabajo que solo ensambla (no crea modulos) con
+  las macros de ese nivel, y cuyo resultado compara con el inventario.
+- La ultima de los dos niveles, el 02-11-2026, midio los 179 campos que se
+  usaban entonces.  En z/OS 3.1 y en z/OS 3.2 (en un sistema 3.2 y con las
+  macros de 3.2): **ningun campo usado cambia**.  Los pocos campos que
+  ETAPE empezo a usar despues se alcanzan como dice la seccion 3.2, y el
+  driver se ensambla en los dos niveles.  En 3.2 cambian cinco campos que
+  ETAPE no usa (finales de bloque que crecen, un campo reservado y una
+  constante).
 - La prueba se repite en cada nivel nuevo, antes de anadirlo a la puerta
   de version.
 
@@ -390,17 +388,26 @@ y la macro STARTIO siguen iguales que en 3.1.  Lo que no es interfaz puede
 cambiar en cualquier PTF o nivel.
 
 ECVTPSEQ no cambia con un PTF: la puerta de version no ve el
-mantenimiento.  Por eso, tras aplicar mantenimiento de IOS, del nucleo o
-de DFSMSdfp (OPEN/CLOSE/EOV), o al subir de nivel, y antes de trabajo
-real:
+mantenimiento.  El proyecto ha pasado la prueba de campos y su regresion
+en cada nivel que admite la puerta de version, pero no con cada PTF.  Por
+eso, tras aplicar mantenimiento de IOS, del nucleo o de DFSMSdfp
+(OPEN/CLOSE/EOV), o al subir a otro nivel que ETAPE admite, y antes de
+trabajo real, la instalacion hace esto, sin ningun otro trabajo en las
+unidades de ETAPE:
 
 1. Un ACTIVATE sin `ETAP565E`, `ETAP713E`, `ETAP714E` ni `ETAP444E`.
-2. La prueba de campos en el nivel nuevo: ningun campo usado cambiado.
-3. La regresion.
-4. La prueba de recuperacion sin IPL: CANCEL de un trabajo con E/S
-   retenida, `FAIL,UNIT=`, DEACTIVATE con unidades asignadas (rechazado),
-   cancelacion de la STC con la STC siguiente, y reutilizacion de las
-   unidades.
+2. El trabajo de prueba, `ETAPTEST.jcl` (`INSTALL.md`, 6): todos los
+   pasos, RC 0.
+3. La recuperacion, con un trabajo normal que lee una cinta:
+   - DEACTIVATE mientras el trabajo tiene su unidad: rechazado, nada
+     cambia (`ETAP515W`, `ETAP516W`).
+   - CANCEL del trabajo: acaba en segundos, y la unidad sirve al trabajo
+     siguiente.
+   - Otro, con el servidor de cintas parado a mitad: su lectura queda
+     retenida (`ETAP310W`), y `F ETAPESRV,FAIL,UNIT=dddd` la termina con
+     error de E/S.
+   - El servidor arrancado otra vez y sin trabajos: DEACTIVATE
+     (`ETAP096I`, `ETAP011I`), ACTIVATE y `ETAPTEST.jcl` de nuevo.
 
 Cualquier desviacion se trata como un defecto antes de seguir.
 

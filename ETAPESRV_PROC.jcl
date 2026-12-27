@@ -4,7 +4,8 @@
 //* Place in SYS1.PROCLIB or another PROCLIB in the JES2 concatenation
 //* as member ETAPESRV.  HLQ.ETAPE.LOADLIB must be APF authorized.
 //* ETAPECFG: server address and port, the unit ranges; the STC holds
-//* it DISP=OLD.
+//* it DISP=OLD, which also keeps a second ETAPESRV out: do not use
+//* SHR nor add FREE=CLOSE.
 //* HLQ: the installation's high-level qualifier (the installer's
 //* default is SYS2): change it before use.
 //*
