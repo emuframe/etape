@@ -61,8 +61,12 @@ class RetainedMonitor:
     the set or a reason changes.
     """
 
-    def __init__(self, catalog, path, startup, interval=2.0, scratch=None):
+    def __init__(self, catalog, path, startup, interval=2.0, scratch=None, unread=None,
+                 waiting=lambda: True):
         self.catalog = catalog
+        self.unread = unread              # D206: the store's verify_unread, before each pass
+        self.waiting = waiting            # whether it has something to do
+        self.reader = self.problem = None
         self.scratch = scratch            # D200: its state, written again if that failed
         self.path = Path(path)
         self.interval = interval
@@ -128,6 +132,7 @@ class RetainedMonitor:
     def _run(self):
         while not self.stop.wait(self.interval):
             try:
+                self._read()
                 self.refresh()
             except fence.Fenced as exc:          # HA2 2.2: no write permit
                 logging.error('ETAPE retained-volume publication ends: %s', exc)
@@ -137,6 +142,32 @@ class RetainedMonitor:
             else:
                 self.failing = False
             self._scratch()
+
+    def _read(self):
+        """D206: the volumes that wait for their folder, in a thread of its
+        own: a tape of gigabytes takes minutes, and the list and the scratch
+        state do not wait for it.  A quick one ends before the list is
+        published, which then does not name it."""
+        if self.unread is None:
+            return
+        if self.reader is None:
+            if not self.waiting():
+                return
+            self.reader = threading.Thread(target=self._reader, name='etape-unread', daemon=True)
+            self.reader.start()
+        self.reader.join(self.interval)
+        if self.reader.is_alive():
+            return
+        self.reader = None
+        problem, self.problem = self.problem, None
+        if problem is not None:
+            raise problem
+
+    def _reader(self):
+        try:
+            self.unread(self.stop.is_set)
+        except BaseException as exc:      # _run says it, as of its own
+            self.problem = exc
 
     def _failed(self, text):
         self.failures += 1
@@ -155,10 +186,18 @@ class RetainedMonitor:
                 logging.error('ETAPE scratch state not saved: a volume just written may be '
                               'SCRATCH in the file when the server starts again: %s', exc)
 
+    def still_running(self):
+        """per_drive_ha.still_running: the threads that a stop may not leave
+        behind a closed store (the reading of an image that has not come back)."""
+        return [thread.name for thread in (self.thread, self.reader)
+                if thread is not None and thread.is_alive()]
+
     def close(self):
         self.stop.set()
         if self.thread is not None:
             self.thread.join(timeout=5)
+            if self.reader is not None and not self.thread.is_alive():
+                self.reader.join(timeout=5)
             if self.thread.is_alive():          # its write has not come back: do not wait
                 logging.error('ETAPE retained-volume publication still writing at the end')
                 return

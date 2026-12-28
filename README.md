@@ -39,6 +39,8 @@ Espanol: [`README.es.md`](README.es.md).
   server; a write cut short is never repeated blindly: the volume is
   retained and the operator decides.  Optional compression on z/OS
   (DFLTCC).
+- **Where the tapes are kept**: a local disk or a network folder (NAS), and
+  behind either of them, if wanted, a copy in an S3-compatible cloud.
 - **Audit trail**: for each file opened and closed, the job, JOBID, step,
   DSN and volume, in a journal chained with SHA-256.
 - **Administration**: API and web (Spanish and English) with users, five
@@ -56,7 +58,7 @@ Espanol: [`README.es.md`](README.es.md).
  +-------------------------------+   per unit  +--------------------------+
 ```
 
-## Public beta (0.1.3)
+## Public beta (0.1.4)
 
 ETAPE is a beta: not for production.  The z/OS binary only activates, by
 default, on IBM Z Development and Test Environment or an equivalent
@@ -70,7 +72,7 @@ not an IBM product; IBM neither supports nor endorses it.
 
 Each published version is a GitHub release with:
 
-- `etape-zos-0.1.3.xmit`: the z/OS part, the load library in TSO
+- `etape-zos-0.1.4.xmit`: the z/OS part, the load library in TSO
   TRANSMIT format (the modules `ETAPESRV`, `IFG019VM`, `ETAPUX20` and
   `ETAPSCRD`);
 - the tape server and the web, which are also this repository;
@@ -101,8 +103,9 @@ How to check the download and how to install: [`INSTALL.en.md`](INSTALL.en.md).
 - [`web/dist/`](web/dist/): the administration web, already built (React, TypeScript,
   Vite, IBM Carbon); the server itself serves it.
 - [`tools/`](tools/): the operator tools (`etape_users.py`, `etape_standalone.py`,
-  `etape_health.py`, the health probe, and `etape_diag.py`, the diagnostic
-  bundle) and the installer (`etape_setup.py`, with `etape_zosgen.py`,
+  `etape_health.py`, the health probe, `etape_diag.py`, the diagnostic
+  bundle, `etape_storage.py`, which tries a folder before it holds tapes, and
+  `etape_cloud.py`, the copies in the cloud) and the installer (`etape_setup.py`, with `etape_zosgen.py`,
   which writes the z/OS part).
 - [`docker/`](docker/): the server's container image (its `Dockerfile`).
 - [`deploy/`](deploy/): the server as a service (the systemd unit and the Windows

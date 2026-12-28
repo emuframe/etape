@@ -48,10 +48,12 @@ _watchdog = None
 # what write_atomic(remember=True) last wrote there under an installed
 # permit: the scratch state, the stand-alone catalog, the retained list
 # and the scrub state.  Nothing else (HA2_S1 review F3), nothing with no
-# permit.  _owned_lock covers a remembered write and the guard's look at
-# that file, so the guard never takes a write in progress for a late one.
+# permit.  _owned_lock() covers a remembered write and the guard's look at
+# that file, so the guard never takes a write in progress for a late one: a
+# lock a file, because it is held while the file is written or read, and a
+# folder that does not answer holds no other library's.
 _written = {}
-_owned_lock = threading.RLock()
+_owned_locks = {}
 FINISHED = 'RELEASED'           # finish(): the holder released its epoch
 
 
@@ -163,6 +165,7 @@ def reset():
         _tripped = None
         watchdog, _watchdog = _watchdog, None
         _written.clear()
+        _owned_locks.clear()
     _wake.set()
     if watchdog is not None and watchdog is not threading.current_thread():
         watchdog.join(5)
@@ -345,6 +348,11 @@ def temporary_name(path):
     return path.with_name(f'{name}.{node()}.{uuid.uuid4().hex}.tmp')
 
 
+def _owned_lock(path):
+    """The lock of a remembered file, by its absolute path."""
+    return _owned_locks.setdefault(path, threading.RLock())
+
+
 def write_atomic(path, data, fsync=True, *, verify=None, keep_failed=False, attempts=None,
                  remember=False, mode=None):
     """Write data (bytes) to a temporary file beside path, fsync it (with
@@ -357,9 +365,10 @@ def write_atomic(path, data, fsync=True, *, verify=None, keep_failed=False, atte
     a byte is written, whatever the umask.  Returns the temporary name
     used."""
     if remember and _lease is not None:
-        with _owned_lock:
+        key = os.path.abspath(path)
+        with _owned_lock(key):
             temporary = _write_atomic(path, data, fsync, verify, keep_failed, attempts, mode)
-            _written[os.path.abspath(path)] = (hashlib.sha256(data).hexdigest(), bytes(data))
+            _written[key] = (hashlib.sha256(data).hexdigest(), bytes(data))
         return temporary
     return _write_atomic(path, data, fsync, verify, keep_failed, attempts, mode)
 
@@ -408,18 +417,27 @@ def written(path):
     return entry[0] if entry is not None else None
 
 
-def verify_owned(before_write=None):
+def owned_folders():
+    """The folders of the remembered files."""
+    return {os.path.dirname(path) for path in list(_written)}
+
+
+def verify_owned(before_write=None, folder=None):
     """The owned-file guard (HA2_DESIGN 4.3): read again every remembered
-    file; one whose bytes are not those written last (changed or gone: a
-    late write of another holder) is written again from memory.  Returns
-    the paths found late, each republished.  An unreadable file is looked
-    at next time; Fenced (no permit) goes to the caller.  Review of S3, F3:
-    before each republish before_write(path) (the guard's look for a newer
-    epoch: the file may be a newer holder's, which raises Fenced), then
-    the permit, then the write."""
+    file (with folder, those under it); one whose bytes are not those
+    written last (changed or gone: a late write of another holder) is
+    written again from memory.  Returns the paths found late, each
+    republished.  An unreadable file is looked at next time; Fenced (no
+    permit) goes to the caller.  Review of S3, F3: before each republish
+    before_write(path) (the guard's look for a newer epoch: the file may be
+    a newer holder's, which raises Fenced), then the permit, then the
+    write."""
     late = []
+    under = None if folder is None else os.path.join(os.path.abspath(folder), '')
     for path in list(_written):
-        with _owned_lock:
+        if under is not None and not path.startswith(under):
+            continue
+        with _owned_lock(path):
             entry = _written.get(path)
             if entry is None:
                 continue

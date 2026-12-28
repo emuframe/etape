@@ -90,15 +90,16 @@ def load_counted(directory):
         return 0, 0
     base = os.path.abspath(directory)
     loaded = truncated = 0
-    ha = durability.ha_identity()
+    shared = durability.shared_identity(base)
     with durability._EVIDENCE_LOCK:
         for name, item in entries.items():
             if not (isinstance(item, list) and len(item) == 2 and _valid(name, item[0], item[1])):
                 continue
             identity = tuple(item[0])
-            if ha:
-                # S3 (HA2_DESIGN 4.2): the identity another node sees too
-                # (no ctime, no device); none without a file id.
+            if shared:
+                # S3 (HA2_DESIGN 4.2) and design 145.4: the identity another
+                # node, or this one after a remount, sees too (no ctime, no
+                # device); none without a file id.
                 identity = (identity[0], identity[1], 0, identity[3], 0)
                 if not durability.keepable(identity):
                     continue

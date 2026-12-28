@@ -66,7 +66,7 @@ accepts, and a loop of SL remounts would end like the NL one, with a
 reason of its own (reason_of).  None of those is documented or seen where
 the library checks the VOL1 of what it mounts: z/OS and DFSMSrmm end the
 job of a specific request they reject (EDG4006E, IEC145I 413-08; design
-132.15, docs/reviews/AN_REV18_P21_20261125.md), but a tape management
+132.15), but a tape management
 system or an installation exit may reject the right volume and have it
 mounted again (the volume mount exit: return code 8, DFSMS Installation
 Exits), and the operator would see exactly what is counted here.

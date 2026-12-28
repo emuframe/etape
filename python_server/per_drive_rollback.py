@@ -65,16 +65,17 @@ from pathlib import Path
 
 import aws_format
 import aws_index
+import per_drive_cloudstate as cloudstate
 import per_drive_fence as fence
 import per_drive_tapefiles as tapefiles
 import per_drive_writepoint as writepoint
 from per_drive_durability import (EvidenceAborted, Ledger, RecoveryRequired, _compute_evidence,
-                                  canonical, committed_prefix, forget_evidence, record_evidence,
-                                  replace_file, sync_directory, validate_volume)
+                                  canonical, committed_prefix, confirm_written, forget_evidence,
+                                  record_evidence, replace_file, sync_directory, validate_volume)
 from per_drive_layout import state_path
 from per_drive_publication import publish_committed
 from per_drive_release import (RELEASED, RMM_JOURNAL, ReleaseRefused, _state, cut_write,
-                               out_of_scratch, rmm_left)
+                               out_of_scratch, rmm_left, without_image)
 from per_drive_replacement import (APPROVALS, QUARANTINE, REPLACED, _lines, _sha256, append,
                                    carried_out, mark_key, ordered, still_ordered, volume_files,
                                    whole_lines)
@@ -383,17 +384,22 @@ def _standing(directory, volume, digest):
     if found['state'] == 'REJECTED':
         # What the release takes: its last line damaged, after one that reads.
         released = found['damage']['last'] and ledger.latest is not None
+        instead = ('replace it' if cloudstate.unrooted_copy(directory, volume) is None
+                   else cloudstate.rebuild_text(volume))
         raise RollbackRefused(409, f'{volume}: line {found["damage"]["line"]} of its ledger cannot '
                                    f'be read ({found["damage"]["reason"]}) and may be a later '
                                    'commit: ' + ('release it (its image may be its last commit) or '
-                                                 if released else '') + 'replace it')
+                                                 if released else '') + instead)
     committed = ledger.latest['image']
     image = Path(directory) / f'{volume}.aws'
     if committed['name'] != image.name:
         raise RollbackRefused(409, f'{volume}: its last commit is whole and not published: '
                                    'release it')
+    if cloudstate.in_cloud(directory, volume, ledger) is not None:
+        raise RollbackRefused(409, cloudstate.recall_text(volume))
     if not image.is_file() or image.is_symlink():
-        raise RollbackRefused(409, f'{volume}: its image is missing: replace it')
+        raise RollbackRefused(409, f'{volume}: its image is missing: ' + without_image(
+            directory, volume, found['state'], committed, 'replace it'))
     if not found['uncommitted']:
         if image.stat().st_size > committed['size'] + len(aws_format.AWS_SCRATCH_TRAILER):
             raise RollbackRefused(409, f'{volume}: no write was cut and its ledger is older than '
@@ -445,7 +451,8 @@ def _look(directory, volume, digest=None, abort=None, scratch=False, listed=None
     prefix = committed_prefix(directory, volume, committed, abort=abort)
     if prefix['prefix'] != 'ok':
         raise RollbackRefused(409, f'{volume}: its image does not begin with its last commit '
-                                   f'({prefix["prefix"]}): replace it')
+                                   f'({prefix["prefix"]}): ' + without_image(
+                                       directory, volume, found['state'], committed, 'replace it'))
     path = directory / f'{volume}.aws'
     last = _final_tape_mark(path, committed['size']) if prefix.get('final_tapemark_replaced') else b''
     index = aws_index.Index()
@@ -561,7 +568,13 @@ def _keep_original(directory, volume, folder, original):
             _copy(stream.read, temporary)
         if not _is(temporary, original):
             raise RecoveryRequired('RECOVERY REQUIRED: the copy of the original differs')
+        _confirm(temporary, original, directory)
         replace_file(temporary, target)
+
+
+def _confirm(path, evidence, directory):
+    if not confirm_written(path, evidence, directory):
+        raise RecoveryRequired('RECOVERY REQUIRED: THE FILE SERVER DOES NOT HOLD WHAT WAS WRITTEN')
 
 
 def _is(path, original):
@@ -581,6 +594,7 @@ def _replace_image(look, volume, order):
     if _compute_evidence(pending_image, pending_image.name) != dict(committed,
                                                                    name=pending_image.name):
         raise RecoveryRequired('RECOVERY REQUIRED: the new image is not the committed one')
+    _confirm(pending_image, committed, directory)
     replace_file(pending_image, stable)
     _sync_file(stable)
     sync_directory(directory)

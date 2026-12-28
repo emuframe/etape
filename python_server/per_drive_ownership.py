@@ -23,6 +23,11 @@ class UntouchedError(OwnershipError):
     not mark the volume recovery_required for it."""
 
 
+class RecallNeeded(UntouchedError):
+    """Design 146.9: the volume's image is only in the cloud: nothing is
+    mounted until it is back."""
+
+
 def _posix_try_lock(fd):
     """D128 (#401): the folder lock on Linux and other POSIX systems.
     flock(), not lockf()/fcntl(): a flock lock belongs to the open file
@@ -77,18 +82,18 @@ class FolderLock:
 def folder_lock_held(directory):
     """Design 103 (review of S3, F1): whether another process holds the
     FolderLock of `directory` (a server without "ha").  Its lock file is
-    opened read-only, never made (no file: nobody holds it), its byte is
-    tried and let go at once.  D128 (#401): the same off Windows, with
+    never made (no file: nobody holds it) nor written; its byte is tried
+    and let go at once.  D203: opened for reading and writing, for NFSv4
+    refuses an exclusive lock of a file opened to read (EBADF).  D128 (#401): the same off Windows, with
     flock (a lock of another open file description, this process's own
     included, is held)."""
-    # Literal read-only flags in each call, as the write gate
-    # (test_ha2_write_gate) reads them; O_BINARY exists only on Windows.
+    # O_BINARY exists only on Windows.
     path = Path(directory) / '.etape-server.lock'
     try:
         if os.name == 'nt':
-            fd = os.open(path, os.O_RDONLY | os.O_BINARY)
+            fd = os.open(path, os.O_RDWR | os.O_BINARY)
         else:
-            fd = os.open(path, os.O_RDONLY)
+            fd = os.open(path, os.O_RDWR)
     except FileNotFoundError:
         return False
     if os.name != 'nt':
@@ -166,6 +171,7 @@ class OwnershipCatalog:
     # 32c (11-10): a mount of a volume held for maintenance (the periodic
     # scratch reclaim, under 2 s per volume) waits this long, then fails.
     MAINTENANCE_WAIT = 60.0
+    RETIREMENT_WAIT = 10.0      # under the 15 s an MNTS has with SERVERIP2
 
     def __init__(self):
         self._lock = threading.Lock()
@@ -280,19 +286,32 @@ class OwnershipCatalog:
                 self._retiring_devices.add(state.key)
                 self._condition.notify_all()
 
+    def _being_retired(self, volume, session):
+        """True while the session that has the volume is ending."""
+        entry = self._volumes.get(volume)
+        return (entry is not None and not entry.recovery_required
+                and entry.owner.session != session
+                and unit_key(entry.system, entry.owner.device) in self._retiring_devices)
+
     def mount(self, session, mount, volume, mode='R'):
         if not isinstance(volume, str) or not re.fullmatch(r'[A-Z0-9]{6}', volume):
             raise OwnershipError('Invalid volume')
         if type(mount) is not int or not 0 < mount < 2**64 or mode not in ('R', 'W'):
             raise OwnershipError('Invalid mount identity or mode')
         with self._lock:
-            deadline = None
-            while volume in self._maintenance:
-                # 32c: being reclaimed; it ends in a moment, then the mount
-                # gets the fresh image (RMM picks scratch from that pool).
-                if deadline is None:
-                    deadline = time.monotonic() + self.MAINTENANCE_WAIT
-                remaining = deadline - time.monotonic()
+            started = time.monotonic()
+            while True:
+                if volume in self._maintenance:
+                    # 32c: being reclaimed; it ends in a moment, then the mount
+                    # gets the fresh image (RMM picks scratch from that pool).
+                    bound = self.MAINTENANCE_WAIT
+                elif self._being_retired(volume, session):
+                    # Design 145.1 (R8): its last session is ending in a
+                    # worker; before D201 no other request ran meanwhile.
+                    bound = self.RETIREMENT_WAIT
+                else:
+                    break
+                remaining = started + bound - time.monotonic()
                 if remaining <= 0:
                     raise OwnershipError('VOLUME IN USE')
                 self._condition.wait(remaining)
@@ -348,7 +367,9 @@ class OwnershipCatalog:
                         entry.recovery_required = True
                 raise
 
-    def detach(self, owner, volume, persist_and_validate):
+    def detach(self, owner, volume, persist_and_validate, refused=False):
+        """The mount ends and the volume is free; refused: free of this
+        session, and retained with none (as retain() leaves it)."""
         entry = self._lookup(owner, volume)
         with entry.lock:
             self._validate(entry)
@@ -365,7 +386,11 @@ class OwnershipCatalog:
                 if state is None:
                     entry.recovery_required = True
                     raise OwnershipError('RECOVERY REQUIRED: session closed during detach')
-                del self._volumes[volume]
+                if refused:
+                    self._volumes[volume] = Mount(Owner(b'', 0, 0), volume, entry.mode,
+                                                  recovery_required=True)
+                else:
+                    del self._volumes[volume]
                 state.volume = None
 
     def disconnect(self, session, retire_clean=None):

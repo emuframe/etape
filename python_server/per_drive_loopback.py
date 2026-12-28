@@ -5,7 +5,7 @@ sockets.  A complete request is detached from the selector while one of the
 bounded workers executes the tape operation.  This preserves strict ordering
 per drive without allowing a slow image operation to expire the other drives.
 """
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait as wait_futures
 from per_drive_events import TRACED_COMMANDS
 
 # Design 44 (D13): sixteen unit sessions and the control session.
@@ -27,7 +27,8 @@ import socket
 import sys
 import time
 
-from per_drive_protocol import Decoder, ProtocolError, helo_system
+from per_drive_progress import Beat, watched
+from per_drive_protocol import HEADER, VERSION, Decoder, ProtocolError, helo_system
 from per_drive_ownership import unit_key
 
 # Design 91a (91.10): what the listener's selector can watch.  CPython's
@@ -81,8 +82,22 @@ class Connection:
     # out) and, with CAP_PIPE, the WBAS that wait behind it (depth - 1).
     running: bytes = b''
     queued: list = field(default_factory=list)
+    # D207: the running request's work, when it was last seen to move, when
+    # the client last had a byte, and how many of its answer it has already.
+    beat: Beat = field(default_factory=Beat)
+    counted: int = 0
+    moved: float = 0.0
+    heard: float = 0.0
+    early: int = 0
     preamble_pending: bool = False      # design 103: a door's preamble may come first
 
+
+# D207 (design 152): the driver gives an exchange up after 60 s without a
+# byte of its answer.  One that takes longer, while its work moves, is given
+# these one at a time: every answer begins with them.
+ANSWER_START = HEADER.pack(b'ETP2', VERSION, 1, 0, 0, 0, bytes(16), 0, 0, bytes(4))[:8]
+ALIVE_EVERY = 45.0
+ALIVE_MOVED = 10.0          # its work moved so lately
 
 PREAMBLE_MAGIC = b'ETPD'
 PREAMBLE_SIZE = 24
@@ -207,9 +222,25 @@ class DriveSocketServer:
         self.quarantined_devices = set()
         self.accepting = True
         # There can be at most one request per accepted drive session and at
-        # most max_sessions accepted sessions.  Workers never touch sockets.
-        self.executor = ThreadPoolExecutor(max_workers=max_sessions,
+        # most max_sessions accepted sessions, and as many again whose peer
+        # is gone and whose request has not ended (`leaving`).  Workers
+        # never touch sockets.
+        self.executor = ThreadPoolExecutor(max_workers=2 * max_sessions,
                                            thread_name_prefix='etape-drive')
+        # Design 145.1 (R4): the sockets of those last ones.  They are out of
+        # the selector and take no place in the table: with a library's
+        # folder hung, its units would fill it and no unit of any library,
+        # nor a control session, could come back.
+        self.leaving = set()
+        # Design 145.1 (R5): the services the orderly stop left running.
+        self.stuck = []
+        # D201 (design 145.1): the sessions being closed, (Connection,
+        # its future).  A close reads and writes the volume's ledger and image;
+        # done here, in the thread of every session, a folder that did not
+        # answer stopped the units of every library.
+        self.retiring = []
+        self.retirer = ThreadPoolExecutor(max_workers=max_sessions,
+                                          thread_name_prefix='etape-retire')
 
     def _observe(self, connection, event, **detail):
         if self.event_sink is not None and connection.trace_identity is not None:
@@ -219,6 +250,10 @@ class DriveSocketServer:
                 # Diagnostic failure must not alter transport/tape result.
                 self.diagnostic_errors += 1
 
+    def _sessions(self):
+        """The sessions that take a place: not those that are leaving."""
+        return len(self.connections) - len(self.leaving)
+
     def _pace_listener(self):
         """D33: watch the listener only while a session can be admitted.
         A successor waits in the listen backlog, as before, until a
@@ -227,7 +262,7 @@ class DriveSocketServer:
             return
         # D130: and while it rests after an accept() that failed for lack
         # of resources (a pending connection keeps it readable).
-        full = (len(self.connections) >= self.max_sessions
+        full = (self._sessions() >= self.max_sessions
                 or time.monotonic() < self._accept_resume)
         if full and not self._listener_paused:
             self.selector.unregister(self.listener)
@@ -336,6 +371,12 @@ class DriveSocketServer:
         system = getattr(service, 'system', None)
         return device if system is None or device is None else unit_key(system, device)
 
+    @staticmethod
+    def _unit_name(service):
+        system = getattr(service, 'system', None)
+        number = '????' if service.device is None else f'{service.device:04X}'
+        return f'{system}:{number}' if system else number
+
     def _helo_key(self, frame):
         """Design 91a: the unit key a HELO asks for: (system, device) when
         the server names systems and the HELO names one, else its device."""
@@ -360,10 +401,14 @@ class DriveSocketServer:
 
     @property
     def drained(self):
-        return (self.closed and not self.connections and not self.pending_closes
-                and not self.pending_retirements)
+        return (self.closed and not self.connections and not self.retiring
+                and not self.pending_closes and not self.pending_retirements)
 
     def _drop(self, connection):
+        """End a session.  Here only what is of the socket and of memory: its
+        unit is marked as retiring (a successor's HELO waits for it, in its
+        worker) and the socket is closed.  What it had mounted is retired in
+        a worker of its own (D201), and _finish_retirements takes the result."""
         if connection.retired:
             return
         if connection.future is not None:
@@ -380,20 +425,16 @@ class DriveSocketServer:
                 pass
         finally:
             self.connections.pop(sock, None)
+            self.leaving.discard(sock)
             try:
-                error = getattr(connection.service, 'retirement_error', None)
-                shared_failure = False
-                try:
-                    connection.service.close()
-                except Exception as exc:
-                    error = type(exc).__name__
-                    shared_failure = isinstance(exc, StoreUnavailable)
-                if error is not None:
-                    self.pending_retirements.append(PendingRetirement(connection.service, error))
-                    if shared_failure:
-                        self._stop_admission()
-                    else:
-                        self._quarantine(self._service_key(connection.service))
+                if getattr(connection.service, 'token', None) is None:
+                    # No session in the store: nothing to wait for.
+                    self._retired(connection, self._close_service(connection.service))
+                else:
+                    self._mark_retiring(connection)
+                    future = self.retirer.submit(self._close_service, connection.service)
+                    self.retiring.append((connection, future))
+                    future.add_done_callback(self._wake)
             finally:
                 try:
                     sock.shutdown(socket.SHUT_RDWR)
@@ -402,6 +443,48 @@ class DriveSocketServer:
                 # Design 91a: a close in doubt fences this session's unit key
                 # ((system, device) for a system's), as its other fences.
                 self._close_socket(sock, self._service_key(connection.service))
+
+    def _mark_retiring(self, connection):
+        """The unit retires from now: a HELO read after this one waits for it
+        (open_session), never DEVICE IN USE."""
+        try:
+            connection.service.begin_retirement()
+        except Exception as exc:
+            connection.service.retirement_error = type(exc).__name__
+            if isinstance(exc, StoreUnavailable):
+                self._stop_admission()
+
+    @staticmethod
+    def _close_service(service):
+        """In its worker: (the retirement's error or None, whether it is the
+        whole store's)."""
+        error, shared = getattr(service, 'retirement_error', None), False
+        try:
+            service.close()
+        except Exception as exc:
+            error, shared = type(exc).__name__, isinstance(exc, StoreUnavailable)
+        return error, shared
+
+    def _retired(self, connection, result):
+        """In the selector's thread: a failed retirement fences its unit, or
+        the admission when it was the store's."""
+        error, shared = result
+        if error is None:
+            return
+        self.pending_retirements.append(PendingRetirement(connection.service, error))
+        if shared:
+            self._stop_admission()
+        else:
+            self._quarantine(self._service_key(connection.service))
+
+    def _finish_retirements(self):
+        """Take the retirements that ended."""
+        ended = [item for item in self.retiring if item[1].done()]
+        for item in ended:
+            connection, future = item
+            result = future.result()
+            self.retiring.remove(item)
+            self._retired(connection, result)
 
     @staticmethod
     def _may_queue(connection):
@@ -458,8 +541,36 @@ class DriveSocketServer:
         # is transport state, not cancellation of an accepted image action.
         self.selector.modify(connection.socket, selectors.EVENT_READ, connection)
         connection.deadline = float('inf')
-        connection.future = self.executor.submit(connection.service.handle, frame)
+        connection.beat, connection.counted, connection.early = Beat(), 0, 0
+        connection.heard = connection.moved = time.monotonic()
+        connection.future = self.executor.submit(self._work, connection.service, frame,
+                                                 connection.beat)
         connection.future.add_done_callback(self._wake)
+
+    @staticmethod
+    def _work(service, frame, beat):
+        with watched(beat):
+            return service.handle(frame)
+
+    def _say_it_goes_on(self, connection, now):
+        """D207: a byte of the answer to a client that has waited ALIVE_EVERY
+        for one, while the work of its request moves.  A HELO never waits
+        like that: its client is not known yet."""
+        if connection.beat.count != connection.counted:
+            connection.counted, connection.moved = connection.beat.count, now
+        if (now - connection.heard < ALIVE_EVERY or now - connection.moved > ALIVE_MOVED
+                or connection.early == len(ANSWER_START) or connection.peer_closed
+                or connection.running == b'HELO'):
+            return
+        try:
+            connection.early += connection.socket.send(
+                ANSWER_START[connection.early:connection.early + 1])
+        except OSError:
+            return                          # its reading side says what happened
+        connection.heard = now
+        logging.info('ETP2 %s device=%s goes on: its answer has waited %.0f s',
+                     connection.running.decode('ascii', 'replace'),
+                     self._unit_name(connection.service), ALIVE_EVERY * connection.early)
 
     def _helo_refused(self, connection, frame):
         """D136 (design 114.3): True when the worker will refuse this HELO
@@ -533,6 +644,7 @@ class DriveSocketServer:
         if connection.peer_closed:
             return
         connection.peer_closed = True
+        self.leaving.add(connection.socket)
         try:
             connection.service.begin_retirement()
         except Exception as exc:
@@ -552,9 +664,12 @@ class DriveSocketServer:
 
     def _complete_workers(self):
         """Publish completed worker results from the socket-owner thread."""
+        self._finish_retirements()
         for connection in list(self.connections.values()):
             future = connection.future
             if future is None or not future.done():
+                continue
+            if self.retiring and self._successor_too_soon(connection):
                 continue
             connection.future = None
             try:
@@ -574,7 +689,7 @@ class DriveSocketServer:
                         and getattr(connection.service, 'pipe', False)):
                     connection.decoder.pipeline = True      # P22 B: CAP_PIPE granted
                 connection.output = response.encode()
-                connection.sent = 0
+                connection.sent, connection.early = connection.early, 0     # D207
                 if connection.peer_closed:
                     # The accepted operation completed exactly once, but its
                     # peer disappeared.  Retire before admitting a successor.
@@ -597,26 +712,56 @@ class DriveSocketServer:
                     self.connection_errors.append(type(exc).__name__)
                 self._drop(connection)
 
-    def _finish_workers_for_shutdown(self):
-        """Wait for accepted operations before closing their service state.
+    def _successor_too_soon(self, connection):
+        """Design 145.1 (R17): a HELO accepted while the retirement of its
+        unit's last session has not been taken yet waits for the next pass:
+        if that one failed, the unit is fenced before anyone is admitted."""
+        if connection.running != b'HELO' or connection.future.exception() is not None:
+            return False
+        if connection.future.result().status != 0:
+            return False
+        key = self._service_key(connection.service)
+        return any(self._service_key(old.service) == key for old, _ in self.retiring)
+
+    # Under the 120 s the service managers give the stop (deploy/).
+    STOP_WAIT = 60.0
+
+    def _finish_for_shutdown(self):
+        """End every session: each one's accepted operation, then what it had
+        mounted.
 
         Python futures cannot safely cancel a filesystem operation which may
         already have modified an image.  Shutdown therefore stops admission,
         waits for every accepted operation exactly once, and discards only its
         unsent response before retiring the associated session.
+
+        Design 145.1 (R5): STOP_WAIT seconds in all.  What has not ended by
+        then waits for a folder that does not answer: it goes to `stuck` and
+        the process ends without it.
         """
-        for connection in list(self.connections.values()):
-            future = connection.future
-            if future is None:
-                continue
-            try:
-                future.result()
-            except Exception as exc:
-                if (not isinstance(exc, (ProtocolError, OSError))
-                        and len(self.connection_errors) < 16):
-                    self.connection_errors.append(type(exc).__name__)
-            finally:
-                connection.future = None
+        deadline = time.monotonic() + self.STOP_WAIT
+        while True:
+            for connection in list(self.connections.values()):
+                future = connection.future
+                if future is not None:
+                    if not future.done():
+                        continue
+                    exc = future.exception()
+                    if (exc is not None and not isinstance(exc, (ProtocolError, OSError))
+                            and len(self.connection_errors) < 16):
+                        self.connection_errors.append(type(exc).__name__)
+                    connection.future = None
+                self._drop(connection)
+            self._finish_retirements()
+            running = {c.future: c.service for c in self.connections.values()}
+            running.update((future, c.service) for c, future in self.retiring)
+            if not running:
+                return
+            left = deadline - time.monotonic()
+            if left <= 0:
+                self.stuck = list(running.values())
+                return
+            wait_futures(running, left, return_when=FIRST_COMPLETED)
 
     def run(self, stop):
         """Run in one owner thread; stop is a threading.Event supplied by harness."""
@@ -643,7 +788,7 @@ class DriveSocketServer:
                         # control session, P25).  A successor remains in the
                         # bounded listen backlog until EOF and its accepted
                         # operation retire the old session.
-                        if len(self.connections) >= self.max_sessions:
+                        if self._sessions() >= self.max_sessions:
                             continue
                         # D130 (#404): an OSError here (EMFILE, a pending
                         # network error of the new connection) is that
@@ -754,17 +899,25 @@ class DriveSocketServer:
                 for connection in list(self.connections.values()):
                     if now >= connection.deadline:
                         self._drop(connection)
+                    elif connection.future is not None:
+                        self._say_it_goes_on(connection, now)
         except BaseException as exc:
             self.errors.append(exc)
             raise
         finally:
             self._stop_admission()
-            self._finish_workers_for_shutdown()
-            for connection in list(self.connections.values()):
-                self._drop(connection)
+            self._finish_for_shutdown()
+            self.retirer.shutdown(wait=not self.stuck)
             self._close_socket(self.listener)
             self.selector.close()
-            self.executor.shutdown(wait=True, cancel_futures=False)
-            self._wake_r.close()
-            self._wake_w.close()
-            self.closed = True
+            self.executor.shutdown(wait=not self.stuck, cancel_futures=False)
+            if self.stuck:
+                # `closed` stays False: a writer is alive (still_running).
+                logging.error('ETAPE SERVER STOPS WITH %d SESSIONS THAT DID NOT END IN %.0f S '
+                              '(UNITS %s): THEIR FOLDER DOES NOT ANSWER, THE NEXT START '
+                              'RECOVERS THEIR VOLUMES', len(self.stuck), self.STOP_WAIT,
+                              ' '.join(self._unit_name(service) for service in self.stuck))
+            else:
+                self._wake_r.close()
+                self._wake_w.close()
+                self.closed = True

@@ -13,8 +13,10 @@
 # Layout assumed here: Python 3.11 or later as /usr/bin/python3 (else its
 # path in ExecStart); the repository (python_server/, tools/, web/dist)
 # in /opt/etape, read only; the configuration /srv/etape/etape.json and
-# one folder per library under /srv/etape (a local file system: ext4 or
-# xfs); the log in /var/log/etape (systemd makes it, LogsDirectory=).
+# one folder per library under /srv/etape (a local file system, ext4 or
+# xfs, or a network folder, with "storage": "network" in its library:
+# ETAPE_ADMIN_GUIDE.md, 4.3.2); the log in /var/log/etape (systemd makes
+# it, LogsDirectory=).
 #
 # The server's log goes to /var/log/etape/etape-server.log, rotated by the
 # server itself (--log-max-bytes, --log-backups: no logrotate needed); its

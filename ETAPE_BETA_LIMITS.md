@@ -1,6 +1,6 @@
 # Emuframe Tape Server (ETAPE): limites conocidos de la beta
 
-Lo que ETAPE 0.1.3 no hace todavia, lo que no esta medido y lo que hay que
+Lo que ETAPE 0.1.4 no hace todavia, lo que no esta medido y lo que hay que
 saber antes de ponerlo delante de trabajo real.  Cada punto dice que pasa,
 que hacer y donde esta el detalle.  ETAPE no es un producto de IBM: IBM no
 lo soporta ni lo respalda (`ETAPE_ZOS_INTERFACES.md`, 4).
@@ -31,8 +31,16 @@ English: `ETAPE_BETA_LIMITS.en.md`.
 - **El servidor de cintas en Windows** vigila como mucho 510 sesiones a la
   vez: con mas unidades lo avisa al arrancar y una unidad de mas espera a
   que acabe otra sesion.  Para mas, Linux (probado con 512 unidades).
-- **Las imagenes, en un sistema de ficheros local** (NTFS, ext4, xfs).  No
-  hay almacenamiento de objetos.
+- **Las imagenes, en un disco local** (NTFS, ext4, xfs) **o en una carpeta de
+  red.**  SMB esta probado con el servidor de cintas en Windows y un servidor
+  de ficheros de otra maquina; desde Linux o un contenedor, NFS y los equipos
+  de otros fabricantes, no.  Ampliar una cinta de muchos GB
+  (`DISP=MOD`) en una carpeta lenta puede tardar mas de lo que z/OS espera.
+  Antes de usarla: guia de administracion, 4.3.2.
+- **El nivel de nube (S3)** esta probado con el servidor de cintas en Windows y
+  un almacen de pruebas propio, no desde Linux o un contenedor ni con el
+  almacen de un proveedor: empezar por `etape_cloud.py probe` y por copias, sin
+  `evict` (guia, 4.3.3).  Las clases de archivo no se admiten.
 - **Contenedor:** la imagen se construye desde el repositorio
   (`docker/Dockerfile`, `INSTALL.md` 5.2); no hay imagen publicada ni
   despliegue para orquestadores.
@@ -50,6 +58,10 @@ English: `ETAPE_BETA_LIMITS.en.md`.
   y la lista de direcciones de cada sistema (`ETAPE_ADMIN_GUIDE.md`,
   4.5.1).  TLS con AT-TLS de z/OS esta previsto para despues de la beta
   (4.5.2).
+- **ETAPE no cifra las copias de la nube.**  Viajan por HTTPS, y en el bucket
+  estan las imagenes de las cintas tal cual: activar el cifrado del propio
+  almacen y limitar quien puede leer el bucket (`ETAPE_ADMIN_GUIDE.md`,
+  4.3.3).
 - **RACF sin documentar.**  Las autorizaciones que necesita el usuario de
   la STC (DFSMSrmm por EDGXCI, el VARY de sus unidades, la orden que la
   salida de RMM da por MGCRE) no se han medido con un usuario restringido

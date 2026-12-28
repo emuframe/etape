@@ -8,5 +8,7 @@
 !tools/etape_users.py
 !tools/etape_health.py
 !tools/etape_diag.py
+!tools/etape_storage.py
+!tools/etape_cloud.py
 !web/dist
 !web/dist/**

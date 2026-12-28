@@ -5,6 +5,7 @@ each library opens its own store and services, a router binds each HELO."""
 import argparse
 from contextlib import ExitStack
 from dataclasses import replace
+from functools import partial
 import json
 import os
 from pathlib import Path
@@ -21,17 +22,22 @@ from per_drive_drain import Admission, Drain
 from per_drive_api import AdminJournal, ManagementApi
 import per_drive_lab
 import per_drive_logging
+import per_drive_cloudstate
+import per_drive_cutorder
+import per_drive_fence
+from per_drive_cloudconfig import CredentialSource
 from per_drive_ownership import folder_lock_held
 from per_drive_process import (StartRefused, apply_umask, cap_for_select, check_sessions,
                                parse_umask, raise_open_file_limit)
 from per_drive_ha import (EXIT_NOT_HOLDER, TEST_HOLD_START, Holder, HaRefused, LeaseHeld,
-                          NotTheHolder, OwnedFileGuard, check_unleased, parse_takeover,
-                          still_running)
+                          NotTheHolder, OwnedFileGuard, check_unleased, emit_json, exit_now,
+                          parse_takeover, still_running)
 from per_drive_lease import LeaseError, MAX_EPOCH, check_node
 from per_drive_library import LibraryRouter
 from per_drive_loopback import DriveSocketServer, session_bound
 from per_drive_policy import describe_devices
 from per_drive_store import PerDriveStore
+from per_drive_tier import CloudTier
 from per_drive_version import product_version
 from per_drive_events import RequestEvents
 from per_drive_retained import RetainedMonitor
@@ -41,15 +47,51 @@ from per_drive_rmmflow import RmmAgent
 from per_drive_replacement import HotReplacement, replace_approved
 from per_drive_rollback import close_open
 from per_drive_layout import LayoutConflict, check as check_layout, state_path
-from per_drive_scratchsync import ScratchMaintenance, open_state
+from per_drive_scratchsync import ScratchMaintenance, finish_reclaims, open_state
 from per_drive_service import test_count_skews, test_refusals
 from per_drive_scrub import ImageScrub, LibraryScrub, forget_mismatches
 from per_drive_storeid import store_identity
 from per_drive_standalone import finish_returns, open_catalog
 from per_drive_startup import recover_ledgers
+import per_drive_storage
 import per_drive_durability
 import per_drive_evidence
 import tcp_keepalive
+
+
+# Seconds for every close of a stop together.  With STOP_WAIT of the sessions
+# (per_drive_loopback) it is under the 120 s after which a service manager
+# kills the server.
+CLOSE_WAIT = 45.0
+
+
+def close_services(services):
+    """Close them (None: there is not one), in this order and in a thread of
+    their own.  Each has a bound for its threads and none for what it writes
+    last, in a folder that may not take it: False, and a line, when one is
+    still closing after CLOSE_WAIT.  What a close raised is raised once the
+    others are closed."""
+    failed, doing = [], []
+
+    def close():
+        for service in services:
+            if service is not None:
+                doing[:] = [type(service).__name__]
+                try:
+                    service.close()
+                except BaseException as exc:
+                    failed.append(exc)
+    thread = threading.Thread(target=close, name='etape-stop', daemon=True)
+    thread.start()
+    thread.join(CLOSE_WAIT)
+    if thread.is_alive():
+        logging.error('ETAPE SERVER STOPS WITH %s STILL CLOSING AFTER %g S: ITS FOLDER DOES NOT '
+                      'ANSWER; WHAT IT HAD TO SAVE IS MADE AGAIN BY THE NEXT START', *doing,
+                      CLOSE_WAIT)
+        return False
+    if failed:
+        raise failed[0]
+    return True
 
 
 def open_diagnostic_events(path):
@@ -331,16 +373,18 @@ def session_counts(server_config):
     return sum(len(lib.policy.devices) for lib in libraries), 1
 
 
-def open_store(config, holder):
+def open_store(config, holder, network=False):
     """One library's PerDriveStore; P2-4: a folder another server holds
     (its .etape-server.lock) or one this user cannot write is a
-    StartRefused with the folder, not a traceback."""
+    StartRefused with the folder, not a traceback.  network: its folder is
+    on network storage (settle_storage)."""
     try:
         return PerDriveStore(config.tape_directory, config.policy, config.compression,
                              sync_append=config.sync_append,
                              write_through=config.sync_write_through,
                              write_pipeline=config.write_pipeline,
-                             indexed=config.indexed_tapes, lock=holder is None)
+                             indexed=config.indexed_tapes, lock=holder is None,
+                             network=network)
     except PermissionError as exc:
         try:
             held = folder_lock_held(config.tape_directory)
@@ -351,6 +395,40 @@ def open_store(config, holder):
                                f'{config.tape_directory} (its .etape-server.lock)') from exc
         raise StartRefused(f'LIBRARY {config.name}: CANNOT WRITE IN {config.tape_directory}: '
                            f'{exc.strerror or exc}') from exc
+
+
+def settle_storage(config, ha=False):
+    """Design 145.4: what the library's folder is stored on, before anything
+    of it is opened: (True on network storage, its Storage).  A folder that
+    is not what the configuration says, or mounted in a way that loses data,
+    is a StartRefused.  With "ha" the store is shared: as a network one."""
+    try:
+        kind, storage = per_drive_storage.settle(config.name, config.tape_directory,
+                                                 config.storage)
+    except per_drive_storage.StorageRefused as exc:
+        raise StartRefused(str(exc)) from exc
+    network = ha or kind == per_drive_storage.NETWORK
+    per_drive_durability.set_network_folder(config.tape_directory, network)
+    return network, storage
+
+
+def check_storage(config, storage, store):
+    """Design 145.4: what the store needs of network storage, tried once at
+    the start, under the folder's lock (or the lease)."""
+    try:
+        took, read_back = per_drive_storage.check(config.tape_directory)
+    except per_drive_storage.StorageRefused as exc:
+        raise StartRefused(f'LIBRARY {config.name}: {exc}') from exc
+    if read_back and per_drive_storage.takes_groups(storage):
+        store.flush_in_groups()
+    else:
+        read_back = False
+    if not (config.sync_append and config.sync_write_through):
+        logging.warning('ETAPE LIBRARY %s: NETWORK STORAGE WITH NO "sync": {"append": true, '
+                        '"write_through": true}: EVERY FILE WRITES ITS WHOLE TAPE AGAIN', config.name)
+    print(json.dumps({'event': 'network_storage', 'library': config.name,
+                      'fstype': storage.fstype, 'source': storage.source,
+                      'check_ms': took, 'read_back': read_back}), flush=True)
 
 
 def _endpoint_text(text):
@@ -442,7 +520,12 @@ def _serve(args, configuration_path, server_config, holder, libraries):
         for index, config in enumerate(libraries):
             primary = index == 0
             library_started = time.monotonic()
-            store = stack.enter_context(open_store(config, holder))
+            network, storage = settle_storage(config, ha=holder is not None)
+            store = stack.enter_context(open_store(config, holder, network))
+            store.storage = {'kind': 'network' if network else 'local',
+                             'fstype': storage.fstype, 'source': storage.source}
+            if network:
+                check_storage(config, storage, store)
             library_mount_slots(config, store)              # design 91a
             retained = _open_library(config, store, args, primary, ha=holder is not None,
                                      tally=tally)
@@ -492,20 +575,24 @@ def _serve(args, configuration_path, server_config, holder, libraries):
         disk_space = None
         scratch_supply = None
         try:
+            # Design 146: the cloud tier, before the API and the maintenance,
+            # which ask it; the first to close, so that what it brought back
+            # is in the evidence the Keeper saves.
+            tier = open_tier(router, server_config, holder)
+            if tier is not None:
+                services.insert(0, tier)
             # The disk space of each library's folder, a warning only (the
             # API's "disk").  It never writes: not one of the services an
             # HA stop waits for (still_running).
-            disk_space = DiskSpaceMonitor.of(
-                [config for config, _, _ in opened],
-                emit=lambda event: print(json.dumps(event), flush=True)).start()
+            disk_space = DiskSpaceMonitor.of([config for config, _, _ in opened],
+                                             emit=emit_json).start()
             router.disk_space = disk_space
             # The scratch supply of the stand-alone libraries, a warning only
             # (as OAM's scratch threshold of an SMS library; the API's
             # "scratch_supply").  It only reads, like the disk space.  D156:
             # its first look an interval after this start; the API looks at
             # a library at once after each change to its volumes or scratch.
-            scratch_supply = ScratchSupplyMonitor(
-                emit=lambda event: print(json.dumps(event), flush=True))
+            scratch_supply = ScratchSupplyMonitor(emit=emit_json)
             router.scratch_supply = scratch_supply
             if any(config.standalone for config, _, _ in opened):
                 scratch_supply.start(lambda: list(router.libraries))
@@ -522,35 +609,34 @@ def _serve(args, configuration_path, server_config, holder, libraries):
                         auth = api.auth_mode()          # 76.6: token or users
                     except Exception:
                         auth = 'unavailable'
-                    print(json.dumps({'event': 'management_api', 'listening': [api.host, api.port],
-                                      'scheme': api.scheme, 'auth': auth,
-                                      'token_file': str(state_path(libraries[0].tape_directory,
-                                                                   '.etape-api-token'))}),
-                          flush=True)
+                    emit_json({'event': 'management_api', 'listening': [api.host, api.port],
+                               'scheme': api.scheme, 'auth': auth,
+                               'token_file': str(state_path(libraries[0].tape_directory,
+                                                            '.etape-api-token'))})
                 except (ValueError, OSError) as exc:
                     # P2-4: one line that says why (the tape service goes on).
-                    print(json.dumps({'event': 'management_api', 'started': False,
-                                      'reason': str(exc)}), flush=True)
+                    emit_json({'event': 'management_api', 'started': False, 'reason': str(exc)})
                     logging.error('ETAPE: MANAGEMENT API NOT STARTED: %s (the tape service goes '
                                   'on without it)', exc)
                 except Exception:
                     logging.exception('ETAPE management API not started')
+            journal = api.admin if api is not None else None
+            if tier is not None and tier.settings is not None:
+                journal = start_tier(tier, router, journal, libraries[0].tape_directory)
             if holder is not None:
                 # HA2_DESIGN 4.3: the owned-file guard, every 30 s and before
                 # each reclaim and purge pass; its errors in the admin journal.
                 # Review of S3, F3: never over a newer holder's file.
                 guard = OwnedFileGuard(
-                    journal=api.admin if api is not None else AdminJournal(libraries[0].tape_directory),
-                    emit=lambda event: print(json.dumps(event), flush=True),
-                    lease=holder.lease).start()
+                    journal=journal or AdminJournal(libraries[0].tape_directory),
+                    emit=emit_json, lease=holder.lease).start()
                 services.append(guard)
             if holder is not None:
                 # Design 103 S5 (HA2_DESIGN 5): the drain and the planned
                 # release; the MNTS admission it closes is the router's.
                 router.admission = Admission()
                 holder.drain = Drain(
-                    holder, router, stop, router.admission,
-                    emit=lambda event: print(json.dumps(event), flush=True),
+                    holder, router, stop, router.admission, emit=emit_json,
                     journal=guard.journal if guard is not None else None)
                 services.append(holder.drain)       # its thread ends at the stop (F2)
             # D130 (#404): with select() (Windows) never more live sessions
@@ -579,20 +665,25 @@ def _serve(args, configuration_path, server_config, holder, libraries):
                 # its quarantine is still purged.
                 reclaim = (replace(config.reclaim, grace_hours=None) if config.standalone
                            else config.reclaim)
-                if getattr(store, 'scratch', None) is not None and reclaim.active:
+                # Design 146.10: with a cloud tier, it also asks for the image
+                # of a SCRATCH volume that is only there and is not reclaimed.
+                cloud = getattr(store, 'cloud', None)
+                if getattr(store, 'scratch', None) is not None and (
+                        reclaim.active or cloud is not None):
                     # Design 99: the library's RMM agent is the second key.
                     services.append(ScratchMaintenance(
                         config.tape_directory, store.scratch, store.catalog, reclaim,
-                        emit=lambda event: print(json.dumps(event), flush=True),
-                        rmm=getattr(store, 'rmm', None),
-                        **({'guard': guard.check} if guard is not None else {})).start())
+                        emit=emit_json, rmm=getattr(store, 'rmm', None),
+                        **({'guard': partial(guard.check, config.tape_directory)}
+                           if guard is not None else {}),
+                        **({'recall': cloud.queue} if cloud is not None else {})).start())
                 # 32e-3 (design 32.11): approved DIRTY volumes are replaced while
                 # the server runs (startup does those approved while it was down).
                 services.append(HotReplacement(
                     config.tape_directory, store.catalog, retained,
                     # Those of now: the API registers volumes while it runs.
                     lambda store=store: store.policy.volumes,
-                    busy=store.buffered, emit=lambda event: print(json.dumps(event), flush=True),
+                    busy=store.buffered, emit=emit_json,
                     standalone=store.scratch if config.standalone else None).start())
             # Design 100: one image scrub for every library, at one rate.
             scrub = opened[0][0].image_scrub
@@ -600,8 +691,7 @@ def _serve(args, configuration_path, server_config, holder, libraries):
                 services.append(ImageScrub(
                     [LibraryScrub(config.tape_directory, store.catalog, config.policy.volumes,
                                   buffered=store.buffered) for config, store, _ in opened],
-                    days=scrub[0], mb_per_second=scrub[1],
-                    emit=lambda event: print(json.dumps(event), flush=True)).start())
+                    days=scrub[0], mb_per_second=scrub[1], emit=emit_json).start())
             config, store, _ = opened[0]
             if holder is not None:
                 hold = per_drive_lab.get(TEST_HOLD_START)
@@ -612,96 +702,133 @@ def _serve(args, configuration_path, server_config, holder, libraries):
                 # rebuilt, and journals it under this permit (ha.takeover).
                 holder.announce(tally['verified'], tally['retained'],
                                 journal=guard.journal if guard is not None else None)
-            print(json.dumps({'protocol': 'ETP2', 'version': 2, 'listening': server.address,
-                              # Design 77.2: 'version' is the protocol's.
-                              'product': product_version(),
-                              'startup_seconds': round(time.monotonic() - started, 3),
-                              'devices': len(config.policy.devices),
-                              # Design 51 (step 2): which units, e.g. 0610-061F.
-                              'units': describe_devices(config.policy.devices),
-                              'volumes': len(config.policy.volumes),
-                              'compression': config.compression.describe(),
-                              'capacity_mode': config.policy.capacity_mode,
-                              'scratch_sync': getattr(store, 'scratch', None) is not None,
-                              'scratch_reclaim_hours': config.reclaim.grace_hours,
-                              'quarantine_days': config.reclaim.quarantine_days,
-                              'scratch_maintenance': any(isinstance(x, ScratchMaintenance)
-                                                         for x in services),
-                              'rmm_agent': config.rmm_agent,
-                              'audit_journal': getattr(store, 'audit', None) is not None,
-                              'sync_append': config.sync_append,
-                              'sync_write_through': config.sync_write_through,
-                              'write_pipeline': config.write_pipeline,
-                              'indexed_tapes': config.indexed_tapes,
-                              'image_scrub': config.image_scrub,
-                              # REV16, H2: without the audit journal the
-                              # guard is armed and refuses nothing.
-                              'remount_loop': config.remount_loop.describe(
-                                  audit_journal=getattr(store, 'audit', None) is not None),
-                              'fault_append': per_drive_lab.get('ETAPE_FAULT_APPEND', ''),
-                              'rmm_pending_every': config.rmm_pending_every,
-                              'hot_replacement': True,
-                              'test_retained': per_drive_lab.get('ETAPE_TEST_RETAINED', ''),
-                              # P2-7: every lab switch, and whether they are on.
-                              'lab_switches': per_drive_lab.describe(),
-                              'test_refuse_mnts': sorted(f'{v}:{s}' + (f':{n}' if n else '')
-                                                          for v, (s, n) in test_refusals().items()),
-                              # D112 C1: the lab's count switch (empty: off).
-                              'test_mnts_count_plus1': sorted(f'{v}:{n}' for v, n in
-                                                               test_count_skews().items()),
-                              # C4/D29: limits derived from the configured units.
-                              'max_sessions': server.max_sessions,
-                              # Design 91a: the systems (absent: a server of one).
-                              # Design 91.18: and where each one's HELO may come from.
-                              **({'systems': [{'name': s.name, 'sysplex': s.sysplex,
-                                               'addresses': [str(n) for n in s.addresses]}
-                                              for s in server_config.systems]}
-                                 if server_config.systems else {}),
-                              'keepalive': list(args.keepalive) if args.keepalive else 'off',
-                              # Design 103 (S3): the node and its epoch.
-                              **({'ha': holder.describe()} if holder is not None else {}),
-                              'retransmit': args.retransmit if args.retransmit else 'off',
-                              # Design 53a: every library this server serves.
-                              'libraries': [{'name': c.name, 'library_id': c.library_id,
-                                             'drive_type': c.drive_type,
-                                             'standalone': c.standalone,
-                                             'tape_directory': str(c.tape_directory),
-                                             'units': describe_devices(c.policy.devices),
-                                             'volumes': len(c.policy.volumes),
-                                             'eccst_volumes': len(c.eccst_volumes),
-                                             'max_block': c.policy.max_block,   # design 78
-                                             'mount_slots': s.MOUNT_SLOTS,
-                                             **({'systems': list(c.systems)} if c.systems else {})}
-                                            for c, s, _ in opened]}),
-                  flush=True)
+            emit_json({'protocol': 'ETP2', 'version': 2, 'listening': server.address,
+                       # Design 77.2: 'version' is the protocol's.
+                       'product': product_version(),
+                       'startup_seconds': round(time.monotonic() - started, 3),
+                       'devices': len(config.policy.devices),
+                       # Design 51 (step 2): which units, e.g. 0610-061F.
+                       'units': describe_devices(config.policy.devices),
+                       'volumes': len(config.policy.volumes),
+                       'compression': config.compression.describe(),
+                       'capacity_mode': config.policy.capacity_mode,
+                       'scratch_sync': getattr(store, 'scratch', None) is not None,
+                       'scratch_reclaim_hours': config.reclaim.grace_hours,
+                       'quarantine_days': config.reclaim.quarantine_days,
+                       'scratch_maintenance': any(isinstance(x, ScratchMaintenance)
+                                                  for x in services),
+                       'rmm_agent': config.rmm_agent,
+                       'audit_journal': getattr(store, 'audit', None) is not None,
+                       'sync_append': config.sync_append,
+                       'sync_write_through': config.sync_write_through,
+                       'write_pipeline': config.write_pipeline,
+                       'indexed_tapes': config.indexed_tapes,
+                       'image_scrub': config.image_scrub,
+                       # REV16, H2: without the audit journal the
+                       # guard is armed and refuses nothing.
+                       'remount_loop': config.remount_loop.describe(
+                           audit_journal=getattr(store, 'audit', None) is not None),
+                       'fault_append': per_drive_lab.get('ETAPE_FAULT_APPEND', ''),
+                       'rmm_pending_every': config.rmm_pending_every,
+                       'hot_replacement': True,
+                       'test_retained': per_drive_lab.get('ETAPE_TEST_RETAINED', ''),
+                       # P2-7: every lab switch, and whether they are on.
+                       'lab_switches': per_drive_lab.describe(),
+                       'test_refuse_mnts': sorted(f'{v}:{s}' + (f':{n}' if n else '')
+                                                   for v, (s, n) in test_refusals().items()),
+                       # D112 C1: the lab's count switch (empty: off).
+                       'test_mnts_count_plus1': sorted(f'{v}:{n}' for v, n in
+                                                        test_count_skews().items()),
+                       # C4/D29: limits derived from the configured units.
+                       'max_sessions': server.max_sessions,
+                       # Design 91a: the systems (absent: a server of one).
+                       # Design 91.18: and where each one's HELO may come from.
+                       **({'systems': [{'name': s.name, 'sysplex': s.sysplex,
+                                        'addresses': [str(n) for n in s.addresses]}
+                                       for s in server_config.systems]}
+                          if server_config.systems else {}),
+                       'keepalive': list(args.keepalive) if args.keepalive else 'off',
+                       # Design 103 (S3): the node and its epoch.
+                       **({'ha': holder.describe()} if holder is not None else {}),
+                       'retransmit': args.retransmit if args.retransmit else 'off',
+                       # Design 53a: every library this server serves.
+                       'libraries': [{'name': c.name, 'library_id': c.library_id,
+                                      'drive_type': c.drive_type,
+                                      'standalone': c.standalone,
+                                      'tape_directory': str(c.tape_directory),
+                                      'units': describe_devices(c.policy.devices),
+                                      'volumes': len(c.policy.volumes),
+                                      'eccst_volumes': len(c.eccst_volumes),
+                                      'max_block': c.policy.max_block,   # design 78
+                                      'mount_slots': s.MOUNT_SLOTS,
+                                      **({'systems': list(c.systems)} if c.systems else {})}
+                                     for c, s, _ in opened]})
             if api is not None:
                 api.etp2 = server               # B2: /api/v1/ready
             server.run(stop)
         finally:
-            if api is not None:
-                api.close()
-            if disk_space is not None:
-                disk_space.close()
-            if scratch_supply is not None:
-                scratch_supply.close()
-            for service in services:
-                service.close()
-            for _, _, retained in opened:
-                if retained is not None:
-                    retained.close()
+            retained = [r for _, _, r in opened if r is not None]
+            late = not close_services([api, disk_space, scratch_supply, *services, *retained])
+            # D206: one that still reads an image holds its store.
+            late = late or bool(still_running(retained))
             if events is not None:
-                print(json.dumps({'diagnostic_events': events.close()}), flush=True)
+                emit_json({'diagnostic_events': events.close()})
             if holder is not None:
                 # Review of S3, F2: what could still write after the
                 # bounds above; RELEASED only with nothing.
-                holder.running = still_running(
-                    services + [r for _, _, r in opened if r is not None], api=api,
-                    server=server)
+                holder.running = still_running(services + retained, api=api, server=server) + (
+                    ['etape-stop'] if late else [])
         result = {'drained': server.drained, 'connection_errors': server.connection_errors,
                   'pending_closes': len(server.pending_closes),
                   'pending_retirements': len(server.pending_retirements)}
-        print(json.dumps(result), flush=True)
+        emit_json(result)
+        if server.stuck or late:
+            # Design 145.1 (R5): their threads, or a service's last write,
+            # wait for a folder that does not answer; closing the stores, or
+            # the interpreter's end, would wait for them.  With "ha", the end of any stop with a
+            # writer alive (76).
+            if holder is not None:
+                holder.release(holder.running)
+            exit_now(1, [])
         return 0 if server.drained and not server.errors else 1
+
+
+def open_tier(router, server_config, holder):
+    """Design 146: the cloud tier of these libraries, with no thread yet.  It
+    never stops the tape service: without one (None) the stores answer that
+    a tape is in the cloud, as in a server with no cloud."""
+    settings = server_config.cloud
+    try:
+        tier = CloudTier(
+            settings, None if settings is None else CredentialSource(settings.credentials_file),
+            router.by_name(), guard=holder.lease.superseded if holder is not None else None,
+            emit=emit_json)
+        for config, store in router.libraries:
+            store.cloud = tier.library(config.name)
+    except per_drive_fence.Fenced:
+        raise
+    except Exception:
+        logging.exception('ETAPE cloud tier not available: nothing is copied to the cloud nor '
+                          'brought back from it')
+        for _, store in router.libraries:
+            store.cloud = None
+        return None
+    router.cloud = tier
+    return tier
+
+
+def start_tier(tier, router, journal, directory):
+    """Its threads: neither the credentials nor the store are asked for here.
+    Returns the administration journal (the API's, or one made here)."""
+    try:
+        tier.journal = journal or AdminJournal(directory)
+        tier.start()
+    except Exception:                           # no thread: what began ends at the stop
+        logging.exception('ETAPE cloud tier not started: nothing is copied to the cloud nor '
+                          'brought back from it')
+        for _, store in router.libraries:
+            store.cloud = None
+    return tier.journal
 
 
 def library_mount_slots(config, store):
@@ -785,6 +912,13 @@ def _open_library(config, store, args, primary, ha=False, tally=None):
             store.scratch = open_state(config.tape_directory, config.policy.volumes)
         except Exception:
             logging.exception('ETAPE scratch state not available: no CAP_SCRATCH')
+    # Design 146.10: a reclaim cut in its moves, before the recovery looks for
+    # the image; and then what is left of the orders that never moved anything.
+    try:
+        finish_reclaims(config.tape_directory, getattr(store, 'scratch', None))
+        per_drive_cutorder.settle(config.tape_directory)
+    except Exception:
+        logging.exception('ETAPE orders cut half way not looked at')
     # H3 (design 59): the evidence verified before, for images whose file
     # identity has not changed since; only the others are read.
     try:
@@ -798,17 +932,28 @@ def _open_library(config, store, args, primary, ha=False, tally=None):
         forget_mismatches(config.tape_directory, config.policy.volumes)
     except Exception:
         logging.exception('ETAPE image scrub mismatches not looked at: kept evidence trusted')
+    # Design 146.7 and 146.8: an eviction cut half way gives the image its
+    # name back before the recovery looks for it.
+    try:
+        per_drive_cloudstate.settle_leftovers(config.tape_directory)
+    except Exception:
+        logging.exception('ETAPE leftovers of cut evictions and recalls not looked at')
     # 14-10: by a pool of threads (per_drive_startup), same result.
     # S3 (HA2_DESIGN 4.2): with "ha" a ledger left MOUNTED loses its kept
     # evidence first, so its recovery compares a full read of its image.
-    mounted = [] if ha else None
+    # Design 145.4 (R14): and on network storage, whose file identity
+    # says as little: a file server that restarted may have lost the end
+    # of an image whose size, time and inode are still the kept ones.
+    network = getattr(store, 'storage', {}).get('kind') == 'network'
+    mounted = [] if ha or network else None
     refused = recover_ledgers(config.tape_directory, config.policy.volumes,
                               verify_mounted=mounted)
     if config.standalone:
         # D200: a volume written whose PRIVATE never reached the disk.
         store.standalone.used_scratch(config.tape_directory, refused)
     for volume in sorted(mounted or ()):
-        print(json.dumps({'event': 'ha_verify', 'library': config.name, 'volume': volume,
+        print(json.dumps({'event': 'ha_verify' if ha else 'mounted_verify',
+                          'library': config.name, 'volume': volume,
                           'result': 'retained' if volume in refused else 'clean',
                           **({'reason': str(refused[volume])} if volume in refused else {})}),
               flush=True)
@@ -828,7 +973,8 @@ def _open_library(config, store, args, primary, ha=False, tally=None):
     # service does not depend on it: a failure is logged, not fatal.
     try:
         retained = RetainedMonitor(store.catalog, retained_path, refused,
-                                   scratch=getattr(store, 'scratch', None)).start()
+                                   scratch=getattr(store, 'scratch', None),
+                                   unread=store.verify_unread, waiting=store.waiting).start()
     except Exception:
         logging.exception('ETAPE retained-volume file not published')
         retained = None

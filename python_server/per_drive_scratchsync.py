@@ -19,6 +19,7 @@ ownership catalog against mounts, and deletes quarantine folders older
 than quarantine_days (journalled first): the product's only deletion.
 """
 import calendar
+import io
 import logging
 import threading
 import time
@@ -26,6 +27,8 @@ from contextlib import nullcontext
 from pathlib import Path
 
 import aws_format
+import per_drive_cloudstate as cloudstate
+import per_drive_cutorder as cutorder
 import per_drive_fence as fence
 import per_drive_rollback
 from per_drive_durability import (Ledger, RecoveryRequired, image_evidence, replace_file,
@@ -34,7 +37,7 @@ from per_drive_layout import state_path
 from per_drive_replacement import QUARANTINE, _sha256, append, volume_files
 from per_drive_retained import publish, read
 from per_drive_rmmflow import UNLISTED
-from per_drive_times import (QUARANTINED, by_age, entry_epoch, folder_epoch, folder_stamp, stamps,
+from per_drive_times import (QUARANTINED, entry_epoch, folder_epoch, folder_stamp, stamps,
                              utc_stamp)
 
 FILE = '.etape-scratch.json'
@@ -106,6 +109,12 @@ class ScratchState:
     def snapshot(self):
         with self.lock:
             return {v: dict(e) for v, e in self.entries.items()}
+
+    def known(self):
+        """snapshot() for who only shows it: without the lock, which a change
+        holds while it is written, for as long as the folder takes.  `entries`
+        is replaced whole, never changed."""
+        return {v: dict(e) for v, e in self.entries.items()}
 
     def add_volumes(self, volumes):
         """74d: volumes the library takes while the server runs (the
@@ -261,6 +270,50 @@ def rmm_epoch(digits):
 STUB_LABELS = 12            # VOL1 and up to 11 HDR/UHL/UVL labels
 
 
+def _label_group(stream, volume):
+    """The label group that `stream`, an AWS image, begins with (VOL1, its
+    HDR/UHL labels and their tape mark), uncompressed; the stream is left
+    after that tape mark.  None when it does not begin with one."""
+    out = bytearray()
+    prev = 0
+    for index in range(STUB_LABELS + 1):
+        try:
+            _, _, flags, data = aws_format.read_record(stream)
+        except (EOFError, ValueError):
+            return None
+        if aws_format.is_tape_mark(flags):
+            out += aws_format.pack_header(0, prev, aws_format.AWS_TM)
+            return bytes(out)
+        if flags == aws_format.AWS_DATA_ZLIB:
+            data = aws_format.expand(data)
+        elif flags != aws_format.AWS_DATA_SINGLE:
+            return None
+        label = bytes(data).decode('cp037', errors='replace')
+        if len(data) != 80 or (label[:10] != 'VOL1' + volume if index == 0
+                               else label[:3] not in ('HDR', 'UHL', 'UVL', 'VOL')):
+            return None
+        out += aws_format.pack_header(80, prev, aws_format.AWS_DATA_SINGLE) + bytes(data)
+        prev = 80
+    return None                                 # no tapemark after the labels
+
+
+def first_labels(path, volume):
+    """Design 146.5: what the cloud state keeps in "labels" when an image is
+    copied: its first label group, in hexadecimal; None without one."""
+    with open(path, 'rb') as stream:
+        group = _label_group(stream, volume)
+    return None if group is None else group.hex()
+
+
+def kept_stub(labels, volume):
+    """The label stub of a volume whose image is only in the cloud, from its
+    first_labels(); None when there is none, or it is not this volume's."""
+    if labels is None:
+        return None
+    stub = bytes.fromhex(labels)
+    return stub if _label_group(io.BytesIO(stub), volume) == stub else None
+
+
 def label_stub(path, volume):
     """The image a reclaim leaves: the first file's label group of the
     current image (VOL1, its HDR/UHL labels, the tapemark after them),
@@ -272,32 +325,12 @@ def label_stub(path, volume):
     initialised the volume; a blank image made every reclaimed volume
     unusable for scratch.  A real scratch cartridge keeps its old labels
     until it is overwritten; so does this one, without the data."""
-    out = bytearray()
-    prev = 0
     with open(path, 'rb') as stream:
-        for index in range(STUB_LABELS + 1):
-            try:
-                _, _, flags, data = aws_format.read_record(stream)
-            except (EOFError, ValueError):
-                return None
-            if aws_format.is_tape_mark(flags):
-                out += aws_format.pack_header(0, prev, aws_format.AWS_TM)
-                break
-            if flags == aws_format.AWS_DATA_ZLIB:
-                data = aws_format.expand(data)
-            elif flags != aws_format.AWS_DATA_SINGLE:
-                return None
-            label = bytes(data).decode('cp037', errors='replace')
-            if len(data) != 80 or (label[:10] != 'VOL1' + volume if index == 0
-                                   else label[:3] not in ('HDR', 'UHL', 'UVL', 'VOL')):
-                return None
-            out += aws_format.pack_header(80, prev, aws_format.AWS_DATA_SINGLE) + bytes(data)
-            prev = 80
-        else:
-            return None                         # no tapemark after the labels
-        if len(stream.read(len(aws_format.AWS_SCRATCH_TRAILER) + 1)) <= len(aws_format.AWS_SCRATCH_TRAILER):
+        group = _label_group(stream, volume)
+        if group is None or (len(stream.read(len(aws_format.AWS_SCRATCH_TRAILER) + 1))
+                             <= len(aws_format.AWS_SCRATCH_TRAILER)):
             return None                         # labels only: nothing to free
-    return bytes(out)
+    return group
 
 
 def _moved_digest(directory, volume, path):
@@ -320,13 +353,29 @@ def _moved_digest(directory, volume, path):
 
 def _pending_stub(directory, volume):
     """D64: where a reclaim keeps its label stub until the moves are done."""
-    return Path(directory) / f'.{volume}.etape-reclaim-stub'
+    return cutorder.pending_file(directory, volume, cutorder.RECLAIM)
 
 
-def _write_synced(path, data):
-    with fence.open_write(path, 'wb') as stream:
-        stream.write(data)
-        stream.fsync()
+def _whole_stub(directory, volume, folder):
+    """The pending stub of a cut reclaim is whole, or is written again (an
+    earlier version wrote it under this name): from the image that it took to
+    `folder`, or from the labels kept of one that is only in the cloud."""
+    pending = _pending_stub(directory, volume)
+    data = pending.read_bytes()
+    if _label_group(io.BytesIO(data), volume) == data:
+        return pending
+    old = folder / f'{volume}.aws'
+    if old.exists():
+        with open(old, 'rb') as stream:
+            stub = _label_group(stream, volume)
+    else:
+        state = cloudstate.read(directory, volume)
+        stub = None if state is None else kept_stub(state['labels'], volume)
+    if stub is None:
+        raise RecoveryRequired(f'RECOVERY REQUIRED: {pending.name} is not whole, and there are no '
+                               'labels to write it again from')
+    fence.write_atomic(pending, stub)
+    return pending
 
 
 def _finish_reclaim(directory, volume, now=None):
@@ -337,18 +386,13 @@ def _finish_reclaim(directory, volume, now=None):
     cut lost the digests it had taken)."""
     directory = Path(directory)
     image = directory / f'{volume}.aws'
-    pending = _pending_stub(directory, volume)
-    folders = by_age((directory / QUARANTINE).glob(f'*-{volume}-scratch'))
-    if folders:
-        target = folders[-1]
-    else:
-        stamp = folder_stamp(now)
-        target = directory / QUARANTINE / f'{stamp}-{volume}-scratch'
-        fence.make_dir(target, parents=True, exist_ok=False)
+    target = cutorder.join_folder(directory, volume, '-scratch', now)
+    pending = _whole_stub(directory, volume, target)
     for path in volume_files(directory, volume):
-        replace_file(path, target / path.name, attempts=1)
+        replace_file(path, target / path.name, attempts=cutorder.tries(path))
     replace_file(pending, image, attempts=1)
-    Ledger(directory, volume).recover()
+    Ledger(directory, volume).recover(atomic=True)
+    cloudstate.retire_copy(directory, volume, target, now)
     moved = {path.name: {'size': path.stat().st_size, 'sha256': _sha256(path), 'from': 'read'}
              for path in sorted(target.iterdir()) if path.is_file()}
     record = {'volume': volume, 't': utc_stamp(now),
@@ -361,18 +405,52 @@ def _finish_reclaim(directory, volume, now=None):
     return record
 
 
+def finish_reclaims(directory, state, now=None):
+    """D64, at the server's start: every reclaim cut in its moves is finished,
+    whatever the library reclaims now: RMM's word was taken for it, and until
+    then the volume has no image, or a ledger whose image is gone, which the
+    recovery would retain.  state: the library's scratch state, or None.
+    Returns the volumes finished; a failure is logged and the volume stays
+    as it was."""
+    done = []
+    for volume in cutorder.volumes(directory, cutorder.RECLAIM):
+        try:
+            if not cutorder.cut(directory, volume, cutorder.RECLAIM):
+                continue
+            record = _finish_reclaim(directory, volume, now)
+            if state is not None:
+                state.mark_reclaimed(volume, record['t'])
+        except fence.Fenced:
+            raise
+        except (RecoveryRequired, OSError, ValueError) as exc:
+            logging.error('ETAPE scratch reclaim of %s not finished: %s', volume, exc)
+            continue
+        done.append(volume)
+    return done
+
+
 def reclaim_kind(directory, volume):
     """Design 99: what reclaim_one would do, without doing it: 'finish' (a
-    reclaim cut after its moves, already confirmed then), 'reclaim' (a
+    reclaim cut in its moves, already confirmed then), 'reclaim' (a
     CLEAN image with data past its label group), or None (nothing to free:
     never written, labels only, not CLEAN, unreadable).  Only a 'reclaim'
-    asks RMM for its word: a volume with nothing to free costs no listing."""
+    asks RMM for its word: a volume with nothing to free costs no listing.
+    Design 146.10: a volume whose image is only in the cloud is a 'reclaim'
+    too, with the labels kept of it, or a 'recall' without them: its image
+    has to come back, for a scratch mount never waits for one.  A reclaim cut
+    before its moves had not begun: RMM is asked again."""
     directory = Path(directory)
     image = directory / f'{volume}.aws'
     try:
         validate_volume(volume)
         if not image.exists():
-            return 'finish' if _pending_stub(directory, volume).exists() else None
+            if _pending_stub(directory, volume).exists():
+                return ('finish' if cutorder.began(directory, volume, cutorder.RECLAIM)
+                        else 'reclaim')
+            state = cloudstate.in_cloud(directory, volume)
+            if state is None:
+                return None
+            return 'recall' if kept_stub(state['labels'], volume) is None else 'reclaim'
         ledger = Ledger(directory, volume)
         if ledger.latest is not None and ledger.latest['state'] != 'CLEAN':
             return None
@@ -384,42 +462,47 @@ def reclaim_kind(directory, volume):
 def reclaim_one(directory, volume, now=None):
     """Reclaim one SCRATCH volume; the journal record, or None when skipped
     (no image, a ledger that is not CLEAN, no label group, or nothing past
-    it).  The new image is the old one's label stub (label_stub)."""
+    it).  The new image is the old one's label stub (label_stub), or the one
+    kept of an image that is only in the cloud: its copy stays there, an old
+    one."""
     directory = Path(directory)
     validate_volume(volume)
     image = directory / f'{volume}.aws'
-    pending = _pending_stub(directory, volume)
+    if cutorder.cut(directory, volume, cutorder.RECLAIM):
+        return _finish_reclaim(directory, volume, now)       # D64: a cut one
+    cloud = None
     if not image.exists():
-        if pending.exists():
-            return _finish_reclaim(directory, volume, now)   # D64: a cut one
-        return None
+        cloud = cloudstate.in_cloud(directory, volume)
+        if cloud is None:
+            return None
     ledger = Ledger(directory, volume)          # RecoveryRequired if unreadable
     if ledger.latest is not None and ledger.latest['state'] != 'CLEAN':
         return None
-    stub = label_stub(image, volume)
+    stub = label_stub(image, volume) if cloud is None else kept_stub(cloud['labels'], volume)
     if stub is None:
         return None
-    # D64 (the review of 31-10): the stub first, on the disk beside the image
-    # (a name volume_files does not take), then the moves, then the stub in
-    # the image's place in one rename.  Cut after the moves, the next pass
-    # finds the stub and no image and finishes (_finish_reclaim); cut before,
-    # the image is still there and the reclaim starts again.
-    _write_synced(pending, stub)                # the label stub, never the data
-    stamp = folder_stamp(now)
-    target = directory / QUARANTINE / f'{stamp}-{volume}-scratch'
+    # D64 (the review of 31-10): the stub first (the labels, never the data),
+    # on the disk beside the image (a name volume_files does not take), then
+    # the moves, then the stub in the image's place in one rename.  Cut in the
+    # moves, the next start or pass finishes it (_finish_reclaim); cut before
+    # them, the reclaim had not begun, and starts again (per_drive_cutorder).
     files = volume_files(directory, volume)
-    fence.make_dir(target, parents=True, exist_ok=False)
     moved = {}
-    for path in files:
-        digest, source = _moved_digest(directory, volume, path)
-        moved[path.name] = {'size': path.stat().st_size, 'sha256': digest, 'from': source}
-        replace_file(path, target / path.name, attempts=1)
-    replace_file(pending, image, attempts=1)
-    Ledger(directory, volume).recover()
+    with cutorder.moves(directory, volume, cutorder.RECLAIM, stub,
+                        folder_stamp(now)) as (pending, target):
+        for path in files:
+            digest, source = _moved_digest(directory, volume, path)
+            moved[path.name] = {'size': path.stat().st_size, 'sha256': digest, 'from': source}
+            replace_file(path, target / path.name, attempts=cutorder.tries(path))
+        replace_file(pending, image, attempts=1)
+    Ledger(directory, volume).recover(atomic=True)
+    cloudstate.retire_copy(directory, volume, target, now)
     record = {'volume': volume, 't': utc_stamp(now),
               'quarantine': str(target.relative_to(directory)), 'moved': moved,
               'last_record': ledger.latest,
               'new_image': {'size': image.stat().st_size, 'sha256': _sha256(image)}}
+    if cloud is not None:                       # where its data is, and only there
+        record['cloud'] = {name: cloud['copy'][name] for name in ('generation', 'bucket', 'key')}
     append(state_path(directory, RECLAIMED), record)
     return record
 
@@ -428,8 +511,32 @@ def reclaim_one(directory, volume, now=None):
 RMM_HAS_DATA = ('MASTER', 'USER')
 
 
+def _bring_back(directory, volume, recall):
+    """Design 146.10: a SCRATCH volume that no reclaim will make its label
+    stub, and whose image is only in the cloud: its image is asked for."""
+    try:
+        if cloudstate.in_cloud(directory, volume) is not None:
+            recall(volume)
+    except fence.Fenced:
+        raise
+    except (OSError, ValueError) as exc:
+        logging.error('ETAPE scratch %s: its image could not be asked for: %s', volume, exc)
+
+
+def recall_scratch(directory, state, recall, cancelled=None):
+    """Design 146.10: in a library with no reclaim, or none that RMM can
+    confirm, every SCRATCH volume whose image is only in the cloud: a scratch
+    mount of it would be refused for ever."""
+    copied = cloudstate.volumes(directory)
+    for volume, entry in sorted(state.snapshot().items()) if copied else ():
+        if cancelled and cancelled():
+            break
+        if entry['status'] == SCRATCH and volume in copied:
+            _bring_back(directory, volume, recall)
+
+
 def reclaim_scratch(directory, state, grace_hours, now=None, limit=None, hold=None,
-                    cancelled=None, confirm=None, disputed=None, waiting=None):
+                    cancelled=None, confirm=None, disputed=None, waiting=None, recall=None):
     """Volumes SCRATCH for at least grace_hours and not reclaimed since,
     oldest first, at most limit reclaimed.  None = off.  hold(volume) is a
     context manager giving True while nobody may mount the volume (32c:
@@ -445,9 +552,13 @@ def reclaim_scratch(directory, state, grace_hours, now=None, limit=None, hold=No
     given); only 'SCRATCH' lets the volume be reclaimed; MASTER or USER
     puts it PRIVATE again (ScratchState.disputed) and calls
     disputed(volume, status); anything else leaves it alone.  confirm
-    None: the server's word alone (scratch_reclaim confirm "none")."""
+    None: the server's word alone (scratch_reclaim confirm "none").
+    recall(volume) (design 146.10): asks for the image of one that is only in
+    the cloud and is not reclaimed: no labels kept of it, or RMM cannot list
+    it."""
     if grace_hours is None:
         return []
+    recall = recall or (lambda volume: None)
     hold = hold or (lambda volume: nullcontext(True))
     cutoff = (time.time() if now is None else now) - grace_hours * 3600
     chosen = []
@@ -466,6 +577,9 @@ def reclaim_scratch(directory, state, grace_hours, now=None, limit=None, hold=No
             kind = reclaim_kind(directory, volume)
             if kind is None:
                 continue                        # nothing to free: RMM not asked
+            if kind == 'recall':
+                _bring_back(directory, volume, recall)
+                continue
             if kind != 'finish':
                 said = confirm(volume, max(since, state.returned_again.get(volume, since)))
         if said is None:
@@ -476,12 +590,16 @@ def reclaim_scratch(directory, state, grace_hours, now=None, limit=None, hold=No
         if word != 'SCRATCH' and word not in RMM_HAS_DATA:
             if word != UNLISTED:                # P3-5: the agent said it once
                 logging.info('ETAPE scratch reclaim of %s waits: RMM says %s', volume, word)
+            else:
+                _bring_back(directory, volume, recall)
             continue
         with hold(volume) as held:
             if not held or state.snapshot().get(volume) != entry:
                 continue                        # mounted, retained, or changed
             if word in RMM_HAS_DATA:
                 try:
+                    # Nothing of a reclaim that failed stands in its owner's way.
+                    cutorder.cut(directory, volume, cutorder.RECLAIM)
                     if state.disputed(volume, word, listed) and disputed is not None:
                         disputed(volume, word)
                 except fence.Fenced:
@@ -498,6 +616,7 @@ def reclaim_scratch(directory, state, grace_hours, now=None, limit=None, hold=No
                 logging.error('ETAPE scratch reclaim of %s not done: %s', volume, exc)
                 continue
             if record is None:
+                _bring_back(directory, volume, recall)
                 continue
             try:
                 state.mark_reclaimed(volume, record['t'])
@@ -585,8 +704,11 @@ class ScratchMaintenance:
     CONFIRM_DELAY = 120.0     # design 99: the next pass while RMM's word is awaited
 
     def __init__(self, directory, state, catalog, policy, emit=None,
-                 first_delay=60.0, busy_delay=30.0, rmm=None, guard=None):
+                 first_delay=60.0, busy_delay=30.0, rmm=None, guard=None, recall=None):
         self.directory, self.state, self.catalog, self.policy = directory, state, catalog, policy
+        # Design 146.10: the cloud tier's queue(), for a SCRATCH volume whose
+        # image is only there and that is not reclaimed.
+        self.recall = recall
         # Design 103 (S3, HA2_DESIGN 4.3): with "ha", the owned-file guard
         # looks before each pass; a late write it found skips the pass.
         self.guard = guard
@@ -613,10 +735,16 @@ class ScratchMaintenance:
         if self.guard is not None and self.guard():
             self.emit({'event': 'scratch_pass_skipped', 'reason': 'ha late write'})
             return [], []
+        # Design 146.10: a tape that is only in the cloud cannot come back
+        # while the file of an order that failed is there.
+        cutorder.settle(self.directory, self.catalog.maintenance)
         reclaimed = reclaim_scratch(self.directory, self.state, self.reclaim_hours, now,
                                     limit=self.policy.batch, hold=self.catalog.maintenance,
                                     cancelled=self._stop.is_set, confirm=self.confirm,
-                                    disputed=self._disputed, waiting=self.waiting)
+                                    disputed=self._disputed, waiting=self.waiting,
+                                    recall=self.recall)
+        if self.recall is not None and self.reclaim_hours is None:
+            recall_scratch(self.directory, self.state, self.recall, self._stop.is_set)
         for r in reclaimed:
             self.emit({'event': 'scratch_reclaimed', 'volume': r['volume'],
                        'quarantine': r['quarantine'], 'moved': sorted(r['moved'])})

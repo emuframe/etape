@@ -2,7 +2,7 @@
 
 For those who install, configure and operate ETAPE on z/OS.  Installation (z/OS and server requirements) is in
 `INSTALL.en.md`; the messages one by one, in `ETAPE_MESSAGES.md`.  This guide describes
-ETAPE 0.1.3.
+ETAPE 0.1.4.
 
 Spanish (the reference text): `ETAPE_ADMIN_GUIDE.md`.
 
@@ -85,7 +85,7 @@ Expected messages of the ACTIVATE: one `ETAP505I` per library range (or
 `ETAP525I` if it is stand-alone; with `DEVICES=`, `ETAP490I` with the
 pools), `ETAP510I nnn UNIT(S) VARIED ONLINE BY ETAPE`, `ETAP440I` (the
 server address, at each attempt), `ETAP014I TCP CONNECTED OK` and, the
-last one, `ETAP010I ETAPE 0.1.3 ACTIVATED` (with the product version): it
+last one, `ETAP010I ETAPE 0.1.4 ACTIVATED` (with the product version): it
 appears only when ETAPE serves its units (core, units and server).  After
 an IPL, the first ACTIVATE also says `ETAP567I` and `ETAP574I` once (the
 name/token pairs) and, with a new pass-through block, `ETAP569I`.  On a
@@ -142,10 +142,10 @@ ONLINE.
 
 1. `F ETAPESRV,DEACTIVATE`: wait for `ETAP011I`.  It varies its free units
    OFFLINE (`ETAP512I`).
-2. `P ETAPESRV`: `ETAP099I ETAPE 0.1.3 ENDED`.
+2. `P ETAPESRV`: `ETAP099I ETAPE 0.1.4 ENDED`.
 
 When it starts, the STC says the product name and its version:
-`ETAP000I EMUFRAME TAPE SERVER` and `ETAP001I ETAPE 0.1.3 STARTED`
+`ETAP000I EMUFRAME TAPE SERVER` and `ETAP001I ETAPE 0.1.4 STARTED`
 (section 11), and `ETAP005I READY FOR COMMANDS` when it accepts commands:
 from then on, `F ETAPESRV,ACTIVATE`.  It issues its VARY commands with
 IEEVARYD, without a console of its own.
@@ -477,6 +477,7 @@ and the common settings.  A repeated key is rejected.
 | `disk_space` | `{"warn_percent": 1-100, "critical_percent": 1-100, "interval_seconds": 5-3600}`, each key optional | 85, 95 and 60 | The disk space warning of each library (4.3.1): the used percent of the file system of its folder that is a warning and the one that is critical, and how many seconds between two looks.  It only warns. |
 | `logging` | `{"level", "file", "max_bytes", "backups"}`, the values of `--log-level`, `--log-file`, `--log-max-bytes` and `--log-backups`; `file` relative to the file | standard error, `INFO` | The server's log (4.1); each command-line option wins over the file's.  With `ha`, no `file`: each node gives its `--log-file`, never a file of the shared store. |
 | `service` | `{"restart": ["command", ...]}`: 1 to 4 commands of 1 to 300 characters, no control characters | none | The commands that restart the server as it is installed.  The server never runs them: the API gives them (`restart_commands` of `GET /api/v1/status`) and the web shows them in "How to apply" of the pending restart notice.  The installer writes it when it installs the service (and takes it out when it could not be installed): `["systemctl restart etape-server"]` on Linux, and on Windows `-Stop` and then `-Start` of `install-etape-service.ps1` (in PowerShell as an administrator).  In Docker it can be added by hand: `{"restart": ["docker restart -t 120 etape-server"]}` (120 s for the orderly stop; without `-t`, Docker ends the process after 10 s). |
+| `cloud` | object | absent | The S3 store of the copies (4.3.3).  It is changed only in the file. |
 | `remount_loop` | `{"enabled": bool, "limit": 2-100, "unmount_s": 0.1-60, "gap_s": 0.1-60, "cooldown_s": 1-3600}`, each key optional | on, 5, 2, 2 and 30 | The remount loop guard (6.1): the mount of a volume that z/OS rejects again and again (a cartridge requested as NL) is refused after `limit` cycles in a row of that volume on that unit, and for `cooldown_s` seconds to that same job (another job that asks for that volume on that unit is served; if the mount does not carry the job's fields, they cannot be told apart and it is refused).  A cycle is a mount unloaded within `unmount_s` seconds, with nothing written, the tape not positioned, nothing read past its first two windows and no file start in the audit trail, and requested again by the same job within `gap_s` seconds.  Before refusing, the mount waits up to 1.5 s for a file start of that volume on that unit (the audit trail comes up to a second late): if one comes, it is served.  **It needs the audit trail** (8): it refuses only while a session of that unit's system has negotiated the audit; with no audit journal (the start line then says `"refuses": false, "because": "no audit journal"`), or for 75 s after an audit exchange (AUDT) that was refused or answered late (the STC stops its audit for 60 s, `ETAP483W`), it does not refuse: it serves the mount and says so in the log (`remount loop not refused`).  Nothing on disk: a server that starts counts from zero.  `"enabled": false` turns it off.  Limits in 6.1. |
 
 Per library:
@@ -497,6 +498,8 @@ Per library:
 | `capacity_mode` | `channel` (default) or `device` | `channel`: counts the bytes as z/OS writes them; `device`: the bytes kept after compression, like a real unit with compaction. |
 | `standalone` | bool, false | Stand-alone library: the server is the catalog (6.4). |
 | `systems` | list of names from `systems` (only if the file has them, and then required) | The z/OS systems that use it (4.2.1). |
+| `storage` | `local` or `network` | Optional: where its folder is (4.3.2).  Without it, what the system says.  `network`, recommended for a NAS: the server does not start if the network folder is not mounted. |
+| `cloud` | object | Optional: whether its tapes are copied to the cloud and when they leave the disk (4.3.3).  Needs the common `cloud`. |
 | `disk_space` | `{"warn_percent", "critical_percent"}`, each key optional | Optional: its own thresholds for the disk space warning (4.3.1); the missing one, the common one.  `interval_seconds` is only the common one. |
 | `scratch_threshold` | `{"MEDIAn": 0-999999}`, the media of its `drive_type`; only in a stand-alone library | Optional: the threshold of the low-scratch warning of each medium (6.4).  A missing medium, the default one: 10 % of its volumes, rounded up (at least 2 when it has two or more; 1 when it has one).  0 turns it off.  Refused in an SMS library: its warning is OAM's (ISMF's Scratch Threshold, `CBR3660A`). |
 
@@ -582,6 +585,8 @@ In `etape-state/` of each library:
 | `.etape-rolledback.jsonl` | Volumes that the operator took back to their last committed file (6.5): who, when, what was lost and where the original is. |
 | `.VOLSER.etape-writing` | The last mount that wrote, and where its last write inside what the volume had already committed began: it tells which files would come back (6.5). |
 | `.etape-standalone.jsonl` | Changes to the stand-alone catalog. |
+| `.VOLSER.etape-cloud` | Where the copy of the volume is in the cloud, and its old copies (4.3.3).  Without it a tape that is only in the cloud cannot be mounted: do not delete it. |
+| `.etape-prune` | The last list of old copies of `etape_cloud.py prune` (4.3.3). |
 
 The times in these files, and those of the folders of `quarantine/`
 (`YYYYMMDD-HHMMSSZ-VOLSER`), are UTC and end in `Z`, as those of the API
@@ -595,7 +600,8 @@ and the audit trail.  A time with no `Z` is the machine's local time:
 volume replaced shortly before and retained again gets its `HOLD` in RMM
 later, at most the hours of difference with UTC.
 
-Only in the primary library: `.etape-api-token`, `audit/` (audit trail),
+Only in the primary library: `.etape-api-token`, `.etape-cloud-paused` (while
+the copies to the cloud are stopped: who stopped them and when), `audit/` (audit trail),
 `admin/etape-admin-YYYYMM.jsonl` (administration journal),
 `admin/etape-users.db` (users) and `admin/etape-peers.json` (registered
 servers).
@@ -612,7 +618,8 @@ the libraries' folders.
 - In the primary library, in its `etape-state/`: `admin/`
   (`etape-users.db` with its `-wal` and its `-shm`, `etape-admin-*.jsonl`,
   `etape-peers.json`), `audit/` and `.etape-api-token`.
-- Outside the folder: the API's TLS certificate and key, and the service
+- Outside the folder: the whole folder of each library whose `tape_directory`
+  is elsewhere (a NAS); the API's TLS certificate and key, and the service
   definition (the systemd unit or the options of the Windows task).
 
 How to restore (the same paths, the owner and the permissions, and
@@ -655,6 +662,341 @@ system share the reading (`per_drive_diskspace.py`).
 - It only warns: it refuses no mount and no write, and z/OS sees nothing
   new.  On a warning, free space (the space reclaim and the quarantine
   purge, 6.3) or extend the disk before it fills up.
+
+#### 4.3.2 The folder on another machine (NAS)
+
+A library's folder can be on a local disk or in a network folder (SMB or
+NFS).  The server finds out when it starts; with `"storage": "network"` in
+the library it also refuses to start if what it finds is a local disk, so
+that a NAS that is not mounted never looks like an empty library.  The web and
+the API do not take a value that would keep the server from starting: mount the
+folder first.
+
+In a network folder the server also does this:
+
+- What a job writes is flushed to the file server, read back from it and
+  compared, every 8 MB (less per tape with more than 64 mounted) and always
+  when z/OS orders a synchronize.  If it is not what was written, the job ends
+  in error instead of taking it as good.  On NFS, and where the file cannot be
+  read past the cache, each write is flushed.  It costs speed: measure it
+  first.
+- The server needs, at the top level of the file (4.2), `"sync": {"append": true, "write_through": true}`, which is
+  what the installer writes.  Without it, every synchronize writes the whole
+  tape and reads it back, and the start says so.
+- A volume that was mounted when the server went down is read whole before it
+  is taken as good.
+- When it starts it tries the folder in `etape-state` (create, append,
+  rename) and does not start if anything fails.
+- On Linux it does not start with mount options that can lose data or locks
+  without an error, and names them: `soft`, `softerr`, `nolock`,
+  `nocto` and `local_lock` in NFS; `nobrl`, `nostrictsync` and `cache=loose` in SMB.
+
+**Before using it**, with the folder empty or with tapes (the first one only
+touches a folder of its own, which it removes at the end; the other two leave
+`etape-storage-crash.dat` in the folder: remove it, and the journal, when you
+finish and before you repeat them.  `journal.txt` goes on a disk of this
+machine, never in the folder you are trying):
+
+```
+python tools/etape_storage.py FOLDER
+python tools/etape_storage.py FOLDER --crash-write journal.txt
+python tools/etape_storage.py FOLDER --crash-verify journal.txt
+```
+
+The first says whether it can be used, how fast it writes and how long each
+write takes.  The other two check that the file server does not confirm data
+it has not stored: with the second one running, restart the file server, and
+the third looks for what is missing.  If anything is, do not use it for
+tapes.  On the file server: an SMB share has to honour the flushes it is asked
+for (the option is often called `strict sync`), and an NFS export has to be
+`sync`, never `async`.  A power cut of the file server cannot be tried from
+here: its cache has to survive one.
+
+If the folder stops answering, its units wait and those of the other
+libraries go on:
+
+- If it is back within a minute, the jobs go on and notice only the wait.
+- A job that **writes** ends after that minute with an I/O error, and its volume
+  is retained (6.5): what there was since the last synchronize cannot be taken
+  as good.  A connection to the file server that is cut ends it sooner.
+- A job that **reads** waits as long as it takes (`ETAP310W`, 9.2) and goes on
+  by itself when the folder is back (`ETAP311I`).
+- A job that **asks for a tape** waits between half a minute and a minute and a
+  half: if the folder is back before that, the job goes on; if not, it ends with
+  S413 (`ETAP460I`, `ETAP052E`) and can be run again when the folder answers.
+  The unit is free.
+
+A job that adds to a tape (`DISP=MOD`) makes the server copy first what the tape
+had: with a slow folder and a tape of several GB it takes minutes.  z/OS gives up
+a request that passes 60 s with no answer at all, so the server tells it that it
+goes on while the copy moves, up to about seven minutes (the log says `goes
+on`).  For larger tapes, a new file is better than extending the last one.
+
+The server's stop waits 60 s for the units and 45 s for what
+its services save as they close; if the folder still does not answer, it ends
+with exit status 1 and names what was left; the next start checks their volumes.  Libraries are opened one after another: a
+folder that does not answer at the start delays them all.
+
+Leave the folder out of the antivirus and the indexer.  With the server as a
+Windows service, the service's account needs permission on the share: use the
+`\\machine\share` path, not a drive letter.
+
+#### 4.3.3 A cloud level (S3)
+
+The server can keep a copy of each closed tape in an S3-compatible object
+store (a provider's or your own) and, if you want, take the tapes that are not
+used off the disk.  The tape that z/OS reads or writes is always on the
+library's disk: the cloud is behind it.
+
+**1. The bucket.**  One for ETAPE, with a key that can, in that bucket, list,
+read, write and delete objects and create and abort multipart uploads.  The
+permission to list is needed: without it the store gives the same answer for an
+object that is missing and for one that is forbidden.  If the bucket keeps
+versions, the key must also be able to read the versions of the objects (on AWS,
+`s3:GetObjectVersion`): the server asks for each copy by its version, and without
+that permission none is taken as good.  Accepted classes:
+`STANDARD`, `STANDARD_IA`, `ONEZONE_IA`, `INTELLIGENT_TIERING` and
+`GLACIER_IR`; the archive ones, with hours of wait, are not.  Put no rule in the
+bucket that deletes or archives ETAPE's objects.  One is worth having: the rule
+that aborts multipart uploads not finished after 7 days; a copy that is cut can
+leave parts that no list shows and that you pay for.
+
+**2. The configuration.**  At the top level of the file:
+
+```json
+"cloud": {"endpoint": "https://s3.eu-west-1.amazonaws.com",
+          "region": "eu-west-1", "bucket": "tapes",
+          "credentials_file": "cloud.json"}
+```
+
+and in each library that copies:
+
+```json
+"cloud": {"copy": true, "copy_after_minutes": 60}
+```
+
+| Key of `cloud` | Values | Default | What it does |
+|---|---|---|---|
+| `endpoint` | `https://host[:port]` | required | The store.  `http` only to a loopback address. |
+| `region`, `bucket` | text | required | The store's. |
+| `prefix` | text that ends in `/` | `etape/` | What goes before each object. |
+| `addressing` | `path` or `virtual` | `path` | Whether the bucket goes in the path or in the host name. |
+| `credentials_file` | JSON file | the variables `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN` | `access_key_id` and `secret_access_key`, and if needed `session_token`, `proxy_user` and `proxy_password`.  Readable only by the server's account.  It is read again when it changes, with no restart. |
+| `ca_file` | PEM file | the system's | The authorities of your own store; with it, only those are accepted. |
+| `proxy` | `http://host:port` | none | The outgoing proxy. |
+| `storage_class` | those above | `STANDARD` | The class of the images. |
+| `checksum` | `sha256` or `none` | `sha256` | `none` for a store that keeps no sums; `probe` says it. |
+| `mb_per_second` | 0 or more | 0, no limit | What all the copies together may use.  Bringing a tape back is not limited. |
+| `transfers` | 1 to 16 | 2 | Copies at a time. |
+
+| Key of `cloud` in a library | Values | Default | What it does |
+|---|---|---|---|
+| `copy` | bool | true | Copies the library's tapes. |
+| `copy_after_minutes` | 0 to 43200 | 60 | How long it waits since the tape was last used. |
+| `behind_hours` | hours, up to 8760 and longer than `copy_after_minutes` | 24 | The `behind` warning: a closed tape has been without a copy for longer than this. |
+| `evict` | `{"start_percent", "stop_percent", "min_age_hours"}` | absent | With it, when the disk goes over `start_percent` (80) it takes off the least used copied tapes down to `stop_percent` (70), never one used in the last `min_age_hours` (24; at least 0.25).  Without it, no tape leaves the disk by itself. |
+
+**3. Try it** before starting, with the file already in place:
+
+```
+python tools/etape_cloud.py --config FILE probe
+```
+
+It writes and deletes small objects under `probe/`, with the same requests that
+the server makes.  It says whether the store can be used, which permission the
+key does not have and which `checksum` to set.  If it ends with
+`DO NOT USE IT`, do not go on.  Then restart the server (2.3).  In every order
+of this tool `--config FILE`, the server's configuration, goes before the order;
+without it, the tool takes the file that the variable `ETAPE_CONFIG` names.
+
+**What is copied.**  The tapes that are written, closed and with their journal
+in order.  Not the scratch, retained or blank ones.  Each copy is checked with
+the journal's fingerprint before it is taken as good.  `GET /api/v1/cloud` and
+the "Cloud" page of the web say how each library is: `ok`, `behind` or
+`failing`, with the last error.  A library that does not copy
+(`"copy": false`, or no `cloud` and tapes still there) is always `off`: its last
+error is shown, but it writes no `CLOUD FAILING` line.  A failure of the cloud never stops a tape that
+is on the disk.  On the first day, a library with tapes from before can show
+`behind`: it counts from the time each tape was closed; it goes back to `ok` when
+they are copied.  **Stopping the copies** (in the web, or
+`POST /api/v1/cloud/pause` and `/resume`) lasts until somebody starts them again,
+also across a restart; a tape still comes back when a job asks for it.
+
+**What is recorded.**  In the log, one line for each change of state of a
+library: `ETAPE ERROR: LIBRARY LIBSA CLOUD FAILING: code: text`, `ETAPE WARNING:
+LIBRARY LIBSA CLOUD BEHIND: VOLSER, CLOSED SINCE time, HAS NO COPY` and `ETAPE:
+LIBRARY LIBSA CLOUD BACK TO OK`; and, from the daily check of the bucket, `ETAPE
+ERROR: LIBRARY LIBSA: THE CONFIGURED STORE DOES NOT HAVE THE ONLY IMAGE OF n
+TAPES: ...`, which has to be looked at at once.
+
+What fails in one tape does not stop the others: the log names it (`ETAPE VOLSER
+STAYS ON THE DISK, AND IS TRIED AGAIN IN n MINUTES: ...`), it is in the queue of
+the "Cloud" page with its error, and it is tried again, later each time, or
+before if a job needs that room.  The same goes for a tape whose ledger cannot be
+read (`VOLSER not looked at`, `VOLSER could not be copied`): it stays on the disk
+until it can be.  What fails in one library does not stop the others either: if
+its folder does not answer for two minutes, that library goes to `failing` with
+the code `NotLookedAt`, and comes back by itself when the folder answers.
+
+On the standard output, one JSON event each:
+
+| Event | When |
+|---|---|
+| `cloud_state` | A library changes its state (`state`, `previous`, `oldest`, `error`). |
+| `cloud_copied` | A tape has its copy (`volume`, `bytes`). |
+| `cloud_evicted`, `cloud_not_evicted` | A tape left the disk, or could not (`by`, `reason`). |
+| `cloud_recalled`, `cloud_recall_failed` | A tape came back, or did not. |
+| `cloud_nothing_to_evict` | The disk is over its limit and no tape can leave it. |
+| `cloud_check` | The daily check finds (or finds no more) tapes whose only object is missing or archived. |
+| `cloud_elsewhere` | At the start: tapes that are only in another `endpoint` or `bucket` (`count`, `volumes`). |
+| `cloud_paused`, `cloud_resumed` | The copies stop or go on (`by`). |
+
+**A tape that is only in the cloud.**  It leaves the disk by an operator's
+order ("Remove from the disk" in the web) or by `evict`.  When a job asks for it,
+the server brings it whole and the mount waits: the console says so with
+`ETAP633I` and, every five minutes, with `ETAP634I`.  The job can be cancelled
+while it waits, and the unit is free again; also with
+`F ETAPESRV,FAIL,UNIT=dddd` (if it answers `ETAP320W`, repeat it).  To avoid the
+wait, bring it back from the web beforehand.  If the server stops meanwhile, the
+mount goes on waiting and completes when it is back; `ETAP634I` does not tell the
+two apart: if the wait grows long, look at the server.  With `SERVERIP2`, such a
+stop usually moves the connections to the second address (`ETAP611W`).  If it
+cannot be brought (the object is missing, there is no room on the disk, or the
+cloud does not answer for 30 minutes), the mount is refused with the reason
+(`ETAP593W`) and the volume does not change.
+
+A step that asks for the tape and does not open it (`IEFBR14`) does not wait that
+long: z/OS gives up after 90 seconds on a 3480, 3 minutes on a 3490E and 6 on a
+3590 (`IEF696I`).  The step ends well, ETAPE frees the unit (`ETAP350W`) and the
+tape goes on coming: a job that waits behind it gets it when it arrives.  A
+`CANCEL` does not shorten that wait: z/OS accepts it (`IEE301I`) and does not
+look at it until the allocation ends.  To end it sooner, `F
+ETAPESRV,FAIL,UNIT=dddd`.
+
+A tape cannot leave the disk until 15 minutes after its last use.  After a start
+of the server, neither can those used since the start before: the server does not
+know at what time their last session ended.
+
+**A scratch tape that is only in the cloud** comes back by itself, unless the
+reclaim (6.3) makes it blank: z/OS is going to write it.  As no job waits for it,
+it takes room from nobody: it comes only while the disk stays below its warning
+(`warn_percent`) and below `start_percent`, no tape leaves the disk for it, and
+if a job needs that room it gives it up (`ITS RECALL STOPS`).  If it does not
+fit, the log says so once: `NOBODY WAITS FOR IT, AND WITH IT THE USE OF THE DISK
+WOULD PASS n %`.
+
+**A folder that does not answer** does not stop the other libraries.
+`GET /api/v1/cloud` and the list of volumes give the last that was known of its
+tapes and, in `places_age`, how many seconds ago that was (`null`: it has not
+answered since the server started, and the counts are `null` too); the log says it
+once: `where the tapes of library LIBSA are is not known now`.  A tape whose files
+give an error when they are read counts as `unknown` ("Not known now" in the web),
+not as `missing`, and while it lasts `recall-all` refuses.  With or without a
+cloud, so do the ledgers of a stand-alone library's list (`ledgers_age`) and the
+saved configuration (`GET /api/v1/config`, `age`); in `GET /api/v1/retained` the
+volumes of that library are `LEDGER_UNREADABLE` until it answers.
+
+**Old copies.**  The server never deletes an object.  When a tape is written
+again, its earlier copy stays in the bucket until an operator removes it:
+
+```
+python tools/etape_cloud.py --config FILE prune LIBRARY                lists them
+python tools/etape_cloud.py --config FILE prune LIBRARY --yes CODE     deletes those
+```
+
+The first lists those that can be deleted and why and, at the end, the order
+that deletes them, with the code of that list.  The second deletes only what
+that list offered: what became old later stays, and so does what can no longer
+be deleted.  Only the code of the last list is taken.  For some volumes only:
+`prune LIBRARY VOLSER VOLSER-VOLSER`.
+
+Read the list before you delete.  A copy that is old here may be the only image
+of that tape on another server that works with a copy of this folder (a trial, a
+cloned machine), and that cannot always be seen from here.  The last copy that
+the bucket has of a volume (`IT IS THE LAST COPY`) is offered only when you ask
+for the list of that volume, or of a range that has it.
+
+If the bucket has copies of another server, `prune` deletes nothing
+(`NOTHING IS DELETED`).  The copies that this folder does not know come first
+(`not known here`), with their volume, their time and who made them:
+`MACHINE:FOLDER`.  With `--host MACHINE` or `--host MACHINE:FOLDER` you say that
+they are of this server too.  It is needed when the machine or the folder has
+another name now (give the earlier one), when the folder came back from a backup
+or when a copy of this server was cut (give the present one).  Before you use it,
+check that the other server is no longer there or does not need those copies.
+
+So that nobody deletes them before a term, use Object Lock with the bucket's
+default retention.
+
+**Checking the copies:** `verify` asks for each one; `verify --read` reads them
+whole (and the provider charges for that output).
+
+**Losing the disk of a library.**  With the server stopped, from the
+configuration file and an empty folder:
+
+```
+python tools/etape_cloud.py --config FILE rebuild LIBRARY --into FOLDER          shows which copies it would use
+python tools/etape_cloud.py --config FILE rebuild LIBRARY --into FOLDER --yes    uses them
+```
+
+The first writes nothing: it says for each volume which copy it would use, of
+what time, and which machine and folder made it.  Look at it before you add
+`--yes`: if a copy of this folder was used somewhere else, the last copy of a
+tape may be its own.  With `--host MACHINE:FOLDER` only those of that server are
+used, and with `--copy GENERATION`, for one volume, an earlier one.
+
+With `--yes` it makes each volume's journal again from its newest copy and says
+when that copy was made: **what was written after that time is lost**.  The
+images come when they are mounted, or at once with `--images`.  It lists the
+volumes that have no copy.  If the folder of the first library was lost, the
+server has a new identity and z/OS refuses it until the next ACTIVATE.  A single
+volume: `rebuild LIBRARY VOLSER --into FOLDER`.
+
+If it says `THE BUCKET HAS A LATER IMAGE`, the last copy of that tape was cut
+just before its end: its image is whole in the bucket, but without what
+identifies it, and `rebuild` does not use it.  To use it, before `--yes`, download
+that object with the store's own tool and leave it in the folder as
+`VOLSER.aws`: `rebuild` does not touch that volume and the server mounts it.
+That image does not say which server sent it: if there was a trial or a cloned
+machine, it may be its own.
+
+**A folder restored for a trial, or a cloned machine,** has the same identity and
+writes its copies in the same place, among production's.  Give it another
+`prefix` in `cloud` before its server starts.  `"copy": false` is not enough: its
+`prune` and `rebuild` would see production's copies as its own.  With the same
+machine name and the same folder, the two servers cannot always be told apart.
+In Docker, give it another `--hostname` too.
+
+**A volume with a damaged journal and a copy in the cloud** is not replaced: the
+server answers `COPY IN THE CLOUD: REBUILD VOLSER`.  With the server stopped,
+move away (do not delete) its image `VOLSER.aws`, if it is there, and its
+journal `etape-state/.VOLSER.etape-ledger`, and rebuild that volume: it comes
+back as in its last copy.  The same brings back one that was left `MOUNTED`,
+`DIRTY` or `RECOVERY` and whose image was damaged, if its copy is its last
+committed file: the server says so when it refuses the order (6.5).
+
+**Changing `endpoint` or `bucket`.**  Each tape remembers in which store its copy
+is.  Those on the disk are copied again to the new one; those that are only in
+the earlier one cannot be mounted, and the server says so when it starts: `ETAPE
+ERROR: LIBRARY LIBSA: THE ONLY IMAGE OF n TAPES IS IN ANOTHER ENDPOINT OR
+BUCKET...`, with the library in `failing` (`OnlyElsewhere`).  Before the change,
+bring every tape to the disk with `recall-all`.  Or copy the whole bucket to the
+new one and, with the server stopped and the configuration already changed, run
+`rebuild LIBRARY --into` the library's own folder.  If it is already changed,
+putting the earlier one back recovers them.
+
+**Taking the cloud out, or going back to an earlier version of the server.**
+First every tape on the disk; without that, those that are only in the cloud
+cannot be mounted:
+
+```
+python tools/etape_cloud.py --config FILE recall-all
+```
+
+When it says that all of them are on the disk, take `cloud` out and restart.
+0.1.3 and earlier do not know the keys `cloud` and `storage` (of the server and
+of each library) and do not start with them: before going back to one of them,
+take out both.
 
 ### 4.4 High availability: the takeover and `fence_command`
 
@@ -1022,7 +1364,7 @@ JESMSGLG of the STC.
 | `STATUS,DETAIL` | The full output of earlier versions (about 18 lines per unit: about 4,650 with 256), for support and for the tools | ends with `ETAP068I` |
 | `FAIL,UNIT=dddd` | Ends with a permanent error the retained I/O of that unit (9.1, point 2; the lines `ETAP313I` and `ETAP319I` always say ERA 47, that of a 3480); the job ends with its I/O error | `ETAP314I`/`ETAP318I`; orphan ended `ETAP319I`; refused `ETAP321E`; no retained I/O `ETAP315W`; repeat if `ETAP320W`; not an ETAPE unit `ETAP492W` |
 | `FAIL,UNIT=ALL` | The same on all units | `ETAP452I`; `ETAP453W`: some unit was busy or refused it, repeat; if it goes on, `FAIL,UNIT=dddd` of each unit in use says which |
-| `RECOVER,UNIT=dddd` | Returns an isolated unit (PH02: `ETAP307W`, `ETAP454W`) to service (for `ETAP347W`, 9.4); with ETAPE active, also one that is offline, which it varies online, and one that still has the volume of a job that has gone: it first unloads it and returns it to the server | `ETAP450I`, preceded by `ETAP631I` if it unloaded a volume; the volume could not be unloaded `ETAP632E ... R=n` (1 z/OS did not post the unit not ready, 2 the server did not return it or did not answer in 60 s, 3 the server failed less than 60 s ago: repeat later or do a cycle) and `ETAP272E R=4`; cleared but it could not vary it online `ETAP602W` (the next ACTIVATE does); still allocated or with IOS I/O `ETAP451E`; with ETAPE inactive `ETAP446I`, or `ETAP447E` if the unit is not offline and free; something still uses it `ETAP448E` (9.7); refused `ETAP272E R=n` (below) |
+| `RECOVER,UNIT=dddd` | Returns an isolated unit (PH02: `ETAP307W`, `ETAP454W`) to service (for `ETAP347W`, 9.4); with ETAPE active, also one that is offline, which it varies online, and one that still has the volume of a job that has gone: it first unloads it and returns it to the server | `ETAP450I`, preceded by `ETAP631I` if it unloaded a volume; the volume could not be unloaded `ETAP632E ... R=n` (1 z/OS did not post the unit not ready, 2 the server did not return it, or went 60 s with no answer and no progress (while it copies or reads back the tape, the command can take about 7 minutes), 3 the server failed less than 60 s ago: repeat later or do a cycle) and `ETAP272E R=4`; cleared but it could not vary it online `ETAP602W` (the next ACTIVATE does); still allocated or with IOS I/O `ETAP451E`; with ETAPE inactive `ETAP446I`, or `ETAP447E` if the unit is not offline and free; something still uses it `ETAP448E` (9.7); refused `ETAP272E R=n` (below) |
 | `RECOVER,UNIT=ALL` | The same, one by one, for all the units in PH02 | `ETAP596I RECOVER nnn CLEARED nnn REFUSED nnn OFFLINE`; `STATUS` says which ones are still in PH02 (the first 32; with ETAPE inactive and more than 8, only how many).  With many units offline the manager waits meanwhile (one VARY per unit): better with no load |
 | `RECOVER,READERS` | Takes out the ownerless readers a failure left in ETAPE's tables: the ones that make `DEACTIVATE` say `ETAP299W`/`ETAP292W` with no tape job running, or `ACTIVATE` say `ETAP582E`, `ETAP297E` or `ETAP104E` with `S=10` (9.7).  It proves it first: no ETAPE unit allocated, the entry closed and four seconds with nothing moving; with ETAPE active it takes its units offline and online again (a few seconds: better without load).  With nothing to take out it answers at once and touches nothing | `ETAP731I` (nothing to take out); `ETAP732W` per unit and `ETAP733W` the summary; not done `ETAP734E R=n` (below); readers left `ETAP735W` or `ETAP736W` (repeat with no tape in use); a unit that does not go offline `ETAP741W`; `ETAP737E`: go on with `DEACTIVATE` |
 | `TRACE` | Dumps the trace ring | `ETAP100I`-`ETAP103I` |
@@ -1077,7 +1419,8 @@ Useful z/OS checks:
 | Command | What is seen |
 |---|---|
 | `D U,,,dddd,n` | `O-NRD` free with ETAPE active; `A` allocated; `OFFLINE` without ETAPE |
-| `DS QT,dddd,n` | The identity of the units (ETAPE's type and model) |
+| `DS QT,dddd,n` | The identity of the units (ETAPE's type and model); on a unit whose job is waiting for data or for its tape, code 07 and `ETAP635I`: the job is not affected |
+| `DS P,dddd,n` | The path: `+`.  It shows `X` while the job of that unit is waiting for data or for its tape (the command does not reach the unit), and on an empty 3590: it is not a failure |
 | `D SMS,LIBRARY(name),DETAIL` and `D SMS,VOL(volser)` | The library and the volume as SMS sees them |
 | `D PROG,EXIT,EXITNAME=OCE_VOLUMEMOUNT` | A single active `IFG019VM` (also in `OCE_FILESTART` and `OCE_FILEEND`) |
 | `D PROG,EXIT,EXITNAME=EDG_EXIT200` | `ETAPUX20` active |
@@ -1416,8 +1759,8 @@ state, the digest (`digest`) that names that state and what can be done
 |---|---|---|
 | `DIRTY` | A write cut short (the session was lost between two FSYNs). | **Back to the last committed file** (web or `rollback`), if the job that was writing has already ended: the earlier files stay.  If the server says it cannot be done, or what comes back is not wanted, **replace**: stand-alone, the operator (web or `replace`); for RMM, the RMM flow when RMM releases it; all the volume held is lost. |
 | `RECOVERY` | A failure that may have changed the image or the journal (a full disk when writing, an error when committing). | **Release** (`release`) if the image is still the last committed one; with cut writes after it, back to the last committed file; otherwise, replace (in an RMM library, by the operator's order, below). |
-| `REJECTED` | The journal cannot be read: a damaged line. | Only the last line damaged: **release**; an earlier one: replace (in an RMM library, by the operator's order, below). |
-| `MOUNTED`, `CLEAN` | The image could not be checked against the last confirmed one at the end of the session or at start: it could not be read (a transient error: no files, a busy file), it is missing or it does not match. | **Release**: it reads it in full and, if it is the last confirmed one, returns it as it is (or the next start does).  If it is not, no order replaces it: put its good image back from a copy, with the server stopped; without one, it stays retained. |
+| `REJECTED` | The journal cannot be read: a damaged line. | Only the last line damaged: **release**; an earlier one: replace (in an RMM library, by the operator's order, below).  With a copy in the cloud it is not replaced: it is rebuilt from it (4.3.3). |
+| `MOUNTED`, `CLEAN` | The image could not be checked against the last confirmed one at the end of the session or at start: it could not be read (a transient error: no files, a busy file), it is missing or it does not match. | **Release**: it reads it in full and, if it is the last confirmed one, returns it as it is (or the next start does).  If it is not, no order replaces it: put its good image back from a copy, with the server stopped; without one, it stays retained.  If that image is its copy in the cloud, the server says so: for a `CLEAN` one move `VOLSER.aws` away and the next mount brings it; a `MOUNTED` one is rebuilt from it (4.3.3). |
 
 **What to do first, not to lose data.**  Go back to the last committed file
 (or release, if no write was cut): it keeps everything the volume had
@@ -1928,8 +2271,8 @@ recorded in the journal.
 | Role | Can |
 |---|---|
 | `consulta` (Viewer in the web) | See everything except the audit trail and the change log |
-| `operador` (Operator) | See, read the audit trail, return volumes to scratch (stand-alone), approve replacements, take back, release and replace retained volumes (6.5) and verify an image |
-| `admin-librerias` (Library administrator) | See, audit trail and change log, add volumes, create, modify and delete libraries and verify an image |
+| `operador` (Operator) | See, read the audit trail, return volumes to scratch (stand-alone), approve replacements, take back, release and replace retained volumes (6.5), verify an image and order the copies of the cloud (4.3.3) |
+| `admin-librerias` (Library administrator) | See, audit trail and change log, add volumes, create, modify and delete libraries, verify an image and order the copies of the cloud (4.3.3) |
 | `admin-seguridad` (Security administrator) | See, change log, manage users and registered servers (touches no tape: to work with tapes, another user with `operador` and `admin-librerias`) |
 | `auditor` (Auditor) | See, audit trail and change log and verify an image |
 
@@ -2043,7 +2386,11 @@ own operations with its users.
 Every operation that changes something (through the web, the API or
 `etape_users.py`) is recorded in `admin/etape-admin-YYYYMM.jsonl` with
 who, from where, what and the result.  If the journal cannot be written,
-the change is refused (503).  With users, a request refused before
+the change is refused (503).  A tape that leaves the disk (4.3.3) is recorded
+before it leaves.  If it is of another library and the folder of the first one
+does not answer in 15 seconds, or gives an error, that line is in the
+`etape-state/admin` of the tape's library, and the log says so; the web and the
+API only show the journal of the first one.  With users, a request refused before
 knowing who it is (no credential, a wrong or expired credential, a failed
 sign-in) is recorded once per client and minute, and the rest are counted
 in one line per minute (`(refused requests)`, with the clients, the
@@ -2091,7 +2438,7 @@ ask, it says in the zip.
 | `MANIFEST.txt` | What it holds, what it does not and why, and the notes of this run. |
 | `version.txt`, `system.json` | The version, Python, the operating system, the time, the `ETAPE_*` variables (the secret ones as `<redacted>`) and, on Linux, the server's command line. |
 | `config.json` | The configuration file with everything that looks like a secret (token, password, key, credential) replaced by `<redacted>`; the path of a key file stays, never its contents.  Of `fence_command`, only the program. |
-| `api/*.json` | `health` and `ready` and, with the token, `status`, `libraries`, `devices` and `retained`. |
+| `api/*.json` | `health` and `ready` and, with the token, `status`, `libraries`, `devices`, `retained` and `cloud` (the endpoint and the bucket, never the credentials). |
 | `disk.json` | The free space of each library's folder, and how many images it has and how much they take (no names). |
 | `logs/*.tail.txt` | The last 2,000 lines (`--lines`) of each log (with its rotated ones when needed): the live one, as the server takes it (the `--log-file` of its command line or of its systemd unit, `/var/log/etape` in the installer's layout; else the `file` of `logging`), and each `--log`.  A `file` of `logging` that the command line overrides is not taken (it is not the live log), and said. |
 | `journals/*.tail.txt` | The last 500 lines (`--journal-lines`) of the administration journal and of the audit journal. |
@@ -2330,7 +2677,9 @@ any tape unit; ETAPESRV does not do it.
 Every I/O and every tape OPEN, CLOSE or EOV is counted in ETAPE's tables
 while it passes through it (a "reader").  If one of those operations ends
 with a system error in the wrong place, its count stays there with no
-owner.  ETAPE keeps serving, but:
+owner.  A `FORCE` given right after the `CANCEL` of a job that was waiting for
+its tape leaves one too: give the `CANCEL` a few seconds to end (it does by
+itself) before thinking of a `FORCE`.  ETAPE keeps serving, but:
 
 - `F ETAPESRV,DEACTIVATE` answers `ETAP299W OCE GATE READERS ACTIVE` and
   `ETAP292W` again and again, **with no tape job running**;
@@ -2583,14 +2932,14 @@ attention:
 
 ## 11. Product version
 
-ETAPE is numbered 0.MINOR.PATCH (today **0.1.3**, fixes and small
+ETAPE is numbered 0.MINOR.PATCH (today **0.1.4**, fixes and small
 improvements of the public beta).  A change of the product is a new
 version: MINOR goes up when the behavior changes, and PATCH with fixes or
 small improvements that do not change the configuration, the tapes or the
 protocol; 1.0.0 will come when the product meets its
 stability criteria.  A single
 source, the file `VERSION`: the STC says it when
-it starts (`ETAP001I ETAPE 0.1.3 STARTED`), at ACTIVATE and DEACTIVATE
+it starts (`ETAP001I ETAPE 0.1.4 STARTED`), at ACTIVATE and DEACTIVATE
 (`ETAP010I`, `ETAP011I`) and when it ends (`ETAP099I`); the server when it
 starts (`"product"` in its listening line) and the API in
 `GET /api/v1/status` (`product`), which the web shows on the Overview

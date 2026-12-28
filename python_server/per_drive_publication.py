@@ -10,7 +10,7 @@ import logging
 
 import per_drive_fence as fence
 from per_drive_listing import prefix_names
-from per_drive_durability import (RecoveryRequired, _file_identity, carry_evidence,
+from per_drive_durability import (RecoveryRequired, _file_identity, carry_evidence, present,
                                   image_evidence, leftover, replace_file, sync_directory)
 
 
@@ -81,7 +81,7 @@ evidence is exactly the committed one (Ledger.adopt_renamed_publication).
     expected = dict(committed, name=stable.name)
     if stable.is_symlink():
         raise RecoveryRequired('RECOVERY REQUIRED: symlink publication target')
-    if stable.exists():
+    if present(stable):
         # Reject malformed geometry; never silently repair an unknown image.
         previous = image_evidence(directory, volume, stable.name)
         if previous == expected:

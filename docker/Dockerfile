@@ -2,17 +2,24 @@
 #
 # Build from the repository root (the .dockerignore there lets in only what
 # the server runs: python_server/*.py, the operator tools
-# tools/etape_standalone.py, etape_users.py, etape_health.py and
-# etape_diag.py, VERSION and the built web, web/dist):
+# tools/etape_standalone.py, etape_users.py, etape_health.py,
+# etape_diag.py, etape_storage.py and etape_cloud.py, VERSION and the
+# built web, web/dist):
 #
-#   docker build -f docker/Dockerfile -t etape-server:0.1.3 .
+#   docker build -f docker/Dockerfile -t etape-server:0.1.4 .
 #
 # Run it with its data in a volume: the server's configuration file at
 # /data/etape.json and, next to it, one folder per library (the server does
 # not create them; tape_directory in the configuration is relative to it):
 #
-#   docker run -d --name etape-server \
-#     -v etape-data:/data -p 3490:3490 etape-server:0.1.3
+#   docker run -d --name etape-server --hostname "etape-$(hostname)" \
+#     -v etape-data:/data -p 3490:3490 etape-server:0.1.4
+#
+# The --hostname is the name of this installation, and no other one may have
+# it: the copies in the cloud say which machine wrote them.  Keep it in each
+# new container; without it each one is another machine.  A container started
+# from a copy of this volume (a trial) needs another --hostname and, before it
+# starts, another "prefix" in "cloud" (ETAPE_ADMIN_GUIDE.md, 4.3.3).
 #
 # The container is in UTC, and that is fine: RMM's scratch notices carry the
 # time in UTC, whatever the zone of z/OS.  Its clock must be right ("date -u"
@@ -35,32 +42,38 @@
 # A diagnostic bundle for support (one zip, no tapes nor secrets):
 #   docker exec -w /data etape-server python /app/tools/etape_diag.py
 #   docker cp etape-server:/data/etape-diag-<time>.zip .
+# The copies in the cloud, if the configuration has one:
+#   docker exec etape-server python /app/tools/etape_cloud.py probe
+# What needs the server stopped (rebuild) runs in a container of its own:
+#   docker run --rm -v etape-data:/data --entrypoint python \
+#     etape-server:0.1.4 /app/tools/etape_cloud.py rebuild LIB --into /data/lib
 #
 # The web and API from other machines (INSTALL.md, section 5.2):
 #
 #   1. The first user, with the server stopped or not yet started (the
 #      users tool reads /data/etape.json through ETAPE_CONFIG):
 #        docker run --rm -it -v etape-data:/data --entrypoint python \
-#          etape-server:0.1.3 /app/tools/etape_users.py add admin \
+#          etape-server:0.1.4 /app/tools/etape_users.py add admin \
 #          --role admin-seguridad
 #   2. A certificate and its key in a folder the container user (uid 1000)
 #      can read, e.g. ./certs/api.pem and ./certs/api.key.
 #   3. Run with the API on all addresses and TLS, replacing CMD:
-#        docker run -d --name etape-server -v etape-data:/data \
+#        docker run -d --name etape-server --hostname "etape-$(hostname)" \
+#          -v etape-data:/data \
 #          -v "$PWD/certs:/certs:ro" -p 3490:3490 -p 3495:3495 \
-#          etape-server:0.1.3 /data/etape.json --host 0.0.0.0 --port 3490 \
+#          etape-server:0.1.4 /data/etape.json --host 0.0.0.0 --port 3490 \
 #          --api-host 0.0.0.0 --api-port 3495 \
 #          --api-tls-cert /certs/api.pem --api-tls-key /certs/api.key
 #      The web is then https://<host>:3495/ui/.
 #
 # The server uses only the Python standard library.  It runs as an
 # unprivileged user; the tape images live in the volume (a local file
-# system: ext4 or xfs, never tmpfs; see INSTALL.md).
+# system, ext4 or xfs, or a network folder; never tmpfs; see INSTALL.md).
 FROM python:3.14.10-slim@sha256:9aaa474097d094040649f2162a627c0049b408f52138d980916788d80f04802f
 
 LABEL org.opencontainers.image.title="ETAPE tape server" \
       org.opencontainers.image.description="Virtual tape library server for z/OS (Emuframe Tape Server)" \
-      org.opencontainers.image.version="0.1.3"
+      org.opencontainers.image.version="0.1.4"
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
@@ -75,7 +88,7 @@ WORKDIR /app
 COPY VERSION /app/VERSION
 COPY python_server/*.py /app/python_server/
 COPY tools/etape_standalone.py tools/etape_users.py tools/etape_health.py tools/etape_diag.py \
-     /app/tools/
+     tools/etape_storage.py tools/etape_cloud.py /app/tools/
 COPY web/dist /app/web/dist
 
 USER etape

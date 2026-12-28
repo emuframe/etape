@@ -12,7 +12,8 @@ import logging
 import os
 from concurrent.futures import ThreadPoolExecutor
 
-from per_drive_durability import Ledger, RecoveryRequired, forget_evidence
+import per_drive_cloudstate as cloudstate
+from per_drive_durability import Ledger, RecoveryRequired, forget_evidence, present
 from per_drive_layout import ledger_path
 from per_drive_publication import publish_committed
 
@@ -29,7 +30,14 @@ def _recover(directory, volume, mounted=None):
             # CLEAN, never with the evidence kept for its file identity.
             forget_evidence(directory, {ledger.latest['image']['name'], volume + '.aws'})
             mounted.append(volume)
-        ledger.recover()
+        try:
+            ledger.recover()
+        except FileNotFoundError:
+            # Design 146.5: a volume that is only in the cloud is whole: not
+            # refused, so not held in RMM; its mount brings it.
+            if cloudstate.place(directory, volume, ledger) != cloudstate.CLOUD:
+                raise
+            return None
         publish_committed(ledger)
     except (RecoveryRequired, OSError) as exc:
         return exc
@@ -40,7 +48,7 @@ def recover_ledgers(directory, volumes, workers=WORKERS, verify_mounted=None):
     """Recover each volume with a ledger; {volume: exception} of the refused.
     verify_mounted (S3, with "ha"): a list; each volume whose ledger was
     MOUNTED loses its cached evidence first (a full read) and is appended."""
-    names = [volume for volume in sorted(volumes) if ledger_path(directory, volume).exists()]
+    names = [volume for volume in sorted(volumes) if present(ledger_path(directory, volume))]
     with ThreadPoolExecutor(max_workers=max(1, workers),
                             thread_name_prefix='etape-startup') as pool:
         outcomes = list(pool.map(lambda volume: _recover(directory, volume, verify_mounted),
@@ -50,4 +58,5 @@ def recover_ledgers(directory, volumes, workers=WORKERS, verify_mounted=None):
         if exc is not None:
             logging.error('ETAPE startup recovery retained %s: %s', volume, exc)
             refused[volume] = exc
+    cloudstate.say_unrooted(directory, volumes)
     return refused

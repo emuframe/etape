@@ -255,7 +255,7 @@ def check_unleased(libraries, emit=None):
     read, a warning.  Every library is looked at: the lease is the first
     library's of an HA configuration, which one without "ha" may list
     elsewhere."""
-    emit = emit or _emit_json
+    emit = emit or emit_json
     for library in libraries:
         directory = lease_directory(library.tape_directory)
         if not directory.is_dir():
@@ -304,15 +304,18 @@ def _digest(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
-def _emit_json(event):
-    print(json.dumps(event), flush=True)
+def emit_json(event):
+    """An event, one line of the standard output.  Its end is in the same
+    write: print() writes it apart, and with several threads (the monitors,
+    the cloud tier) two events came out as one line that nobody can read."""
+    print(json.dumps(event) + '\n', end='', flush=True)
 
 
 class Holder:
     """The server's side of a node: the epoch it holds, its lease thread and
     its write permit (HA2_DESIGN 1.4 step 4, 2.3)."""
 
-    def __init__(self, server_config, node, node_dir, epoch, emit=_emit_json, door='', api='',
+    def __init__(self, server_config, node, node_dir, epoch, emit=emit_json, door='', api='',
                  takeover=None):
         self.config = server_config
         self.ha = server_config.ha
@@ -543,11 +546,15 @@ def still_running(services=(), api=None, server=None):
     """Review of S3, F2: after the stop's closes (each with its bound), the
     names of the threads that could still write the store: a service's
     thread (the maintenance threads, the Keeper, the scrub, the retained
-    monitors, the guard) still alive, the API's (ManagementApi.
+    monitors, the guard) still alive, those of a service with several (its
+    still_running(): the cloud tier), the API's (ManagementApi.
     still_running) and the sessions' workers (the listener's run() ends
     them all before it sets `closed`)."""
     names = []
     for service in services:
+        if callable(getattr(service, 'still_running', None)):
+            names.extend(service.still_running())
+            continue
         thread = getattr(service, '_thread', None) or getattr(service, 'thread', None)
         if isinstance(thread, threading.Thread) and thread.is_alive():
             names.append(thread.name)
@@ -561,8 +568,10 @@ def still_running(services=(), api=None, server=None):
 class OwnedFileGuard:
     """HA2_DESIGN 4.3: the holder's files written with write_atomic (the
     scratch state, the stand-alone catalog, the retained list, the scrub
-    state) read again every GUARD_EVERY seconds and before each reclaim
-    and purge pass (ScratchMaintenance's guard); one changed behind the
+    state) read again every GUARD_EVERY seconds, each folder by a thread of
+    its own (one that does not answer stops the look at no other library),
+    and those of a library before each of its reclaim and purge passes
+    (ScratchMaintenance's guard); one changed behind the
     holder (a late write of an old holder) is ETAPE HA: LATE WRITE IN file
     - REPUBLISHED, an error in the log and the admin journal, and the file
     is written again from memory.  Review of S3, F3: a changed file may
@@ -579,11 +588,13 @@ class OwnedFileGuard:
         self.emit = emit or (lambda event: None)
         self._stop = threading.Event()
         self._thread = None
+        self._looks = {}                # folder: the thread of its last look
         self.late = 0
 
-    def check(self):
-        """One look; the files found late (each republished)."""
-        late = fence.verify_owned(before_write=self._not_superseded)
+    def check(self, folder=None):
+        """One look, at the files of a library's folder or at all of them;
+        those found late (each republished)."""
+        late = fence.verify_owned(before_write=self._not_superseded, folder=folder)
         for path in late:
             text = f'ETAPE HA: LATE WRITE IN {path} - REPUBLISHED'
             logging.error('%s', text)
@@ -614,23 +625,46 @@ class OwnedFileGuard:
 
     def _run(self):
         while not self._stop.wait(self.every):
-            try:
-                self.check()
-            except fence.Fenced as exc:               # HA2 2.2: no write permit
+            for folder in sorted(fence.owned_folders()):
+                look = self._looks.get(folder)
+                if look is not None and look.is_alive():
+                    continue                          # it has not come back
+                look = threading.Thread(target=self._look, args=(folder,), daemon=True,
+                                        name='etape-ha-guard-look')
+                try:
+                    look.start()
+                except RuntimeError:                  # the system gives no more threads
+                    logging.exception('ETAPE HA: owned-file guard look failed')
+                else:
+                    self._looks[folder] = look
+
+    def _look(self, folder):
+        try:
+            self.check(folder)
+        except fence.Fenced as exc:                   # HA2 2.2: no write permit
+            if not self._stop.is_set():
                 logging.error('ETAPE HA: owned-file guard ends: %s', exc)
-                return
-            except Exception:
-                logging.exception('ETAPE HA: owned-file guard look failed')
+            self._stop.set()
+        except Exception:
+            logging.exception('ETAPE HA: owned-file guard look failed')
 
     def start(self):
         self._thread = threading.Thread(target=self._run, name='etape-ha-guard', daemon=True)
         self._thread.start()
         return self
 
+    def _threads(self):
+        return [thread for thread in (self._thread, *list(self._looks.values()))
+                if thread is not None]
+
     def close(self):
         self._stop.set()
-        if self._thread is not None:
-            self._thread.join(5)
+        end = time.monotonic() + 5
+        for thread in self._threads():
+            thread.join(max(0.0, end - time.monotonic()))
+
+    def still_running(self):
+        return [thread.name for thread in self._threads() if thread.is_alive()]
 
 
 @contextlib.contextmanager

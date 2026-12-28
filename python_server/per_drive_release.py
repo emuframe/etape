@@ -60,13 +60,14 @@ import hashlib
 from pathlib import Path
 
 import aws_index
+import per_drive_cloudstate as cloudstate
 import per_drive_fence as fence
 import per_drive_tapefiles as tapefiles
 import per_drive_writepoint as writepoint
-from per_drive_durability import (Ledger, RecoveryRequired, _compute_evidence, canonical,
+from per_drive_durability import (Ledger, RecoveryRequired, _compute_evidence, absent, canonical,
                                   committed_prefix, forget_evidence, record_evidence,
                                   replace_file, sync_directory, validate_volume)
-from per_drive_layout import state_path
+from per_drive_layout import ledger_path, state_path
 from per_drive_publication import publish_committed
 from per_drive_replacement import (QUARANTINE, RMM_ERRORS, RMM_JOURNAL, _lines, append, ordered,
                                    orders, still_ordered, volume_files)
@@ -497,6 +498,26 @@ def _not_accepted(volume, back, files, extended):
                            'warnings': ['EXTENDED'] if extended else []})
 
 
+def without_image(directory, volume, state, committed, replaced):
+    """What ends a volume in this state (REJECTED apart) whose image is not
+    the one that its ledger names (committed), or is missing.  replaced: how
+    the order that refuses says that another one replaces it, which empties
+    it.  Design 146.5: when its copy in the cloud is that image, how to have
+    it back."""
+    current = cloudstate.is_current(cloudstate.read(directory, volume), committed)
+    ledger = ledger_path(directory, volume).relative_to(Path(directory)).as_posix()
+    rebuilt = f'with the server stopped, move {volume}.aws and {ledger} away and rebuild {volume}'
+    if state in RETAINED_STATES:
+        return replaced + (f'; to keep its last commit instead, which is its copy in the cloud, '
+                           f'{rebuilt}' if current else '')
+    if not current:
+        return (f'no order replaces a {state} volume: it stays retained until its good image is '
+                'put back in its place from a copy, with the server stopped')
+    return 'its copy in the cloud is that image: ' + (
+        f'with the server stopped, move {volume}.aws away, and its next mount brings it'
+        if state == 'CLEAN' else rebuilt)
+
+
 def release(directory, volume, digest, discard_uncommitted=False, operator=None, now=None,
             overwritten_returns=None, listed=None):
     """Release one retained volume (the module's doc; listed, the fields of
@@ -521,13 +542,17 @@ def release(directory, volume, digest, discard_uncommitted=False, operator=None,
     if found['state'] == 'DIRTY':
         raise ReleaseRefused(409, f'{volume} is DIRTY (a write cut short): it goes back to its '
                                   'last committed file (rollback) or it is replaced, not released')
+    # Design 146.5: one with a copy in the cloud and no valid ledger is not
+    # replaced either, with its image here or without it.
+    instead = ('it is replaced, not released'
+               if cloudstate.unrooted_copy(directory, volume) is None
+               else cloudstate.rebuild_text(volume))
     if found['state'] == 'REJECTED' and not found['damage']['last']:
         raise ReleaseRefused(409, f'{volume}: its ledger is damaged before its last line (line '
                                   f'{found["damage"]["line"]}: {found["damage"]["reason"]}): '
-                                  'it is replaced, not released')
+                                  + instead)
     if ledger.latest is None:
-        raise ReleaseRefused(409, f'{volume}: no record of its ledger verifies: it is replaced, '
-                                  'not released')
+        raise ReleaseRefused(409, f'{volume}: no record of its ledger verifies: {instead}')
     cut = cut_write(ledger)
     if cut is not None and not discard_uncommitted:
         what = ('writes after its last commit were cut' if 'state' in cut else
@@ -543,9 +568,10 @@ def release(directory, volume, digest, discard_uncommitted=False, operator=None,
     else:
         path, expected = stable, dict(committed, name=stable.name)
     # What is left when its image is not that commit.
-    otherwise = ('it is replaced, not released' if found['state'] in RETAINED_STATES else
-                 f'no order replaces a {found["state"]} volume: it stays retained until its good '
-                 'image is put back in its place from a copy, with the server stopped')
+    otherwise = (instead if found['state'] == 'REJECTED' else
+                 without_image(directory, volume, found['state'], committed, instead))
+    if cloudstate.in_cloud(directory, volume, ledger) is not None:
+        raise ReleaseRefused(409, cloudstate.recall_text(volume))
     if not path.is_file() or path.is_symlink():
         raise ReleaseRefused(409, f'{volume}: its image {path.name} is missing: {otherwise}')
     # The whole image read now: never the evidence kept for its identity.
@@ -599,7 +625,7 @@ def release(directory, volume, digest, discard_uncommitted=False, operator=None,
     target = directory / QUARANTINE / f'{stamp}-{volume}-release'
     fence.make_dir(target, parents=True, exist_ok=True)
     moved = {}
-    if ledger.path.exists():
+    if not absent(ledger.path, directory):
         old = ledger.path.read_bytes()
         fence.write_atomic(target / ledger.path.name, old)
         moved[ledger.path.name] = {'size': len(old), 'sha256': hashlib.sha256(old).hexdigest(),

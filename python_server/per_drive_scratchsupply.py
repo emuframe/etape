@@ -140,8 +140,7 @@ def _available(config, store):
     retained = set()
     monitor = getattr(store, 'retained_monitor', None)
     if monitor is not None:
-        with monitor.lock:
-            retained = set(monitor.volumes)
+        retained = set(monitor.volumes)     # replaced whole, never changed
     configured = config.policy.volumes or ()
     for volume, entry in entries.items():
         if (volume in configured and entry.get('status') == 'SCRATCH'

@@ -17,10 +17,11 @@ out, and why):
                      that looks like a secret (token, password, secret,
                      credential, key) is "<redacted>" unless its value is a
                      path to a file (a TLS key's path stays: never its
-                     contents); a fence_command keeps only its program.
+                     contents), and so is a user in a URL (user:password@);
+                     a fence_command keeps only its program.
   api/*.json         GET /api/v1/health and /api/v1/ready (no token) and,
-                     with a token, /status, /libraries, /devices and
-                     /retained; or why not (the server down: the rest of
+                     with a token, /status, /libraries, /devices, /retained
+                     and /cloud; or why not (the server down: the rest of
                      the bundle is made all the same).
   disk.json          per library: the free space of its folder, and the
                      count and bytes of its tape images (no names).
@@ -43,14 +44,15 @@ out, and why):
 
 Never in it: tape images (*.aws), the users database (etape-users.db*),
 the API token (.etape-api-token, ETAPE_API_TOKEN, --token-file) or any
-token file, TLS private keys and certificates; no file content but the
-log and journal tails, whose lines are scrubbed of anything that looks
-like a bearer token, password or secret.
+token file, the cloud's credentials file, TLS private keys and
+certificates; no file content but the log and journal tails, whose lines
+are scrubbed of anything that looks like a bearer token, password or
+secret.
 
 The token for the API: --token-file, else the environment variable
 ETAPE_API_TOKEN, else the primary library's etape-state/.etape-api-token
 when readable; with users (design 76) a service key in a file.  It is
-used for the four reads and never written.  The URL: as
+used for those reads and never written.  The URL: as
 tools/etape_health.py finds it (--url, ETAPE_API_URL, the command line of
 a local server this user or root runs, http://127.0.0.1:3495).  The
 configuration: --config or ETAPE_CONFIG.
@@ -90,21 +92,27 @@ DEFAULT_LINES = 2000
 DEFAULT_JOURNAL_LINES = 500
 MAX_LISTED = 100000
 API_OPEN = ('health', 'ready')
-API_TOKEN = ('status', 'libraries', 'devices', 'retained')
+API_TOKEN = ('status', 'libraries', 'devices', 'retained', 'cloud')
 # The systemd layout of tools/etape_setup.py and deploy/systemd: the unit
 # gives the server --log-file in LogsDirectory=etape.
 SYSTEMD_UNIT = Path('/etc/systemd/system/etape-server.service')
 SYSTEMD_LOG = Path('/var/log/etape/etape-server.log')
 # A key that looks like a secret; one that names a file (its path) stays.
-SECRET_KEY = re.compile(r'token|passw|secret|credential|private|api[_-]?key|(?:^|[_-])key$|^key',
-                        re.I)
+SECRET_KEY = re.compile(r'token|passw|secret|credential|private|(?:api|access)[_-]?key'
+                        r'|(?:^|[_-])key$|^key', re.I)
 PATH_KEY = re.compile(r'(?:^|[_-])(?:file|path|dir|directory|cert|certificate)$', re.I)
 KEY_FILE = re.compile(r'\.(?:pem|key|crt|cer|der|p12|pfx)$', re.I)
+# The user and the password of a URL.  The server refuses them in the
+# cloud's endpoint and proxy, with "://" or without, but they are still in
+# the file it refused.
+ADDRESSES = ('endpoint', 'proxy')
+URL_USER = re.compile(r'(://)[^\s"\'<>]*@')
 # Scrubbed from every log and journal line.
 SCRUB = (
+    (URL_USER, r'\1' + REDACTED + '@'),
     (re.compile(r'(?i)(bearer\s+)[^\s"\',;]+'), r'\1' + REDACTED),
-    (re.compile(r'(?i)("?(?:password|passwd|secret|token|api[_-]?key)"?\s*[:=]\s*)'
-                r'("[^"]*"|[^\s,}]+)'), r'\1"' + REDACTED + '"'),
+    (re.compile(r'(?i)("?(?:password|passwd|secret|token|(?:api|access)[_-]?key(?:[_-]id)?)"?'
+                r'\s*[:=]\s*)("[^"]*"|[^\s,}]+)'), r'\1"' + REDACTED + '"'),
 )
 
 LEFT_OUT = [
@@ -113,6 +121,8 @@ LEFT_OUT = [
     'only its name and size in the listings.',
     'The API token (.etape-api-token, ETAPE_API_TOKEN, --token-file) and any token file: '
     'a credential; used for the API reads, never written.',
+    'The cloud\'s credentials ("credentials_file", AWS_*): never read; the file\'s path stays in '
+    'the configuration.',
     'TLS private keys and certificates: never read; their paths stay in the configuration and '
     'the command line.',
     'Every other file of the libraries and of etape-state: names, sizes and times only.',
@@ -139,7 +149,11 @@ def redact(value, key=''):
                 and 'BEGIN' not in value:
             return value
         return REDACTED
-    return value
+    if not isinstance(value, str):
+        return value
+    if key in ADDRESSES and '@' in value:
+        return REDACTED + value[value.rindex('@'):]
+    return URL_USER.sub(r'\1' + REDACTED + '@', value)
 
 
 def redact_args(args):

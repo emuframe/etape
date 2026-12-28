@@ -1,4 +1,5 @@
 """Append-only volume ledger and validated AWS evidence for staged M1."""
+import errno
 import hashlib
 import json
 import logging
@@ -10,6 +11,8 @@ import threading
 
 import aws_format
 import per_drive_fence as fence
+import per_drive_progress as progress
+import per_drive_rawio as rawio
 from per_drive_protocol import CONTROL_DEVICE
 
 
@@ -73,17 +76,75 @@ def ha_identity():
     return _HA_IDENTITY
 
 
+# FileNotFoundError on Windows, of a file server it does not reach or of a
+# share that server does not export yet.
+_UNREACHABLE = frozenset({53, 67})
+
+
+def gone(exc):
+    """Whether this error is the folder's answer that a name is not there,
+    and not a file server that does not answer."""
+    return (isinstance(exc, (FileNotFoundError, NotADirectoryError))
+            and getattr(exc, 'winerror', None) not in _UNREACHABLE)
+
+
+def present(path):
+    """Whether a file or a folder is there; an OSError when that could not
+    be known.  Path.exists() says False then too (Python 3.14): a volume
+    whose file server had stopped looked like one with no ledger."""
+    try:
+        os.stat(path)
+    except OSError as exc:
+        if gone(exc):
+            return False
+        if isinstance(exc, FileNotFoundError):      # its callers take one for a missing file
+            raise OSError(errno.EIO, f'{path}: ITS FOLDER DOES NOT ANSWER') from exc
+        raise
+    return True
+
+
+def absent(path, folder):
+    """Whether a file of a library's folder is not there and the folder is;
+    an OSError when it could not be known, or the folder is not there."""
+    if present(path):
+        return False
+    if not present(folder):
+        raise OSError(errno.EIO, f'{folder}: THE FOLDER IS NOT THERE')
+    return True
+
+
+# Design 145.4: the same identity for the files of a folder on network
+# storage, whose device number changes with every mount and whose ctime is
+# the other machine's: without it, a remount had every image read again.
+_NETWORK_FOLDERS = frozenset()
+
+
+def set_network_folder(directory, on=True):
+    """The server says it before it loads that library's kept evidence."""
+    global _NETWORK_FOLDERS
+    folder = {os.path.abspath(directory)}
+    with _EVIDENCE_LOCK:
+        _NETWORK_FOLDERS = _NETWORK_FOLDERS | folder if on else _NETWORK_FOLDERS - folder
+
+
+def shared_identity(directory):
+    """Whether the files of this folder have the identity without a device
+    and a ctime ("ha", or network storage)."""
+    return _HA_IDENTITY or bool(_NETWORK_FOLDERS
+                                and os.path.abspath(directory) in _NETWORK_FOLDERS)
+
+
 def _file_identity(path):
     st = os.stat(path)
-    if _HA_IDENTITY:
+    if shared_identity(os.path.dirname(os.path.abspath(path))):
         return (st.st_size, st.st_mtime_ns, 0, st.st_ino, 0)
     return (st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_ino, st.st_dev)
 
 
 def keepable(identity):
-    """False for an identity the cache must not keep (S3: with "ha", one
-    with no file id)."""
-    return not _HA_IDENTITY or bool(identity[3])
+    """False for an identity the cache must not keep: a shared one (no ctime
+    and no device: S3 and design 145.4) with no file id."""
+    return bool(identity[3]) or bool(identity[2] or identity[4])
 
 
 def forget_evidence(directory, names):
@@ -107,6 +168,26 @@ does not read the image back.  A later change of the file is a miss."""
         if len(_EVIDENCE_CACHE) >= _EVIDENCE_MAX:
             _EVIDENCE_CACHE.pop(next(iter(_EVIDENCE_CACHE)))
         _EVIDENCE_CACHE[os.path.abspath(path)] = (identity, dict(evidence))
+
+
+def confirm_written(path, evidence, folder, each=None):
+    """Design 150: whether the library's folder, or one inside it, holds a
+    whole file just written and flushed there.  On network storage it is
+    read from it, past this system's cache; elsewhere, or where there is no
+    such read, the flush said so.  each() is called for every chunk (it may
+    raise)."""
+    if not shared_identity(folder):
+        return True
+    digest = hashlib.sha256()
+    try:
+        for chunk in rawio.read_back(path, 0, evidence['size'] + 1):
+            digest.update(chunk)
+            progress.tick()
+            if each is not None:
+                each()
+    except rawio.UnbufferedIOError:
+        return True
+    return digest.hexdigest() == evidence['sha256']
 
 
 def carry_evidence(identity, path, evidence):
@@ -172,7 +253,9 @@ def leftover(volume):
                       r'|etape-ledger\.[A-Z0-9]{1,8}\.[0-9a-f]{32}\.tmp)')
 
 
-def image_evidence(directory, volume, name):
+def image_evidence(directory, volume, name, abort=None):
+    """The evidence of a volume's image: the kept one while the file is the
+    same, else read whole.  abort: as _compute_evidence's."""
     validate_volume(volume)
     if name != volume + '.aws' and not re.fullmatch(r'\.' + volume + r'\.[0-9a-f]{32}\.etape-image\.aws', name):
         raise RecoveryRequired('RECOVERY REQUIRED: invalid image reference')
@@ -185,7 +268,8 @@ def image_evidence(directory, volume, name):
         cached = _EVIDENCE_CACHE.get(key)
     if cached is not None and cached[0] == before and keepable(before):
         return dict(cached[1])
-    evidence = _compute_evidence(path, name)
+    evidence = (_compute_evidence(path, name) if abort is None
+                else _compute_evidence(path, name, abort))
     if _file_identity(path) == before and keepable(before):
         with _EVIDENCE_LOCK:
             if len(_EVIDENCE_CACHE) >= _EVIDENCE_MAX:
@@ -250,6 +334,7 @@ def _compute_evidence(path, name, abort=None):
                 if abort is not None and abort():
                     raise EvidenceAborted(name)
                 got = stream.readinto(view[end:end + max(_EVIDENCE_CHUNK, need - end)])
+                progress.tick()
                 if got:
                     end += got
                 else:
@@ -387,6 +472,8 @@ class Ledger:
     one repair only, a torn last append (torn_fragment): the record that
     was never answered is dropped, and cut from the file before the next
     append."""
+    atomic = False          # the first record and its file appear together (recover)
+
     def __init__(self, directory, volume):
         validate_volume(volume)
         self.directory, self.volume = Path(directory), volume
@@ -403,7 +490,7 @@ class Ledger:
         self.damage = None
         if self.path.is_symlink():
             raise RecoveryRequired('RECOVERY REQUIRED: symlink ledger')
-        if self.path.exists():
+        if not absent(self.path, self.directory):
             self._load()
 
     def _validate(self, record):
@@ -554,7 +641,7 @@ class Ledger:
         ledger.file_sha256 = None
         if ledger.path.is_symlink():
             raise RecoveryRequired('RECOVERY REQUIRED: symlink ledger')
-        if ledger.path.exists():
+        if present(ledger.path):
             data = ledger.path.read_bytes()
             ledger.file_sha256 = hashlib.sha256(data).hexdigest()
             ledger._parse(data)
@@ -591,8 +678,13 @@ class Ledger:
                 new = False
             if new:
                 fence.make_dir(self.path.parent, exist_ok=True)
-            fence.append_record(self.path, wire, new=new,
-                                short='Short ledger write')
+            if new and self.atomic:
+                if present(self.path):
+                    raise FileExistsError(f'{self.path.name} was made since it was read')
+                fence.write_atomic(self.path, wire)
+            else:
+                fence.append_record(self.path, wire, new=new,
+                                    short='Short ledger write')
         except BaseException:
             self.failed = True
             raise
@@ -651,9 +743,9 @@ REQUIRED.  Returns True when it re-rooted the ledger on VOLSER.aws."""
             return False
         image = self.latest['image']
         stable = self.volume + '.aws'
-        if image['name'] == stable or (self.directory / image['name']).exists():
+        if image['name'] == stable or present(self.directory / image['name']):
             return False
-        if not (self.directory / stable).exists():
+        if not present(self.directory / stable):
             raise RecoveryRequired('RECOVERY REQUIRED: committed image missing')
         expected = dict(image, name=stable)
         if image_evidence(self.directory, self.volume, stable) != expected:
@@ -661,15 +753,22 @@ REQUIRED.  Returns True when it re-rooted the ledger on VOLSER.aws."""
         self.checkpoint(expected)
         return True
 
-    def recover(self):
-        """Only at initial mount in a newly locked process, before admitting I/O."""
+    def recover(self, atomic=False, abort=None):
+        """Only at initial mount in a newly locked process, before admitting I/O.
+        abort: as image_evidence's.
+        atomic: for an order that has just put a new tape there (design
+        146.10): a cut between the making of the file and its first byte
+        would leave an empty ledger, which is rejected, and the volume
+        retained with nothing on it to keep."""
         if self.latest is None:
             image = image_evidence(self.directory, self.volume, self.volume + '.aws')
+            self.atomic = atomic
             self.append('CLEAN', image)
         elif self.latest['state'] in ('DIRTY', 'RECOVERY'):
             raise RecoveryRequired('RECOVERY REQUIRED: ' + self.latest['state'])
         self.adopt_renamed_publication()
-        actual = image_evidence(self.directory, self.volume, self.latest['image']['name'])
+        actual = image_evidence(self.directory, self.volume, self.latest['image']['name'],
+                                abort=abort)
         if actual != self.latest['image']:
             raise RecoveryRequired('RECOVERY REQUIRED: committed image mismatch')
         if self.latest['state'] == 'MOUNTED':

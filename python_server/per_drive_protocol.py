@@ -283,6 +283,16 @@ class ProtocolError(ValueError):
     pass
 
 
+# Design 146.9 and 147.2: the image of the volume asked is on its way from
+# the cloud.  Nothing is mounted and the session goes on: the STC asks again
+# with a new MNTS.  Only an MNTS is answered so.
+STATUS_RECALLING = 7
+
+
+def last_status(command):
+    return STATUS_RECALLING if command == b'MNTS' else 6
+
+
 @dataclass(frozen=True)
 class Frame:
     session: bytes
@@ -315,7 +325,8 @@ class Frame:
                 raise ProtocolError('Library commands require mount zero')
         elif (self.command == b'HELO') != (self.mount == 0):
             raise ProtocolError('HELO requires mount zero; other commands require a mount')
-        if type(self.status) is not int or not 0 <= self.status <= 6 or (not self.response and self.status):
+        if (type(self.status) is not int or not 0 <= self.status <= last_status(self.command)
+                or (not self.response and self.status)):
             raise ProtocolError('Invalid response status')
         if self.command == b'HELO':
             if self.request != 1:
@@ -410,7 +421,8 @@ class Decoder:
         magic, version, flags, size, device, reserved, session, request, mount, command = HEADER.unpack(self.buffer)
         if magic != b'ETP2' or version != VERSION:
             raise ProtocolError('Incompatible protocol')
-        if flags not in (0, 1) or reserved > 6 or (flags == 0 and reserved) or size > MAX_PAYLOAD:
+        if (flags not in (0, 1) or reserved > last_status(command) or (flags == 0 and reserved)
+                or size > MAX_PAYLOAD):
             raise ProtocolError('Invalid header or oversized payload')
         self.fields = session, request, device, mount, command, flags, reserved
         self.expected = HEADER.size + size

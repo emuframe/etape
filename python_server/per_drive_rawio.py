@@ -13,12 +13,15 @@ lease read and write bypasses the client caches:
 - Anything else: unbuffered I/O is refused (UnbufferedIOError).
 
 The record is always exactly RECORD_SIZE bytes: one sector, one request.
+read_back() is the exception: the bytes of a range of any file, read the
+same way (design 150: what a flush left on another machine).
 `direct_io=False` gives plain buffered I/O with fsync, only for a local-disk
 test (the "ha" key `direct_io`, HA2_DESIGN 1.3).
 
     create_exclusive(path, record) -> RecordHandle   CREATE_NEW / O_EXCL
     open_record(path, create=False) -> RecordHandle  rewrites offset 0
     read_record(path) -> bytes                       open, read, close
+    read_back(path, start, end) -> chunks            a file's bytes [start, end)
     check_directory(directory) -> dict               does DIR take it?
 """
 import ctypes
@@ -105,14 +108,15 @@ if sys.platform == 'win32':
         return OSError(None, f'{what}: {ctypes.FormatError(code).strip()}', str(path), code)
 
     class _AlignedBuffer:
-        """RECORD_SIZE bytes on a 4096 boundary, inside a bigger ctypes
-        buffer that this object keeps alive."""
+        """size bytes on a 4096 boundary, inside a bigger ctypes buffer that
+        this object keeps alive."""
 
-        def __init__(self):
-            self._raw = ctypes.create_string_buffer(RECORD_SIZE + ALIGN)
+        def __init__(self, size=RECORD_SIZE):
+            self.size = size
+            self._raw = ctypes.create_string_buffer(size + ALIGN)
             base = ctypes.addressof(self._raw)
             self.address = (base + ALIGN - 1) & ~(ALIGN - 1)
-            self.view = (ctypes.c_char * RECORD_SIZE).from_address(self.address)
+            self.view = (ctypes.c_char * size).from_address(self.address)
 
         def load(self, record):
             ctypes.memmove(self.address, bytes(record), RECORD_SIZE)
@@ -139,10 +143,10 @@ if sys.platform == 'win32':
         if flush and not _FlushFileBuffers(handle):
             raise _winerror(path, 'FlushFileBuffers', refusal=False)
 
-    def _win_read(handle, buffer, path):
+    def _win_read(handle, buffer, path, offset=0):
         done = wintypes.DWORD(0)
-        overlapped = _OVERLAPPED()
-        if not _ReadFile(handle, buffer.address, RECORD_SIZE, ctypes.byref(done),
+        overlapped = _OVERLAPPED(Offset=offset & 0xFFFFFFFF, OffsetHigh=offset >> 32)
+        if not _ReadFile(handle, buffer.address, buffer.size, ctypes.byref(done),
                          ctypes.byref(overlapped)):
             if ctypes.get_last_error() == 38:     # ERROR_HANDLE_EOF: an empty file
                 return b''
@@ -182,9 +186,9 @@ if _LINUX:
         if flush:
             os.fdatasync(fd)
 
-    def _linux_read(fd, buffer, path):
+    def _linux_read(fd, buffer, path, offset=0):
         try:
-            n = os.preadv(fd, [buffer], 0)
+            n = os.preadv(fd, [buffer], offset)
         except OSError as exc:
             if exc.errno == errno.EINVAL:
                 raise _refused(path, f'preadv with O_DIRECT: {exc.strerror}') from exc
@@ -263,21 +267,21 @@ class RecordHandle:
             pass
 
 
-def _new_buffer(direct_io):
+def _new_buffer(direct_io, size=RECORD_SIZE):
     if not direct_io:
         return None
     if sys.platform == 'win32':
-        return _AlignedBuffer()
-    return mmap.mmap(-1, RECORD_SIZE)
+        return _AlignedBuffer(size)
+    return mmap.mmap(-1, size)
 
 
-def _read_open(handle, buffer, path, direct_io):
+def _read_open(handle, buffer, path, direct_io, offset=0):
     if not direct_io:
         os.lseek(handle, 0, os.SEEK_SET)
         return os.read(handle, RECORD_SIZE)
     if sys.platform == 'win32':
-        return _win_read(handle, buffer, path)
-    return _linux_read(handle, buffer, path)
+        return _win_read(handle, buffer, path, offset)
+    return _linux_read(handle, buffer, path, offset)
 
 
 def _open(path, direct_io, *, write, disposition):
@@ -347,6 +351,32 @@ def read_record(path, direct_io=True):
         return _read_open(handle, _new_buffer(direct_io), path, direct_io)
     finally:
         _close_raw(handle, direct_io)
+
+
+READ_BACK_SIZE = 1 << 20
+
+
+def read_back(path, start, end):
+    """Design 150: the bytes [start, end) of a file, in chunks, as the
+    storage gives them now and never from this system's cache.  A file that
+    ends before `end` gives fewer; UnbufferedIOError where there is no such
+    read (nothing was given then).  A request may be answered in part in the
+    middle of a file (Linux): only one that brings nothing new is its end."""
+    if start >= end:
+        return
+    handle = _open(path, True, write=False, disposition='existing')
+    try:
+        first = start & ~(ALIGN - 1)             # both ends of a request are aligned
+        buffer = _new_buffer(True, min(READ_BACK_SIZE, (end - first + ALIGN - 1) & ~(ALIGN - 1)))
+        while start < end:
+            offset = start & ~(ALIGN - 1)
+            data = _read_open(handle, buffer, path, True, offset)[start - offset:end - offset]
+            if not data:
+                return
+            yield data
+            start += len(data)
+    finally:
+        _close_raw(handle, True)
 
 
 def check_directory(directory, direct_io=True):

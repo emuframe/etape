@@ -42,16 +42,18 @@ import time
 import uuid
 from pathlib import Path
 
+import per_drive_cloudstate as cloudstate
+import per_drive_cutorder as cutorder
 import per_drive_fence as fence
 import tape_init
-from per_drive_durability import Ledger, RecoveryRequired, replace_file, validate_volume
+from per_drive_durability import Ledger, RecoveryRequired, absent, replace_file, validate_volume
 from per_drive_layout import ledger_path, state_path
 from per_drive_ownership import OwnershipError, unit_label
 from per_drive_policy import EligibilityError
 from per_drive_protocol import SCRA_EMPTY, SCRA_RESERVED
-from per_drive_replacement import (APPROVALS, QUARANTINE, _sha256, append, cut_after_moves,
-                                   finish_cut, install_template, replace_one, volume_files,
-                                   write_pending_template)
+from per_drive_replacement import (APPROVALS, QUARANTINE, _sha256, append, cut_after_moves, finish_cut,
+                                   install_template, refuse_unrooted, replace_one,
+                                   volume_files)
 from per_drive_scratchsync import FILE, PRIVATE, SCRATCH, ScratchState, _valid, read
 from per_drive_times import entry_epoch, folder_stamp, stamps, utc_stamp
 
@@ -270,10 +272,10 @@ class StandaloneCatalog(ScratchState):
             self.unwritten.pop(device, None)
 
     def reservations(self):
-        """{volume: device} of the live reservations."""
-        with self.lock:
-            self._expire(self.clock())
-            return {v: d for v, (d, _) in self.reserved.items()}
+        """{volume: device} of the live reservations, without the lock: a
+        change holds it while it is written."""
+        now = self.clock()
+        return {v: d for v, (d, until) in self.reserved.copy().items() if until > now}
 
     # -- state changes ----------------------------------------------------------------
     def claimed(self, volume, now=None):
@@ -361,11 +363,9 @@ class StandaloneCatalog(ScratchState):
             self.reserved.pop(volume, None)
 
     def view(self):
-        """(entries, {volume: device} reserved, volumes) read at once."""
-        with self.lock:
-            self._expire(self.clock())
-            return ({v: dict(e) for v, e in self.entries.items()},
-                    {v: d for v, (d, _) in self.reserved.items()}, self.volumes)
+        """(entries, {volume: device} reserved, volumes), without the lock:
+        known() says why."""
+        return self.known(), self.reservations(), self.volumes
 
 
 def open_catalog(directory, volumes, store=None):
@@ -404,9 +404,12 @@ def create_images(directory, volumes):
 
 def occupied(directory, volume):
     """A file of `volume` already exists in the library's folder (an image or
-    a ledger): a registration must never take it over."""
+    a ledger), or it has a copy in the cloud: a registration must never take
+    it over.  An OSError when its folder does not say (D206)."""
     directory = Path(directory)
-    return (directory / f'{volume}.aws').exists() or ledger_path(directory, volume).exists()
+    return (not absent(directory / f'{volume}.aws', directory)
+            or not absent(ledger_path(directory, volume), directory)
+            or cloudstate.unrooted_copy(directory, volume) is not None)
 
 
 def root_ledgers(directory, volumes):
@@ -443,6 +446,7 @@ def replace_dirty(directory, volume, digest, now=None):
     fresh template with a CLEAN ledger takes their place.  The caller holds
     the volume (hold_retained).  Returns replace_one's record, None when
     the ledger is no longer that DIRTY."""
+    refuse_unrooted(directory, volume)          # before its approval, which would stand
     approval = {'digest': digest, 'basis': 'operator', 'id': uuid.uuid4().hex}
     append(state_path(directory, APPROVALS), dict(t=utc_stamp(now), volume=volume, **approval))
     return replace_one(directory, volume, approval, now)
@@ -454,59 +458,82 @@ def return_to_scratch(directory, volume, now=None):
     holds the volume (the ownership catalog's maintenance hold) and has
     checked that it is not retained.  Returns the journal record.  D100
     (#362): D64's order (the new template synced under a pending name, the
-    moves, one rename); a call after a cut that left no image finishes it
-    (finish_returns at the server's start does it too)."""
+    moves, one rename); a call after a cut in the moves finishes it
+    (finish_returns at the server's start does it too), and one that fails
+    before them leaves the volume as it was."""
     directory = Path(directory)
     validate_volume(volume)
     if cut_after_moves(directory, volume, 'return'):
         return _finish_return(directory, volume, now)
+    refuse_unrooted(directory, volume)
     ledger = Ledger(directory, volume)          # RecoveryRequired if unreadable
     if ledger.latest is not None and ledger.latest['state'] != 'CLEAN':
         raise RecoveryRequired(f'RECOVERY REQUIRED: {volume} is {ledger.latest["state"]}')
-    stamp = folder_stamp(now)
-    target = directory / QUARANTINE / f'{stamp}-{volume}-scratch'
     files = volume_files(directory, volume)
-    pending = write_pending_template(directory, volume, 'return')
-    fence.make_dir(target, parents=True, exist_ok=False)
     moved = {}
-    for path in files:
-        moved[path.name] = {'size': path.stat().st_size, 'sha256': _sha256(path)}
-        replace_file(path, target / path.name, attempts=1)
-    image = install_template(directory, volume, pending)
-    record = {'event': 'returned_to_scratch', 'volume': volume,
-              'quarantine': str(target.relative_to(directory)), 'moved': moved,
-              'last_record': ledger.latest,
-              'new_image': {'size': image.stat().st_size, 'sha256': _sha256(image)}}
-    journal(directory, record, now)
+    with cutorder.moves(directory, volume, cutorder.RETURN, tape_init.scratch_image(volume),
+                        folder_stamp(now)) as (pending, target):
+        for path in files:
+            moved[path.name] = {'size': path.stat().st_size, 'sha256': _sha256(path)}
+            replace_file(path, target / path.name, attempts=cutorder.tries(path))
+        image = install_template(directory, volume, pending)
+        cloudstate.retire_copy(directory, volume, target, now)
+        record = {'event': 'returned_to_scratch', 'volume': volume,
+                  'quarantine': str(target.relative_to(directory)), 'moved': moved,
+                  'last_record': ledger.latest,
+                  'new_image': {'size': image.stat().st_size, 'sha256': _sha256(image)}}
+        journal(directory, record, now)
     return record
+
+
+def not_returned(directory, volume, exc):
+    """What a return to scratch that failed (exc) answers: how far it got,
+    and what ends it.  exc.kept: something of the volume was moved, to that
+    folder (cutorder.keeping)."""
+    kept = getattr(exc, 'kept', None)
+    try:
+        began = (cutorder.pending_file(directory, volume, cutorder.RETURN).exists()
+                 and (kept is not None or cutorder.began(directory, volume, cutorder.RETURN)))
+    except OSError:
+        began = False
+    if began:
+        return (f'Volume {volume} not returned yet: {exc}.  It has begun, and what it held is '
+                'kept: order it again, or the next start of the server ends it')
+    if kept is not None:
+        return (f'Volume {volume} has a fresh image (what it held is in {QUARANTINE}/{kept}) but '
+                f'is not marked SCRATCH: {exc}.  Order it again')
+    return f'Volume {volume} not returned: {exc}.  Order it again'
 
 
 def _finish_return(directory, volume, now=None):
     """D100: a return to scratch cut after its moves, finished: the
     journal record, marked resumed."""
     target, moved, image = finish_cut(directory, volume, 'return', '-scratch', now)
-    record = {'event': 'returned_to_scratch', 'volume': volume,
-              'quarantine': str(target.relative_to(directory)), 'moved': moved,
-              'last_record': None, 'resumed': True,
-              'new_image': {'size': image.stat().st_size, 'sha256': _sha256(image)}}
-    journal(directory, record, now)
+    with cutorder.keeping(target):
+        cloudstate.retire_copy(directory, volume, target, now)
+        record = {'event': 'returned_to_scratch', 'volume': volume,
+                  'quarantine': str(target.relative_to(directory)), 'moved': moved,
+                  'last_record': None, 'resumed': True,
+                  'new_image': {'size': image.stat().st_size, 'sha256': _sha256(image)}}
+        journal(directory, record, now)
     logging.warning('ETAPE stand-alone return to scratch of %s finished after a cut '
                     '(quarantine %s)', volume, record['quarantine'])
     return record
 
 
 def finish_returns(directory, catalog, now=None):
-    """D100: at the server's start, every return to scratch a cut left
-    without an image is finished and the volume marked SCRATCH: the
-    operator's order, which the API had checked (not mounted, not
-    retained), done.  Returns the volumes finished; a failure is logged and
-    the volume stays as it was (no image: not eligible)."""
+    """D100: at the server's start, every return to scratch cut in its moves
+    is finished and the volume marked SCRATCH: the operator's order, which
+    the API had checked (not mounted, not retained), done.  One cut before
+    them had not begun: the volume is what it was.  Returns the volumes
+    finished; a failure is logged and the volume stays as it was (no image:
+    not eligible)."""
     directory = Path(directory)
     done = []
     for volume in sorted(catalog.volumes):
-        if not cut_after_moves(directory, volume, 'return'):
-            continue
         try:
+            if not cut_after_moves(directory, volume, 'return'):
+                continue
             _finish_return(directory, volume, now)
             catalog.returned(volume, now)
         except (RecoveryRequired, OSError, ValueError) as exc:

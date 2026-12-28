@@ -21,6 +21,7 @@ import sys
 import threading
 
 import aws_format
+import per_drive_progress as progress
 
 KIND_DATA, KIND_ZLIB, KIND_TM = 0, 1, 2
 
@@ -167,6 +168,7 @@ def _walk(stream, offset, previous, previous_flags, index, digest):
                 base += start
                 start, end = 0, tail
             got = stream.readinto(view[end:end + max(_CHUNK, need - end)])
+            progress.tick()
             if got:
                 end += got
             else:
@@ -345,6 +347,7 @@ class PrefixHasher:
         self._cancelled = threading.Event()
         self._digest = None
         self._error = None
+        self._position = 0
         self._thread = threading.Thread(target=self._run, daemon=True,
                                         name=f'etape-hash-{self._path.stem}')
         self._thread.start()
@@ -372,6 +375,7 @@ class PrefixHasher:
                         digest.update(view[:got])
                         remaining -= got
                         position += got
+                        self._position = position
             finally:
                 view.release()
             if self._cancelled.is_set():
@@ -385,7 +389,12 @@ class PrefixHasher:
             self._error = exc
 
     def result(self):
-        self._thread.join()
+        seen = 0
+        while self._thread.is_alive():
+            self._thread.join(1.0)
+            if self._position != seen:          # D207: it goes on, and so does the request
+                seen = self._position
+                progress.tick()
         if self._error is not None:
             raise self._error
         return self._digest

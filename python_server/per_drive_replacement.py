@@ -32,8 +32,11 @@ import logging
 import threading
 from pathlib import Path
 
+import per_drive_cloudstate as cloudstate
+import per_drive_cutorder as cutorder
 import per_drive_fence as fence
 import tape_init
+from per_drive_cutorder import QUARANTINE
 from per_drive_durability import (Ledger, RecoveryRequired, committed_prefix, leftover,
                                   replace_file, sync_directory, validate_volume)
 from per_drive_layout import ledger_path, state_path
@@ -44,7 +47,6 @@ REPLACED = '.etape-replaced.jsonl'
 ORDERS = '.etape-replace-orders.jsonl'
 RMM_JOURNAL = '.etape-rmm-journal.jsonl'    # per_drive_rmmflow's two
 RMM_ERRORS = '.etape-rmm-errors.jsonl'
-QUARANTINE = 'quarantine'
 # The texts without which a line of each journal names nothing.
 NEEDS = {APPROVALS: ('volume', 'digest'), REPLACED: ('volume', 'digest'),
          ORDERS: ('event', 'id', 'volume', 'digest'),
@@ -190,14 +192,13 @@ def pending_template(directory, volume, kind):
     return to scratch ('return') keeps the volume's new template until its
     moves are done, as D64's reclaim keeps its stub (a name volume_files
     does not take)."""
-    return Path(directory) / f'.{volume}.etape-{kind}-template'
+    return cutorder.pending_file(directory, volume, f'etape-{kind}-template')
 
 
 def write_pending_template(directory, volume, kind):
-    """The new template, synced, beside the image (a leftover of a cut
-    before the moves is written again)."""
+    """The new template, synced and whole, beside the image."""
     pending = pending_template(directory, volume, kind)
-    tape_init.write_scratch_tape(pending, volume, overwrite=True)     # fsynced
+    fence.write_atomic(pending, tape_init.scratch_image(volume))
     return pending
 
 
@@ -208,37 +209,34 @@ def install_template(directory, volume, pending):
     image = Path(directory) / f'{volume}.aws'
     replace_file(pending, image, attempts=1)
     sync_directory(image.parent)
-    Ledger(directory, volume).recover()
+    Ledger(directory, volume).recover(atomic=True)
     return image
 
 
 def cut_after_moves(directory, volume, kind):
-    """D100: a replacement or a return cut after (some of) its moves: no
-    image, and the pending template there."""
-    directory = Path(directory)
-    return (not (directory / f'{volume}.aws').exists()
-            and pending_template(directory, volume, kind).exists())
+    """D100: a replacement or a return cut after (some of) its moves, to be
+    finished; what one cut before them left is removed (cutorder.cut)."""
+    return cutorder.cut(directory, volume, f'etape-{kind}-template')
 
 
 def finish_cut(directory, volume, kind, suffix, now=None):
     """D100: finish one cut_after_moves: what is left of the volume (its
     ledger, a leftover) joins its newest quarantine folder ending in
-    -VOLUME+suffix, or a new one; the pending template becomes the image;
-    a fresh ledger.  Returns (folder, moved, image); moved is read from the
-    folder (the cut lost the digests the first pass had taken)."""
+    -VOLUME+suffix, or a new one; the pending template becomes the image,
+    written again if it is not whole (an earlier version wrote it under this
+    name); a fresh ledger.  Returns (folder, moved, image); moved is read
+    from the folder (the cut lost the digests the first pass had taken)."""
     directory = Path(directory)
-    folders = by_age((directory / QUARANTINE).glob(f'*-{volume}{suffix}'))
-    if folders:
-        target = folders[-1]
-    else:
-        stamp = folder_stamp(now)
-        target = directory / QUARANTINE / f'{stamp}-{volume}{suffix}'
-        fence.make_dir(target, parents=True, exist_ok=False)
-    for path in volume_files(directory, volume):
-        replace_file(path, target / path.name, attempts=1)
-    image = install_template(directory, volume, pending_template(directory, volume, kind))
-    moved = {path.name: {'size': path.stat().st_size, 'sha256': _sha256(path), 'from': 'read'}
-             for path in sorted(target.iterdir()) if path.is_file()}
+    pending = pending_template(directory, volume, kind)
+    if pending.read_bytes() != tape_init.scratch_image(volume):
+        write_pending_template(directory, volume, kind)
+    target = cutorder.join_folder(directory, volume, suffix, now)
+    with cutorder.keeping(target):
+        for path in volume_files(directory, volume):
+            replace_file(path, target / path.name, attempts=cutorder.tries(path))
+        image = install_template(directory, volume, pending)
+        moved = {path.name: {'size': path.stat().st_size, 'sha256': _sha256(path), 'from': 'read'}
+                 for path in sorted(target.iterdir()) if path.is_file()}
     return target, moved, image
 
 
@@ -268,7 +266,8 @@ def journal_installed(directory, volume, approval, now=None):
     else:
         return None
     if Ledger(directory, volume).latest is None:
-        Ledger(directory, volume).recover()
+        Ledger(directory, volume).recover(atomic=True)
+    cloudstate.retire_copy(directory, volume, folder, now)
     moved = {path.name: {'size': path.stat().st_size, 'sha256': _sha256(path), 'from': 'read'}
              for path in sorted(folder.iterdir()) if path.is_file()}
     record = _record(directory, volume, approval, folder, image, now, moved=moved,
@@ -279,16 +278,36 @@ def journal_installed(directory, volume, approval, now=None):
     return record
 
 
+def refuse_unrooted(directory, volume):
+    """Design 146.5: RecoveryRequired for a volume with a copy in the cloud
+    and no valid ledger: the copy may be all that is left of it, and a new
+    tape in its place would hide it."""
+    if cloudstate.unrooted_copy(directory, volume) is not None:
+        raise RecoveryRequired(f'RECOVERY REQUIRED: {cloudstate.rebuild_text(volume)}')
+
+
+def _of_this_state(directory, volume, approval):
+    """The approval is for the ledger that a cut replacement had not moved
+    yet, or it had: only an approved one is."""
+    if not ledger_path(directory, volume).exists():
+        return True
+    ledger = Ledger.scan(directory, volume)
+    return approval['digest'] in (ledger.digest, ledger.file_sha256)
+
+
 def replace_one(directory, volume, approval, now=None):
     """Replace one approved volume; the journal record, or None when skipped.
     D100 (#362): D64's order: the new template synced under a pending name
-    first, then the moves, then one rename; a pass after a cut that left
-    no image (and so no ledger) finishes it (finish_cut), and P3-4 one cut
-    after the rename and before the record (journal_installed)."""
+    first, then the moves, then one rename; a pass after a cut in the moves
+    finishes it (finish_cut), and P3-4 one cut after the rename and before
+    the record (journal_installed)."""
     directory = Path(directory)
     validate_volume(volume)
     if cut_after_moves(directory, volume, 'replace'):
+        if not _of_this_state(directory, volume, approval):
+            return None                         # approved another state
         target, moved, image = finish_cut(directory, volume, 'replace', '', now)
+        cloudstate.retire_copy(directory, volume, target, now)
         record = _record(directory, volume, approval, target, image, now, moved=moved,
                          last_record=None, committed_prefix=None, resumed=True)
         append(state_path(directory, REPLACED), record)
@@ -306,6 +325,7 @@ def replace_one(directory, volume, approval, now=None):
             raise
         if ledger.file_sha256 != approval['digest']:
             return None                         # approved another state
+        refuse_unrooted(directory, volume)
     else:
         if ledger.latest is None or ledger.latest['state'] == 'CLEAN':
             return journal_installed(directory, volume, approval, now)
@@ -318,8 +338,6 @@ def replace_one(directory, volume, approval, now=None):
             from per_drive_rollback import half_way     # it imports this module
             if half_way(directory, volume, ledger.digest):
                 return None                     # the operator is taking it back
-    stamp = folder_stamp(now)
-    target = directory / QUARANTINE / f'{stamp}-{volume}'
     files = volume_files(directory, volume)
     # P21-4 (design 35.3 point 5): the image of the last FSYN is the first
     # `size` bytes of VOLSER.aws; an append cut short leaves a tail after
@@ -328,17 +346,18 @@ def replace_one(directory, volume, approval, now=None):
               if ledger.latest is not None else {'prefix': 'no ledger record', 'tail_bytes': 0})
     if prefix['prefix'] not in ('ok', 'not published'):
         logging.warning('ETAPE replacement of %s: committed image prefix %s', volume, prefix['prefix'])
-    pending = write_pending_template(directory, volume, 'replace')
-    fence.make_dir(target, parents=True, exist_ok=False)
     moved = {}
-    for path in files:
-        moved[path.name] = {'size': path.stat().st_size, 'sha256': _sha256(path)}
-        replace_file(path, target / path.name, attempts=1)
-    # Root the CLEAN ledger now (install_template): startup recovery skips a
-    # volume without one (ledgers are made at first mount), and the guard
-    # confirms in RMM only a CLEAN ledger, which RMM would never mount: a
-    # deadlock (07-10, ET0KXM).
-    image = install_template(directory, volume, pending)
+    with cutorder.moves(directory, volume, cutorder.REPLACE, tape_init.scratch_image(volume),
+                        folder_stamp(now)) as (pending, target):
+        for path in files:
+            moved[path.name] = {'size': path.stat().st_size, 'sha256': _sha256(path)}
+            replace_file(path, target / path.name, attempts=cutorder.tries(path))
+        # Root the CLEAN ledger now (install_template): startup recovery skips
+        # a volume without one (ledgers are made at first mount), and the
+        # guard confirms in RMM only a CLEAN ledger, which RMM would never
+        # mount: a deadlock.
+        image = install_template(directory, volume, pending)
+    cloudstate.retire_copy(directory, volume, target, now)
     record = _record(directory, volume, approval, target, image, now, moved=moved,
                      last_record=ledger.latest, committed_prefix=prefix)
     append(state_path(directory, REPLACED), record)

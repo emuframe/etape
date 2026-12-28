@@ -14,6 +14,65 @@ The steps to update from the previous published version are in
 `RELEASE_NOTES.md`.  When versions are skipped, read the last line of "z/OS
 part" in each entry in between: it says which exits have to be reloaded.
 
+### 0.1.4 (28 December 2026, published)
+
+Where the tapes are kept can be chosen: the server's own disk, a network
+folder (NAS) or, behind either of them, an S3-compatible cloud.  With the tapes
+on a local disk and nothing new in the configuration, normal work does not
+change.
+
+**z/OS part**
+
+- **A mount can wait for a tape that is in the cloud.**  The job waits as
+  long as the server takes to bring it, the console says so (`ETAP633I`, and
+  `ETAP634I` every five minutes), and meanwhile the job can be cancelled and
+  the unit is free again.
+- **`DS QT` on a unit in use** no longer leaves its job waiting for ever.  The
+  command answers code 07 for that unit while its job waits for data or for its
+  tape, `ETAP635I` says so, and the job goes on.  With the versions before this
+  one, do not use `DS QT` on an ETAPE unit that a job holds; if it happened,
+  cancel the job or use `FAIL,UNIT=dddd`: no IPL is needed.
+- **The driver and the server go together**, as always: update both.
+- **The first ACTIVATE takes about 3.1 MB of fixed ECSA** for its new channel
+  core, once; the previous one stays until the IPL.  Without it, the ACTIVATE is
+  refused (`ETAP333E`).
+- The OCE exits do not change: they are not reloaded.
+
+**Tape server and web**
+
+- **The folder of a library on a NAS** (SMB or NFS).  The server finds out
+  that it is a network folder and flushes to the file server what each job
+  writes; on SMB it also reads it back and compares it.  On Linux it does not
+  start with mount options that can lose data.
+  `python tools/etape_storage.py FOLDER` tries it before it holds tapes.
+- **A cloud level (S3).**  Each closed tape is copied to the bucket and
+  checked.  If you want, the tapes that are not used leave the disk and come
+  back when a job asks for them.  From the bucket, a library whose disk was
+  lost can be made again.  It is configured in the server's file; the web has
+  a new page, "Cloud", and `python tools/etape_cloud.py` is its tool.
+- **A folder that stops answering** no longer stops the units of the other
+  libraries: only its own wait.  A job that was reading waits and goes on by
+  itself when the folder is back; a tape that was only being read is free with
+  no operator command.  If the folder is not back within about a minute, a job
+  that was writing ends with an I/O error and its volume is retained, and one
+  that asks for a tape ends with S413.
+- **Python without the global lock (3.14t)** can be used for the server: it is an
+  option for many tapes at once.  Installation guide, 2.2.
+
+**Documentation**
+
+- Administration guide: the folder on another machine (4.3.2) and the cloud
+  level (4.3.3).
+
+**Known limits**
+
+- The NAS was tested with SMB on a file server of another machine; NFS and
+  other makers' devices, not yet.  The cloud level was tested with a test S3
+  store, not yet with a provider.  Both were tested with z/OS and the tape
+  server on Windows; with the server on Linux or in the container, not yet.
+- Adding to a tape of many GB (`DISP=MOD`) in a slow folder can take longer than
+  z/OS waits: administration guide, 4.3.2.
+
 ### 0.1.3 (27 December 2026, published)
 
 What a retained volume can still give back, its replacement in an RMM
@@ -434,6 +493,67 @@ que se acabo.
 Los pasos para actualizar desde la version publicada anterior estan en
 `RELEASE_NOTES.md`.  Si se saltan versiones, leer la ultima linea de "Parte
 de z/OS" de cada entrada intermedia: dice que salidas hay que recargar.
+
+### 0.1.4 (28 de diciembre de 2026, publicada)
+
+Se puede elegir donde se guardan las cintas: el disco del servidor, una carpeta
+de red (NAS) o, detras de cualquiera de los dos, una nube compatible con S3.
+Con las cintas en un disco local y sin nada nuevo en la configuracion, el
+trabajo normal no cambia.
+
+**Parte de z/OS**
+
+- **Un montaje puede esperar a una cinta que esta en la nube.**  El trabajo
+  espera lo que el servidor tarde en traerla, la consola lo dice (`ETAP633I`, y
+  `ETAP634I` cada cinco minutos), y mientras tanto el trabajo se puede cancelar
+  y la unidad queda libre.
+- **`DS QT` a una unidad en uso** ya no deja a su trabajo esperando para siempre.
+  El mandato contesta el codigo 07 en esa unidad mientras su trabajo espera
+  datos o su cinta, `ETAP635I` lo dice, y el trabajo sigue.  Con las versiones
+  anteriores a esta, no usar `DS QT` en una unidad de ETAPE que tenga un
+  trabajo; si ya paso, cancelar el trabajo o usar `FAIL,UNIT=dddd`: no hace
+  falta un IPL.
+- **El driver y el servidor van juntos**, como siempre: actualizar los dos.
+- **El primer ACTIVATE toma unos 3,1 MB de ECSA fija** para su nucleo de canal
+  nuevo, una vez; el anterior queda hasta el IPL.  Sin ella, el ACTIVATE se
+  rechaza (`ETAP333E`).
+- Las salidas de OCE no cambian: no se recargan.
+
+**Servidor de cintas y web**
+
+- **La carpeta de una libreria en un NAS** (SMB o NFS).  El servidor averigua
+  que es una carpeta de red y fuerza al servidor de ficheros lo que escribe cada
+  trabajo; en SMB, ademas, lo vuelve a leer y lo compara.  En Linux no arranca
+  con opciones de montaje que pueden perder datos.
+  `python tools/etape_storage.py CARPETA` la prueba antes de que guarde cintas.
+- **Un nivel de nube (S3).**  Cada cinta cerrada se copia al bucket y se
+  comprueba.  Si se quiere, las cintas que no se usan salen del disco y vuelven
+  cuando un trabajo las pide.  Desde el bucket se puede rehacer una libreria que
+  perdio su disco.  Se configura en el fichero del servidor; la web tiene una
+  pagina nueva, "Nube", y `python tools/etape_cloud.py` es su herramienta.
+- **Una carpeta que deja de contestar** ya no para las unidades de las demas
+  librerias: solo esperan las suyas.  Un trabajo que leia espera y sigue solo
+  cuando la carpeta vuelve; una cinta que solo se leia queda libre sin ninguna
+  orden del operador.  Si la carpeta no vuelve en un minuto mas o menos, un
+  trabajo que escribia acaba con error de E/S y su volumen queda retenido, y uno
+  que pide una cinta acaba con S413.
+- **Python sin el cerrojo global (3.14t)** sirve para el servidor: es una opcion
+  para muchas cintas a la vez.  Guia de instalacion, 2.2.
+
+**Documentacion**
+
+- Guia de administracion: la carpeta en otra maquina (4.3.2) y el nivel de nube
+  (4.3.3).
+
+**Limites conocidos**
+
+- El NAS se ha probado con SMB en un servidor de otra maquina; NFS y los
+  equipos de otros fabricantes, aun no.  El nivel de nube se ha probado con un
+  almacen S3 de pruebas, aun no con un proveedor.  Los dos se han probado con
+  z/OS y el servidor de cintas en Windows; con el servidor en Linux o en el
+  contenedor, aun no.
+- Ampliar una cinta de muchos GB (`DISP=MOD`) en una carpeta lenta puede tardar
+  mas de lo que z/OS espera: guia de administracion, 4.3.2.
 
 ### 0.1.3 (27 de diciembre de 2026, publicada)
 

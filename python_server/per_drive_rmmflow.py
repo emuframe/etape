@@ -49,6 +49,7 @@ import time
 import uuid
 from pathlib import Path
 
+import per_drive_cloudstate as cloudstate
 import per_drive_fence as fence
 import per_drive_lab
 import per_drive_release
@@ -1008,6 +1009,10 @@ class RmmAgent:
                                         'copy, with the server stopped')
             if not operator:
                 raise OrderRefused(400, 'The operator that orders it is needed (X-ETAPE-Operator)')
+            if cloudstate.unrooted_copy(self.flow.directory, volume) is not None:
+                # Design 146.5: refused here, before RMM gives the volume up.
+                raise OrderRefused(409, f'{volume}: {cloudstate.rebuild_text(volume)} (its ledger '
+                                        'is not valid): it is not replaced')
             order = ordered(self.flow.directory, volume, digest)
             already = order is not None
             if not already:

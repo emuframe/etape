@@ -31,10 +31,28 @@ lost step of one never delays another's), SCRA for its own units; the
 audit journal is the one of the primary library, each record with its
 system.  Without systems everything is as before.
 """
+from collections.abc import Mapping
 import threading
 import time
 
 from per_drive_protocol import CONTROL_DEVICE, SCRA_NOT_STANDALONE
+
+
+class _ByName(Mapping):
+    def __init__(self, router):
+        self._router = router
+
+    def __getitem__(self, name):
+        for config, store in self._router.libraries:
+            if config.name == name:
+                return config, store
+        raise KeyError(name)
+
+    def __iter__(self):
+        return iter([config.name for config, _ in self._router.libraries])
+
+    def __len__(self):
+        return len(self._router.libraries)
 
 
 class LibraryRouter:
@@ -47,6 +65,10 @@ class LibraryRouter:
     # Design 103 S5 (HA2_DESIGN 5): an HA server's MNTS admission
     # (per_drive_drain.Admission), which a drain closes; None, no gate.
     admission = None
+
+    # Design 146: the server's cloud tier (per_drive_tier.CloudTier), or None:
+    # it could not be made, and nothing is copied nor brought back.
+    cloud = None
 
     def __init__(self, libraries, systems=None):
         if not libraries:
@@ -157,6 +179,11 @@ class LibraryRouter:
         """Design 91a: some library of `system` is stand-alone."""
         return any(getattr(config, 'standalone', False)
                    for config, _ in self.libraries_of(system))
+
+    def by_name(self):
+        """Design 146.15: {name: (configuration, store)}, always as the
+        router has them now."""
+        return _ByName(self)
 
     def replace_config(self, store, config):
         """Design 69: the configuration of `store` after a live change (the

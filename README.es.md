@@ -40,6 +40,9 @@ English: [`README.md`](README.md).
   el servidor; una escritura cortada nunca se repite a ciegas: el volumen
   queda retenido y el operador decide.  Compresion opcional en z/OS
   (DFLTCC).
+- **Donde se guardan las cintas**: un disco local o una carpeta de red (NAS)
+  y, detras de cualquiera de los dos, si se quiere, una copia en una nube
+  compatible con S3.
 - **Auditoria**: por cada fichero abierto y cerrado, el trabajo, JOBID,
   paso, DSN y volumen, en un diario encadenado con SHA-256.
 - **Administracion**: API y web (espanol e ingles) con usuarios, cinco
@@ -57,7 +60,7 @@ English: [`README.md`](README.md).
  +-------------------------------+   por unidad +--------------------------+
 ```
 
-## Beta publica (0.1.3)
+## Beta publica (0.1.4)
 
 ETAPE es una beta: no es para produccion.  El binario de z/OS solo se
 activa, por defecto, en IBM Z Development and Test Environment o en un
@@ -70,7 +73,7 @@ ETAPE no es un producto de IBM; IBM no lo soporta ni lo respalda.
 
 Cada version publicada es una release de GitHub con:
 
-- `etape-zos-0.1.3.xmit`: la parte de z/OS, la biblioteca de carga en
+- `etape-zos-0.1.4.xmit`: la parte de z/OS, la biblioteca de carga en
   formato TSO TRANSMIT (los modulos `ETAPESRV`, `IFG019VM`, `ETAPUX20` y
   `ETAPSCRD`);
 - el servidor de cintas y la web, que son tambien este repositorio;
@@ -101,8 +104,10 @@ Como comprobar la descarga y como instalar: [`INSTALL.md`](INSTALL.md).
 - [`web/dist/`](web/dist/): la web de administracion ya construida (React, TypeScript,
   Vite, IBM Carbon); la sirve el propio servidor.
 - [`tools/`](tools/): las herramientas del operador (`etape_users.py`,
-  `etape_standalone.py`, `etape_health.py`, la sonda de salud, y
-  `etape_diag.py`, el paquete de diagnostico) y el instalador
+  `etape_standalone.py`, `etape_health.py`, la sonda de salud,
+  `etape_diag.py`, el paquete de diagnostico, `etape_storage.py`, que prueba una
+  carpeta antes de que guarde cintas, y `etape_cloud.py`, las copias en la nube)
+  y el instalador
   (`etape_setup.py`, con `etape_zosgen.py`, que escribe la parte de z/OS).
 - [`docker/`](docker/): la imagen de contenedor del servidor (su `Dockerfile`).
 - [`deploy/`](deploy/): el servidor como servicio (la unidad de systemd y la tarea

@@ -39,6 +39,7 @@ RANK = {'ok': 0, 'warning': 1, 'critical': 2}
 HYSTERESIS = 1.0              # points under a threshold to leave its state
 SERVER_KEYS = ('warn_percent', 'critical_percent', 'interval_seconds')
 LIBRARY_KEYS = ('warn_percent', 'critical_percent')
+disk_usage = shutil.disk_usage        # the cloud tier's look at the room (design 146.7)
 
 
 @dataclass(frozen=True)

@@ -31,15 +31,16 @@ import per_drive_fence as fence
 PERMISSIONS = frozenset({
     'read', 'audit.read', 'adminlog.read', 'volume.scratch', 'volume.replace', 'volume.add',
     'volume.verify',                    # design 100: read an image against its ledger
+    'volume.cloud',                     # design 146: copy, recall and evict; stop the copies
     'library.create', 'library.change', 'library.delete', 'user.manage',
     'server.manage'})                   # 76.12: the registered servers
 ROLES = {
     'consulta': frozenset({'read'}),
     'operador': frozenset({'read', 'audit.read', 'volume.scratch', 'volume.replace',
-                           'volume.verify'}),
+                           'volume.verify', 'volume.cloud'}),
     'admin-librerias': frozenset({'read', 'audit.read', 'adminlog.read', 'volume.add',
-                                  'volume.verify', 'library.create', 'library.change',
-                                  'library.delete'}),
+                                  'volume.verify', 'volume.cloud', 'library.create',
+                                  'library.change', 'library.delete'}),
     # 76.4: separation of duties, the security administrator touches no tape.
     'admin-seguridad': frozenset({'read', 'adminlog.read', 'user.manage', 'server.manage'}),
     'auditor': frozenset({'read', 'audit.read', 'adminlog.read', 'volume.verify'}),

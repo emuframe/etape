@@ -41,6 +41,7 @@ from pathlib import Path
 from typing import Optional, Tuple, List
 
 import aws_format
+from per_drive_durability import absent
 from per_drive_listing import prefix_names
 
 # ASCII -> EBCDIC conversion table
@@ -153,6 +154,7 @@ class AWSTape:
         self.persisted_prev_len = 0
         self.persisted_size = 0
         self.dirty_from: Optional[int] = None
+        self.load_cause: Optional[Exception] = None     # why it was not loaded
 
     def _pending_rewrite_error(self) -> Optional[str]:
         """Detect preserved rewrite evidence; never promote or remove it.
@@ -170,7 +172,8 @@ class AWSTape:
                     return 'Pending AWS rewrite candidate; inspection required'
         except FileNotFoundError:
             return None
-        except OSError:
+        except OSError as exc:
+            self.load_cause = exc
             return 'Cannot inspect AWS rewrite candidates; inspection required'
         return None
 
@@ -184,16 +187,14 @@ class AWSTape:
             self.recovery_error = pending_error
             logger.error(f"Refusing load of {self.volser}: {pending_error}")
             return False
-        if not self.filepath.exists():
-            self.blocks = []
-            self.persisted_blocks = 0
-            self.persisted_prev_len = 0
-            self.persisted_size = 0
-            self.dirty_from = None
-            return True
-
         try:
             self.blocks = []
+            if absent(self.filepath, self.filepath.parent):     # or an OSError (D206)
+                self.persisted_blocks = 0
+                self.persisted_prev_len = 0
+                self.persisted_size = 0
+                self.dirty_from = None
+                return True
 
             load_clean = True
             previous_flags = None
@@ -243,6 +244,7 @@ class AWSTape:
             return True
 
         except Exception as e:
+            self.load_cause = e
             self.recovery_error = 'AWS load failed; inspection required'
             logger.error(f"Error loading AWS tape {self.volser}: {e}")
             return False
@@ -263,7 +265,7 @@ class AWSTape:
         if pending_error:
             self.recovery_error = pending_error
             logger.error(f"Refusing load of {self.volser}: {pending_error}")
-            raise aws_index.LoadRefused(pending_error)
+            raise aws_index.LoadRefused(pending_error) from self.load_cause
         walked = index is None
         try:
             if walked:

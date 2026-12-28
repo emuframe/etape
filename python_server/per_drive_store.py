@@ -3,6 +3,7 @@ mounts of its units (PerDriveStore).  It starts no listener."""
 from collections import OrderedDict
 from contextlib import contextmanager, suppress
 import dataclasses
+import errno
 import hashlib
 import itertools
 import logging
@@ -11,18 +12,23 @@ from pathlib import Path
 import threading
 import time
 import uuid
+import weakref
 
 import aws_format
 import aws_index
+import per_drive_cloudstate as cloudstate
 import per_drive_fence as fence
 import per_drive_lab
+import per_drive_progress as progress
+import per_drive_rawio as rawio
 import per_drive_writepoint
 from etape_server import AWSTape, TapeBlock
-from per_drive_durability import Ledger, RecoveryRequired, image_evidence, record_evidence
-from per_drive_layout import ledger_path, state_path
+from per_drive_durability import (EvidenceAborted, Ledger, RecoveryRequired, forget_evidence, gone,
+                                  image_evidence, record_evidence, shared_identity)
+from per_drive_layout import STATE_DIR, ledger_path, state_path
 from per_drive_publication import publish_committed
-from per_drive_ownership import (FolderLock, OwnershipCatalog, OwnershipError, UntouchedError,
-                                 unit_key)
+from per_drive_ownership import (FolderLock, OwnershipCatalog, OwnershipError, RecallNeeded,
+                                 UntouchedError, unit_key)
 from per_drive_policy import LibraryPolicy
 from per_drive_protocol import CONTROL_DEVICE, SCRA_NOT_STANDALONE, SMALL_BLOCK, BlockTooLarge
 from per_drive_media import CAPACITY_DEVICE, MEDIA_EXTENDED, MountMetadata
@@ -88,9 +94,16 @@ class _WriteThrough:
     SNAPSHOT bytes after, so a rewrite of what is not committed rereads at
     most that much; last_tm: (record, offset, digest before it) of the last
     tape mark written, the cut a new file appends from (D32); original: the
-    final tape mark an append over it replaced (put back on a failure)."""
+    final tape mark an append over it replaced (put back on a failure); sure:
+    (offset, digest) up to where a network folder is known to hold the bytes
+    (design 150); owed: (offset, digest) of a candidate's first bytes, which
+    are not known yet although sure is past them, or None; grouped: its
+    flushes wait for a group, so what is past sure has to be read back;
+    flushed: up to where a local folder was asked to have the bytes on its
+    disk (D207)."""
     __slots__ = ('kind', 'path', 'start', 'end', 'digest', 'snapshots', 'last_tm',
-                 'original', 'original_at', 'committed_size', 'written')
+                 'original', 'original_at', 'committed_size', 'written', 'sure', 'owed',
+                 'grouped', 'flushed')
     SNAPSHOT = 8 << 20
 
     def __init__(self, kind, path, start, end, digest, original=b'', committed_size=0):
@@ -102,6 +115,40 @@ class _WriteThrough:
         self.original_at = end - len(original)
         self.committed_size = committed_size
         self.written = 0
+        self.sure = (end, digest.copy())
+        self.owed = None
+        self.grouped = False
+        self.flushed = end
+
+
+class _Sink:
+    """Where a synchronize serializes the blocks it writes: the bytes go to
+    `stream`, hashed and counted, and flushed as they go: a tape of gigabytes
+    would wait for the last flush without a sign that it moves (D207)."""
+    FLUSH_EVERY = 64 << 20
+
+    def __init__(self, stream, digest, wrote=None):
+        self.stream, self.digest, self.wrote = stream, digest, wrote
+        self.size = self.flushed = 0
+
+    def write(self, data):
+        self.stream.write(data)
+        self.digest.update(data)
+        self.size += len(data)
+        progress.tick()
+        if self.wrote is not None:
+            self.wrote(self.size)
+        if self.size - self.flushed >= self.FLUSH_EVERY:
+            self.stream.fsync()
+            self.flushed = self.size
+        return len(data)
+
+
+def group_for(limits, mounted):
+    """Design 150: what each tape may hold unconfirmed with so many mounted
+    (limits: a PerDriveStore, or the class)."""
+    return max(limits.FLUSH_GROUP_MIN,
+               min(limits.FLUSH_GROUP, limits.UNCONFIRMED // max(mounted, 1)))
 
 
 class PerDriveStore:
@@ -115,7 +162,8 @@ class PerDriveStore:
     DIGEST_KEEP = 4096
 
     def __init__(self, directory, policy=None, compression=None, sync_append=False,
-                 write_pipeline=0, indexed=True, write_through=False, lock=True):
+                 write_pipeline=0, indexed=True, write_through=False, lock=True,
+                 network=False):
         if policy is not None and not isinstance(policy, LibraryPolicy):
             raise ValueError('Invalid library policy')
         if compression is not None and not isinstance(compression, Compression):
@@ -136,13 +184,31 @@ class PerDriveStore:
         # S1 (design 62): what a WBAS writes goes to the sync's destination
         # as it arrives (indexed tapes with append only).
         self._write_through = bool(write_through) and self._indexed and self._sync_append
+        # D202 (design 145.2): on network storage the other machine may
+        # restart, or drop a delayed write, between a WBAS and its FSYN: the
+        # size stays right and the FSYN, which opens the file again, would
+        # see no error.  Each WBAS ends with a flush of the file; once the
+        # folder has shown that it can be read past this system's cache
+        # (flush_in_groups, design 150), every FLUSH_GROUP bytes and the
+        # FSYN do, and what they flushed is read back and compared.  A local
+        # disk needs none: this system keeps the pages until the FSYN.
+        self._flush_writes = bool(network)
+        self._read_back = False
+        # D206: MOUNTED, not read at their session's end -> it wrote on them;
+        # how often in a row the folder answered and the volume could not be
+        # read; and the Beat of each one that is being read now.
+        self._unread = {}
+        self._unreadable = {}
+        self._reading = {}
         self.fsyn = {'append': 0, 'candidate': 0, 'write_through_bytes': 0}
         self.directory = Path(directory).resolve(strict=True)
+        self._used_folder = (self.directory / STATE_DIR).is_dir()
         # Design 103 (S3, HA2_DESIGN 1.5): with "ha" no FolderLock (lock
         # False): the lease keeps the other nodes out, the node's
         # server.lock the other servers of this node.
         self._folder_lock = FolderLock(self.directory).acquire() if lock else None
         self.catalog = OwnershipCatalog()
+        self._no_tier = cloudstate.NoTier(self.directory)
         self._mounted = {}
         self._digests = OrderedDict()   # H1: volume -> (sha256, size, digest, cut)
         self.mount_hash = {'kept': 0, 'read': 0}   # H1: write mounts by source
@@ -166,6 +232,15 @@ class PerDriveStore:
     # Design 69: a stand-alone library's scratch catalog (per_drive_standalone),
     # set by the server; None for a library-mode library.
     standalone = None
+
+    # Design 146: the library's cloud tier (what per_drive_cloudstate.NoTier
+    # documents), set by the server; None for a library with no "cloud".
+    cloud = None
+
+    @property
+    def tier(self):
+        """The one to ask: NoTier's answers when there is none."""
+        return self._no_tier if self.cloud is None else self.cloud
 
     @property
     def policy(self):
@@ -222,13 +297,179 @@ class PerDriveStore:
         with self._call():
             self.catalog.begin_retirement(session)
 
+    def require_image(self, volume, ledger=None):
+        """Design 146.9: RecallNeeded when the volume's image is only in the
+        cloud.  A volume that is not the library's is mount()'s to refuse; a
+        state that could not be read now left the volume as it was (D131)."""
+        if self._policy.volumes is not None and volume not in self._policy.volumes:
+            return
+        try:
+            state = cloudstate.in_cloud(self.directory, volume, ledger)
+        except OSError as exc:
+            late = self._untouched(volume, exc)
+            if late is not exc:
+                raise late from exc
+            raise
+        if state is not None:
+            raise RecallNeeded(f'{volume} IS IN THE CLOUD, BUCKET {state["copy"]["bucket"]}')
+
+    def _used(self, volume):
+        """A session of the volume ended clean, and it is free: the tier
+        knows (design 146.5, used_at).  Its failure is not the session's."""
+        if self.cloud is None:
+            return
+        try:
+            self.cloud.used(volume)
+        except fence.Fenced:
+            raise
+        except Exception:
+            logging.exception('ETAPE cloud: the last use of %s could not be noted', volume)
+
+    def _folder_answers(self):
+        """Whether the library is there: its folder, and the server's in it
+        once there has been one (a mount point without its disk is a folder
+        too, an empty one)."""
+        try:
+            os.stat(self.directory / STATE_DIR)
+        except OSError as exc:
+            return gone(exc) and not self._used_folder and self.directory.is_dir()
+        self._used_folder = True
+        return True
+
+    def _untouched(self, volume, exc):
+        """D131: this OSError left volume as it was: the exception to raise,
+        which says so, for a temporary refusal.  Windows says 'not found' of
+        a file server that it cannot reach, and one that has started without
+        its disk says it of every file: that is no missing image."""
+        if isinstance(exc, FileNotFoundError) and not (gone(exc) and self._folder_answers()):
+            exc = OSError(errno.EIO, f'{volume}: ITS FOLDER CANNOT BE READ YET')
+        exc.volume_untouched = True
+        return exc
+
+    def _verify_unread(self, volume, abort=None):
+        """D206: a session of volume ended with its ledger MOUNTED (nothing
+        uncommitted) and its image or its ledger could not be read or
+        written then (a file server that had stopped).  Read it now, as the
+        next start would: the image is the committed one, CLEAN, and the
+        volume is free.  An OSError: it still cannot be done, and the volume
+        stays as it was; also when abort() gives the reading up.  Another
+        image stays retained, for the operator."""
+        if volume not in self.catalog.snapshot():
+            self._forget_unread(volume)         # an order ended it meanwhile
+            return True
+        if not self.catalog.hold_retained(volume):
+            return False                # an order has it, or this check in another thread
+        free = False
+        beat = self._reading[volume] = progress.current() or progress.Beat()
+        try:
+            with progress.watched(beat):
+                ledger = Ledger(self.directory, volume)
+                if ledger.latest is None:
+                    raise OSError(errno.EIO, f'{volume}: ITS LEDGER IS NOT THERE')
+                if ledger.latest['state'] == 'MOUNTED':
+                    if self._unread.get(volume) and shared_identity(self.directory):
+                        # What its session wrote: a file server that restarted may
+                        # have lost its end and kept its size and time (R14).
+                        forget_evidence(self.directory,
+                                        {ledger.latest['image']['name'], volume + '.aws'})
+                    ledger.recover(abort=abort)
+                free = ledger.latest['state'] == 'CLEAN'
+        except EvidenceAborted:
+            return True
+        except RecoveryRequired as exc:
+            logging.error('ETAPE %s stays retained: its image is not the one it had when its '
+                          'folder stopped (%s)', volume, exc)
+        except fence.Fenced:
+            raise
+        except OSError as exc:
+            late = self._untouched(volume, exc)
+            if late is not exc:
+                raise late from exc
+            raise
+        finally:
+            self.catalog.end_retained(volume, free)
+            self._reading.pop(volume, None)
+        self._forget_unread(volume)
+        if free:
+            logging.warning('ETAPE %s is free again: its image was read and is the committed one',
+                            volume)
+            self._used(volume)
+        return True
+
+    def _forget_unread(self, volume):
+        self._unread.pop(volume, None)
+        self._unreadable.pop(volume, None)
+
+    READING_STALLS = 60.0
+    UNREADABLE_AFTER = 3
+
+    def _await_reading(self, volume):
+        """Another thread reads the volume whole now (the monitor: minutes for
+        a tape of gigabytes): this mount waits for it while it goes on, and
+        its request says so (D207)."""
+        seen, since = None, time.monotonic()
+        while True:
+            beat = self._reading.get(volume)
+            if beat is None:
+                return
+            if beat.count != seen:
+                seen, since = beat.count, time.monotonic()
+                progress.tick()
+            elif time.monotonic() - since > self.READING_STALLS:
+                late = OSError(errno.EIO, f'{volume}: ITS FOLDER CANNOT BE READ YET')
+                late.volume_untouched = True
+                raise late
+            time.sleep(0.1)
+
+    def waiting(self):
+        """Whether some volume waits for its folder (verify_unread)."""
+        return bool(self._unread)
+
+    def verify_unread(self, abort=None):
+        """D206: each volume that waits for its folder (RetainedMonitor, every
+        pass).  A folder that does not answer ends the pass; abort() too."""
+        for volume in sorted(self._unread):
+            if abort is not None and abort():
+                return
+            try:
+                with self._call():
+                    self._verify_unread(volume, abort)
+            except fence.Fenced:
+                raise
+            except OSError:
+                if not self._folder_answers():
+                    return
+                self._unreadable[volume] = self._unreadable.get(volume, 0) + 1
+
+    def _claim_volume(self, session, mount, volume, mode):
+        """The catalog's mount; D206: of a volume that waits for its folder,
+        after reading it, or a temporary refusal (an OSError), never the
+        RECOVERY REQUIRED that makes a read recovery give up."""
+        if volume in self._unread and not self._verify_unread(volume):
+            self._await_reading(volume)
+        try:
+            return self.catalog.mount(session, mount, volume, mode)
+        except OwnershipError as exc:
+            if volume in self._unread and 'RECOVERY' in str(exc):
+                late = OSError(errno.EIO, f'{volume}: ITS FOLDER CANNOT BE READ YET')
+                late.volume_untouched = True
+                raise late from exc
+            raise
+
     def mount(self, session, mount, volume, mode='R'):
         with self._call():
             self._policy.require_volume(volume)
-            owner = self.catalog.mount(session, mount, volume, mode)
-            stage = {'mounted': False}      # D131: the MOUNTED record was asked for
+            owner = self._claim_volume(session, mount, volume, mode)
+            half = False                # its MOUNTED record is on the disk, or may be
+
+            def not_loaded(cause):
+                """D206: an image that could not be read now is no bad one."""
+                if isinstance(cause, OSError):
+                    return cause
+                return RecoveryRequired('RECOVERY REQUIRED: AWS load failed')
 
             def initialize():
+                nonlocal half
                 with self._condition:
                     if volume in self._mounted:
                         return
@@ -237,8 +478,10 @@ class PerDriveStore:
                         raise UntouchedError('Mount buffer capacity exhausted')
                     # Reserve buffer capacity before any disk I/O.
                     self._mounted[volume] = None
+                ledger = None
                 try:
                     ledger = Ledger(self.directory, volume)
+                    self.require_image(volume, ledger)
                     evidence = ledger.recover()
                     published = publish_committed(ledger)
                     evidence = published
@@ -252,14 +495,14 @@ class PerDriveStore:
                                 evidence, index=self._read_index(volume, evidence))
                         except aws_index.ImageMismatch:
                             raise RecoveryRequired('RECOVERY REQUIRED: loaded image mismatch')
-                        except aws_index.LoadRefused:
-                            raise RecoveryRequired('RECOVERY REQUIRED: AWS load failed')
+                        except aws_index.LoadRefused as exc:
+                            raise not_loaded(exc.__cause__) from None
                         if walked:
                             self._keep_index(volume, tape, evidence)
                         digest = cut = None
                     else:
                         if not tape.load():
-                            raise RecoveryRequired('RECOVERY REQUIRED: AWS load failed')
+                            raise not_loaded(tape.load_cause) from None
                         # Validate the exact serialized in-memory representation too.
                         digest, cut = self._digest(tape, running=True, cut=True)
                         if digest.hexdigest() != evidence['sha256']:
@@ -272,8 +515,7 @@ class PerDriveStore:
                     tape.mode = mode
                     tape.write_through = None
                     tape.write_first, tape.write_note = None, None
-                    tape.write_marked = tape.write_tried = False
-                    stage['mounted'] = True
+                    tape.write_marked = tape.write_tried = tape.request_failed = False
                     ledger.append('MOUNTED', evidence, owner)
                     try:
                         self._validate_vol1(tape, volume)
@@ -300,18 +542,26 @@ class PerDriveStore:
                         with self._condition:
                             self.mount_hash['kept' if kept is not None else 'read'] += 1
                     self._mounted[volume] = (owner, tape, ledger)
+                    self._used_folder = True
                 except BaseException as exc:
                     # P19D (10-10): a mount that fails keeps no reservation;
                     # the catalog retains the volume, nothing uses the slot.
                     self._release_buffer(volume)
-                    if (isinstance(exc, OSError) and not isinstance(exc, fence.Fenced)
-                            and not stage['mounted']):
+                    if isinstance(exc, OSError) and not isinstance(exc, fence.Fenced):
                         # D131 (#405): the image or the ledger could not be
-                        # read (EMFILE, a file held a moment): the volume is
-                        # as a crash at that point would leave it, which its
-                        # next mount (recover, publish_committed) takes; the
-                        # mount fails, the volume is not retained.
-                        exc.volume_untouched = True
+                        # read (EMFILE, a file held a moment), or the MOUNTED
+                        # record not written: the volume is as a crash at that
+                        # point would leave it, which its next mount (recover,
+                        # publish_committed) takes; the mount fails, the
+                        # volume is not retained.
+                        # One that had no ledger yet needs none: its next
+                        # mount makes it, whatever of it reached the disk.
+                        latest = None if ledger is None else ledger.latest
+                        half = latest is not None and (ledger.failed
+                                                       or latest['state'] == 'MOUNTED')
+                        late = self._untouched(volume, exc)
+                        if late is not exc:
+                            raise late from exc
                     raise
             try:
                 self.catalog.operate(owner, volume, initialize)
@@ -324,8 +574,12 @@ class PerDriveStore:
                 # retained four clean volumes this way).  If the release
                 # itself fails the catalog keeps it retained (conservative).
                 # D131: nor by a read that failed before the MOUNTED record.
+                # One whose record is or may be on the disk is read again
+                # before it is free (D206): its ledger would keep it refused.
+                if half:
+                    self._unread[volume] = False
                 try:
-                    self.catalog.detach(owner, volume, lambda: True)
+                    self.catalog.detach(owner, volume, lambda: True, refused=half)
                 except Exception:
                     pass
                 raise
@@ -335,16 +589,27 @@ class PerDriveStore:
         """32d-1 (11-10): this server refuses volume (RECOVERY REQUIRED):
         the catalog holds it recovery_required, or its ledger is not CLEAN
         (DIRTY, RECOVERY) or cannot be read.  A volume never mounted (no
-        ledger) and one mounted now are not retained."""
+        ledger) and one mounted now are not retained.  An OSError: it is not
+        known now (its folder does not answer, or the volume waits to be read
+        since it did not, D206); a RMM told 'retained' takes a good volume
+        out of its scratch."""
         entry = self.catalog.snapshot().get(volume)
         if entry is not None:
+            if (volume in self._unread
+                    and self._unreadable.get(volume, 0) < self.UNREADABLE_AFTER):
+                raise OSError(errno.EIO, f'{volume}: ITS FOLDER CANNOT BE READ YET')
             return entry['recovery_required']
-        if not ledger_path(self.directory, volume).exists():
-            return False
-        try:
-            latest = Ledger(self.directory, volume).latest
-        except Exception:                 # unreadable: refused at its mount
-            return True
+        for again in (True, False):
+            try:
+                latest = Ledger(self.directory, volume).latest
+                break
+            except OSError as exc:
+                if isinstance(exc, fence.Fenced) or not self._folder_answers():
+                    raise
+                if not again:             # the folder answers: it is this file
+                    return True
+            except Exception:             # damaged: refused at its mount
+                return True
         return latest is not None and latest['state'] != 'CLEAN'
 
     def mounted(self, volume):
@@ -508,18 +773,22 @@ class PerDriveStore:
                 try:
                     return action(tape, ledger)
                 except BaseException as exc:
-                    if not self._request_failure(exc, tape, ledger, before, reads):
+                    if self._request_failure(exc, ledger, before, reads):
+                        tape.request_failed = True
+                    else:
                         self._record_failure(owner, ledger)
                     raise
             return self.catalog.operate(owner, volume, run)
 
     @staticmethod
-    def _request_failure(exc, tape, ledger, before, reads):
+    def _request_failure(exc, ledger, before, reads):
         """D131 (#405, review REV6-1118 P1-2): the failure is the request's,
         not the volume's: an OSError (the image could not be read: EMFILE,
         a file another program holds, EIO of a share) of an action that only
-        reads, or of any action of a read-only mount whose ledger is
-        MOUNTED, with the ledger untouched by it.  The ledger stays as it
+        reads, or of any action while the ledger is MOUNTED (the DIRTY record
+        goes before any byte: nothing is uncommitted; D206: z/OS mounts for
+        writing nearly every tape it only reads), with the ledger untouched
+        by it.  The ledger stays as it
         was (MOUNTED, or DIRTY of a writer: never RECOVERY for it); the
         request fails and its session ends (DriveService), and the end of
         the session (disconnect: retire_clean) or the next start (recover)
@@ -531,9 +800,7 @@ class PerDriveStore:
         if (ledger.failed or before is None or latest is None
                 or (latest['state'], latest['image']) != (before['state'], before['image'])):
             return False        # the ledger moved (a checkpoint's root says the same: kept)
-        if reads:
-            return True
-        return getattr(tape, 'mode', None) == 'R' and before['state'] == 'MOUNTED'
+        return reads or before['state'] == 'MOUNTED'
 
     @staticmethod
     def _record_failure(owner, ledger):
@@ -578,6 +845,7 @@ class PerDriveStore:
         validate_request(base, count, limit)
 
         def window(tape, ledger):
+            self._wt_before_read(volume, tape)
             try:
                 return encode_window(tape.blocks, base, count, limit, zlib, max_block)
             except BlockTooLarge as exc:
@@ -750,6 +1018,7 @@ class PerDriveStore:
                 if wt is None:
                     return
                 tape.write_through = wt
+            self._wt_relies(wt)
             if blocks.persisted < wt.start:
                 # A rewrite under what is not committed (DISP=MOD before
                 # the end, a backspace into the committed records): the
@@ -763,7 +1032,7 @@ class PerDriveStore:
             with fence.open_write(wt.path, 'r+b') as stream:
                 stream.seek(wt.end)
                 wt.end = self._wt_serialize(stream, wt, blocks.index, blocks.tail, wt.end, prev)
-                stream.flush()
+                self._wt_settle(stream, wt)
             blocks.persisted = len(blocks.index)
             blocks.tail = []
             self._wt_forget_reads(blocks)
@@ -771,17 +1040,126 @@ class PerDriveStore:
             self._wt_abandon(volume, tape)
             raise
 
+    # Design 150: what a network folder may hold unconfirmed, of a tape and
+    # of all the mounted ones.  A flush costs the folder the same for 5 KB as
+    # for megabytes (50 ms on the one measured), and every unit waits for its
+    # own.  The driver gives a request up after 60 s without an answer
+    # (ETAPETCP), and the units' groups may end at once: 512 MB written and
+    # read back are 26 s at 40 MB/s.
+    FLUSH_GROUP = 8 << 20
+    FLUSH_GROUP_MIN = 512 << 10
+    UNCONFIRMED = 512 << 20
+    _in_groups = weakref.WeakSet()      # the stores of this process that do
+
+    def flush_in_groups(self):
+        """The folder gives a file's bytes past this system's cache
+        (per_drive_storage.check): what is written there is read back before
+        the ledger has it, and with write-through its flushes may wait for a
+        group."""
+        self._read_back = self._flush_writes
+        self._in_groups.add(self)
+
+    def _flush_group(self):
+        return group_for(self, sum(len(store._mounted) for store in self._in_groups))
+
+    def _wt_settle(self, stream, wt):
+        """The end of each write to an image before its FSYN: on a network
+        folder, to its disk when a group is complete (D202, design 150);
+        else to the system, and every FLUSH_EVERY bytes to the disk: with a
+        disk slower than z/OS, the FSYN of a tape of gigabytes would be one
+        wait of minutes with no sign that it moves (D207)."""
+        if self._flush_writes and (not self._read_back
+                                   or wt.end - wt.sure[0] >= self._flush_group()):
+            stream.fsync()
+            self._wt_make_sure(wt, group=True)
+        elif not self._flush_writes and wt.end - wt.flushed >= _Sink.FLUSH_EVERY:
+            stream.fsync()
+            wt.flushed = wt.end
+        else:
+            stream.flush()
+
+    def _confirm(self, path, at, before, end, digest, last=True, relies=False):
+        """Design 150: after a flush of a network folder, the bytes from
+        `at` to `end` (last: the file's end), read from it and compared with
+        what was written (the running hashes at both).  A file server that
+        restarted, or a delayed write that was dropped, answers the flush
+        with no error and gives other bytes, or another end, here.  Whether
+        it was read; relies: these bytes have only this read to answer for
+        them, so a folder that no longer gives it (another tape has just
+        found out) is a refusal."""
+        if not self._read_back:
+            if relies:
+                raise RecoveryRequired(self.NOT_READ_BACK)
+            return False
+        seen = before.copy()
+        try:
+            for chunk in rawio.read_back(path, at, end + 1 if last else end):
+                seen.update(chunk)
+                progress.tick()
+        except rawio.UnbufferedIOError as exc:
+            # Not at the start, but now: this tape's earlier flushes waited
+            # for a read that cannot be (and those of the others that have a
+            # group open: _wt_relies); from here on each write is flushed.
+            self._read_back = False
+            logging.error('ETAPE %s: its folder is no longer read past the cache: %s',
+                          self.directory, exc)
+            raise RecoveryRequired(self.NOT_READ_BACK) from exc
+        if seen.digest() != digest.digest():
+            raise RecoveryRequired('RECOVERY REQUIRED: THE FILE SERVER DOES NOT HOLD WHAT WAS WRITTEN')
+        return True
+
+    NOT_READ_BACK = 'RECOVERY REQUIRED: WHAT WAS WRITTEN CANNOT BE READ BACK'
+
+    def _wt_relies(self, wt):
+        """The folder is no longer read past the cache (another tape found
+        out): one with a group open, whose flush waited for that read, fails;
+        another goes on, with a flush per write."""
+        if wt.grouped and not self._read_back:
+            if wt.end != wt.sure[0] or wt.owed is not None:
+                raise RecoveryRequired(self.NOT_READ_BACK)
+            wt.grouped = False
+
+    def _wt_make_sure(self, wt, group=False):
+        """What this image's folder has not shown since it was last asked;
+        group: but for what a candidate copied (_wt_candidate)."""
+        self._wt_relies(wt)
+        if wt.owed is not None and not group:
+            self._confirm(wt.path, 0, hashlib.sha256(), *wt.owed, last=False, relies=True)
+            wt.owed = None
+        if self._confirm(wt.path, *wt.sure, wt.end, wt.digest,
+                         relies=wt.grouped and wt.end != wt.sure[0]):
+            wt.sure = (wt.end, wt.digest.copy())
+
+    def _wt_before_read(self, volume, tape):
+        """Design 150: a job that reads what it has just written (after a
+        backspace) is given only what the folder is known to hold: a group's
+        bytes may still be lost, and read as zeros."""
+        wt = getattr(tape, 'write_through', None)
+        if wt is None or not wt.grouped or (wt.end == wt.sure[0] and wt.owed is None):
+            return
+        try:
+            with fence.open_write(wt.path, 'r+b') as stream:
+                stream.fsync()
+            self._wt_make_sure(wt)
+        except BaseException as exc:
+            self._wt_abandon(volume, tape)
+            if isinstance(exc, OSError) and not isinstance(exc, fence.Fenced):
+                # Of the volume, not of this read (_request_failure).
+                raise RecoveryRequired('RECOVERY REQUIRED: WHAT WAS WRITTEN COULD NOT BE FLUSHED: '
+                                       f'{exc.strerror or exc}') from exc
+            raise
+
     def _wt_open(self, volume, tape, ledger):
         """The destination of the first write since the commit, or None
         while the committed image's hash is not ready yet."""
         hasher = getattr(tape, 'committed_hash', None)
-        if isinstance(hasher, aws_index.PrefixHasher):
-            if hasher.alive():
-                return None
-            self._settle_hash(tape)
         blocks = tape.blocks
         at = blocks.persisted                  # the first record written
         committed = ledger.latest['image']
+        if isinstance(hasher, aws_index.PrefixHasher):
+            if hasher.alive():
+                return self._wt_early_candidate(volume, tape, committed, at)
+            self._settle_hash(tape)
         base = tape.persisted_blocks
         path = self.directory / committed['name']
         digest = getattr(tape, 'committed_hash', None)
@@ -791,8 +1169,10 @@ class PerDriveStore:
                       and committed['size'] == tape.persisted_size
                       and not path.is_symlink() and os.stat(path).st_size == committed['size'])
         if appendable and at == base:
-            return _WriteThrough('append', path, base, committed['size'], digest.copy(),
-                                 committed_size=committed['size'])
+            wt = _WriteThrough('append', path, base, committed['size'], digest.copy(),
+                               committed_size=committed['size'])
+            wt.grouped = self._read_back
+            return wt
         if (appendable and base > 0 and at == base - 1 and cut is not None
                 and cut[0] == committed['size'] - aws_format.HEADER_SIZE
                 and blocks.index.kinds[base - 1] == aws_index.KIND_TM):
@@ -810,8 +1190,45 @@ class PerDriveStore:
                     assert wt.original_at == cut[0]
                     # Its first write rewinds to the cut (_wt_rewind).
                     wt.snapshots = [(base - 1, cut[0], cut[1].copy())]
+                    wt.grouped = self._read_back
                     return wt
         return self._wt_candidate(volume, tape, at)
+
+    def _wt_early_candidate(self, volume, tape, committed, at):
+        """While the committed image's hash is being computed: a candidate
+        for a write near its end that cannot be an append (a DISP=MOD goes
+        over the last labels), or None.  Without it the copy waited for the
+        hash, and the synchronize had both to do and the reading back
+        (D207).  The copy's own hash and the few bytes after it say what that
+        one would have: whether the image is still the committed one."""
+        index = tape.blocks.index
+        if (at >= tape.persisted_blocks - 1 or committed['records'] != tape.persisted_blocks
+                or committed['size'] - index.offsets[at] > self.EARLY_REST):
+            return None
+        source, start = self.directory / committed['name'], index.offsets[at]
+        tape.committed_hash.cancel()
+        tape.committed_hash = tape.committed_cut = None
+        wt = self._wt_candidate(volume, tape, at)
+
+        def committed_with(seen, start):
+            with source.open('rb') as stream:
+                stream.seek(start)
+                while start < committed['size']:
+                    chunk = stream.read(min(1 << 20, committed['size'] - start))
+                    if not chunk:
+                        break
+                    seen.update(chunk)
+                    start += len(chunk)
+                    progress.tick()
+            return seen.hexdigest() == committed['sha256']
+        # The copy may have stored some blocks another way, also in as many
+        # bytes (the segments of another program): then the image itself says.
+        if not (wt.end == start and committed_with(wt.digest.copy(), start)
+                or committed_with(hashlib.sha256(), 0)):
+            raise RecoveryRequired('RECOVERY REQUIRED: committed image changed')
+        return wt
+
+    EARLY_REST = 64 << 20
 
     def _wt_candidate(self, volume, tape, upto):
         """A candidate image holding records [0, upto) of the tape, written
@@ -822,10 +1239,17 @@ class PerDriveStore:
         self._wt_forget_reads(blocks)          # what the append wrote is gone
         path = self.directory / f'.{volume}.{uuid.uuid4().hex}.etape-image.aws'
         wt = _WriteThrough('candidate', path, 0, 0, hashlib.sha256())
+        wt.grouped = self._read_back
         index = aws_index.Index()
         with fence.open_write(path, 'xb') as stream:
             wt.end = self._wt_serialize(stream, wt, index, (blocks[k] for k in range(upto)), 0, 0)
-            stream.flush()
+            if self._read_back and wt.end >= self._flush_group():
+                # A tape of gigabytes, copied by one request of z/OS: what it
+                # copied is read back by the synchronize, another request.
+                stream.fsync()
+                wt.sure = wt.owed = (wt.end, wt.digest.copy())
+            else:
+                self._wt_settle(stream, wt)
         blocks.index = index
         blocks.path = path
         blocks.persisted = upto
@@ -843,6 +1267,7 @@ class PerDriveStore:
         buf = bytearray()
         base = offset                      # file offset of buf[0]
         hashed = 0                         # bytes of buf already in the digest
+        flushed = offset
 
         class Sink:
             def write(self, data):
@@ -858,13 +1283,17 @@ class PerDriveStore:
                 hashed = upto
 
         def flush():
-            nonlocal base, hashed
+            nonlocal base, hashed, flushed
             settle(len(buf))
             stream.write(buf)
+            progress.tick()
             wt.written += len(buf)
             base += len(buf)
             buf.clear()
             hashed = 0
+            if base - flushed >= _Sink.FLUSH_EVERY:
+                stream.fsync()             # as _Sink does
+                flushed = base
             _fault_append('batch', wt.written, stream.flush)
 
         for block in blocks:
@@ -906,12 +1335,21 @@ class PerDriveStore:
         image."""
         target = index.offsets[records]
         with fence.open_write(wt.path, 'r+b') as stream:
+            if self._read_back and (target > wt.sure[0] or wt.owed is not None):
+                # Below, the hash is taken again from the file: only from
+                # bytes that the folder is known to hold.
+                stream.fsync()
+                self._wt_make_sure(wt)
             if wt.original and records == wt.start:
                 stream.seek(target)
                 stream.write(wt.original)
                 stream.truncate(wt.committed_size)
             else:
                 stream.truncate(target)
+            if self._flush_writes and not self._read_back:
+                stream.fsync()
+            else:
+                stream.flush()
         snapshot = max((s for s in wt.snapshots if s[0] <= records), key=lambda s: s[0])
         wt.snapshots = [s for s in wt.snapshots if s[0] <= snapshot[0]]
         digest = snapshot[2].copy()
@@ -927,6 +1365,9 @@ class PerDriveStore:
                     left -= len(chunk)
         wt.digest = digest
         wt.end = target
+        wt.flushed = min(wt.flushed, target)
+        if target < wt.sure[0]:
+            wt.sure = (target, digest.copy())
         if wt.last_tm is not None and wt.last_tm[0] >= records:
             wt.last_tm = None
         index.truncate(records)
@@ -971,7 +1412,8 @@ class PerDriveStore:
 
     def _wt_commit(self, owner, volume, tape, ledger):
         """The sync of a write-through: fsync what is written, its evidence
-        from the running hash (nothing reread), the ledger MOUNTED and, for a
+        from the running hash (nothing reread, but on a network folder what
+        it has not shown yet: design 150), the ledger MOUNTED and, for a
         candidate, its publication.  The index is already the image's."""
         wt = tape.write_through
         blocks = tape.blocks
@@ -981,6 +1423,7 @@ class PerDriveStore:
             _fault_append('synced', wt.written)
             if os.stat(wt.path).st_size != wt.end:
                 raise RecoveryRequired('RECOVERY REQUIRED: written image mismatch')
+            self._wt_make_sure(wt)
         except BaseException:
             self._wt_abandon(volume, tape)
             raise
@@ -1007,31 +1450,34 @@ class PerDriveStore:
             self.fsyn[wt.kind] += 1
         return dict(ledger.latest['image'])
 
-    def _write_candidate(self, volume, blocks, compression):
+    def _write_candidate(self, volume, blocks, compression, drop=False):
         """Write blocks to a new candidate image of volume, fsynced, and
         return (path, evidence, digest).  P13 F1 (design 26): the candidate's
         evidence (the SHA-256 of the bytes written, their size and records:
         what image_evidence reads back) is taken in the same pass that
         writes them, not by a second walk over memory and a re-read.
-        P21-4: digest is that running SHA-256, for a later append."""
+        P21-4: digest is that running SHA-256, for a later append.
+        drop: a candidate that fails is removed here (else by the sweep of
+        the volume's next publication)."""
         name = f'.{volume}.{uuid.uuid4().hex}.etape-image.aws'
         path = self.directory / name
         digest = hashlib.sha256()
-        written = [0]
-        with fence.open_write(path, 'xb') as stream:
-            class Tee:
-                def write(self, data):
-                    stream.write(data)
-                    digest.update(data)
-                    written[0] += len(data)
-                    return len(data)
-            cut = self._write_noting_cut(Tee(), blocks, 0, compression,
-                                         lambda: (written[0], digest.copy()))
-            stream.fsync()
-        actual = dict(name=name, sha256=digest.hexdigest(), size=written[0],
-                      records=len(blocks))
-        if os.stat(path).st_size != actual['size']:
-            raise RecoveryRequired('RECOVERY REQUIRED: candidate mismatch')
+        try:
+            with fence.open_write(path, 'xb') as stream:
+                sink = _Sink(stream, digest)
+                cut = self._write_noting_cut(sink, blocks, 0, compression,
+                                             lambda: (sink.size, digest.copy()))
+                stream.fsync()
+            actual = dict(name=name, sha256=digest.hexdigest(), size=sink.size,
+                          records=len(blocks))
+            if os.stat(path).st_size != actual['size']:
+                raise RecoveryRequired('RECOVERY REQUIRED: candidate mismatch')
+            self._confirm(path, 0, hashlib.sha256(), sink.size, digest)
+        except BaseException:
+            if drop:
+                with suppress(OSError):
+                    fence.remove(path)
+            raise
         record_evidence(path, actual)
         return path, actual, digest, cut
 
@@ -1085,26 +1531,22 @@ class PerDriveStore:
                 stream.close()
                 return None
             offset, digest = cut[0], cut[1].copy()
-        written = [0]
+        before = digest.copy()
+        sink = _Sink(stream, digest,
+                     lambda size: _fault_append('partial', size, stream.flush))
         try:
             with stream:
                 stream.seek(offset)
-                class Tee:
-                    def write(self, data):
-                        stream.write(data)
-                        digest.update(data)
-                        written[0] += len(data)
-                        _fault_append('partial', written[0], stream.flush)
-                        return len(data)
-                noted = self._write_noting_cut(Tee(), tape.blocks[start:], previous,
+                noted = self._write_noting_cut(sink, tape.blocks[start:], previous,
                                                self._compression,
-                                               lambda: (offset + written[0], digest.copy()))
+                                               lambda: (offset + sink.size, digest.copy()))
                 stream.fsync()
-            _fault_append('synced', written[0])
+            _fault_append('synced', sink.size)
             actual = dict(name=committed['name'], sha256=digest.hexdigest(),
-                          size=offset + written[0], records=len(tape.blocks))
+                          size=offset + sink.size, records=len(tape.blocks))
             if os.stat(path).st_size != actual['size']:
                 raise RecoveryRequired('RECOVERY REQUIRED: appended image mismatch')
+            self._confirm(path, offset, before, actual['size'], digest)
         except BaseException:
             # The ledger still names the committed image (DIRTY): give the
             # file back its committed bytes and size if it can be done (the
@@ -1184,9 +1626,12 @@ class PerDriveStore:
                     evidence = self._sync(owner, volume, tape, ledger)
                     ledger.append('CLEAN', evidence)
                 except BaseException as exc:
-                    # D131: a read-only mount that could not read its image
-                    # is left MOUNTED (the session's end verifies it).
-                    if not self._request_failure(exc, tape, ledger, before, False):
+                    # D131: a mount with nothing uncommitted that could not
+                    # read its image is left MOUNTED (the session's end
+                    # verifies it).
+                    if self._request_failure(exc, ledger, before, False):
+                        tape.request_failed = True
+                    else:
                         self._record_failure(owner, ledger)
                     raise
                 # 39.6: the index of the final image, with the logical
@@ -1199,6 +1644,7 @@ class PerDriveStore:
                     self._mounted.pop(volume)
                 return True
             self.catalog.detach(owner, volume, persist)
+            self._used(volume)
 
     @staticmethod
     def _same_blocks(left, right):
@@ -1246,6 +1692,8 @@ class PerDriveStore:
             committed = ledger.latest['image']
             if committed['name'] != volume + '.aws':
                 raise ConversionRefused('publication pending (mount it once in the server)')
+            if cloudstate.in_cloud(self.directory, volume, ledger) is not None:
+                raise ConversionRefused(cloudstate.recall_text(volume))
             try:
                 evidence = image_evidence(self.directory, volume, committed['name'])
             except (RecoveryRequired, OSError) as exc:
@@ -1282,13 +1730,14 @@ class PerDriveStore:
             try:
                 owner = self.catalog.mount(session, 1, volume, 'W')
                 try:
-                    path, actual, _, _ = self._write_candidate(volume, blocks, compression)
+                    path, actual, _, _ = self._write_candidate(volume, blocks, compression,
+                                                               drop=True)
                     check = AWSTape(volume, path)
                     if (not check.load() or not self._same_blocks(tape.blocks, check.blocks)
                             or self._digest(check) != actual['sha256']):
                         fence.remove(path)
                         raise ConversionRefused('candidate failed verification')
-                except (ConversionRefused, OSError) as exc:
+                except (ConversionRefused, RecoveryRequired, OSError) as exc:
                     # Nothing committed: the volume is free as it was.
                     self.catalog.detach(owner, volume, lambda: True)
                     if isinstance(exc, ConversionRefused):
@@ -1320,14 +1769,34 @@ class PerDriveStore:
 
     def disconnect(self, session):
         with self._call():
+            ended = []
+
             def retire_clean(owner, volume):
                 mounted = self._mounted.get(volume)
                 if mounted is None:
                     return False
                 _, tape, ledger = mounted
-                if ledger.failed or ledger.latest['state'] != 'MOUNTED':
+                if ledger.failed and ledger.latest['state'] == 'MOUNTED':
+                    # D206: a record could not be written, with nothing
+                    # uncommitted before it: what reached the disk says how
+                    # the volume is (_verify_unread; a DIRTY stays retained).
+                    self._unread[volume] = tape.write_first is not None
+                    self._release_buffer(volume)
+                    return False
+                if ledger.latest['state'] != 'MOUNTED':
                     # Retained (DIRTY or RECOVERY): the catalog keeps it,
                     # the buffer goes (P19D: cut mid-write, slot leaked).
+                    self._release_buffer(volume)
+                    return False
+                if (tape.request_failed and tape.write_first is not None
+                        and shared_identity(self.directory)):
+                    # D206: its folder stopped under a request, and this
+                    # session wrote: the file server may have restarted and
+                    # lost an end that it had (R14).  The image is read whole,
+                    # by the monitor or the next mount: this unit would wait.
+                    self._unread[volume] = True
+                    logging.warning('ETAPE %s left MOUNTED: its folder failed during its session; '
+                                    'it is read before it is free', volume)
                     self._release_buffer(volume)
                     return False
                 try:
@@ -1345,21 +1814,26 @@ class PerDriveStore:
                     self._keep_index(volume, tape, actual)
                     with self._condition:
                         self._mounted.pop(volume)
+                    ended.append(volume)
                     return True
                 except Exception as exc:
                     if (isinstance(exc, OSError) and not isinstance(exc, fence.Fenced)
-                            and not ledger.failed and ledger.latest['state'] == 'MOUNTED'):
-                        # D131 (#405): the image could not be read now; the
-                        # ledger stays MOUNTED (nothing uncommitted), the
-                        # catalog retains the volume in this process, and the
-                        # operator's release or the next start verifies it.
-                        logging.warning('ETAPE %s left MOUNTED: its image could not be read at '
-                                        'the end of its session (%s)', volume, exc)
+                            and ledger.latest['state'] == 'MOUNTED'):
+                        # D131 (#405): the image could not be read now, or its
+                        # CLEAN not written; the ledger stays MOUNTED (nothing
+                        # uncommitted) and the catalog retains the volume in
+                        # this process.  D206: until its next mount or the
+                        # monitor's next pass can (_verify_unread).
+                        self._unread[volume] = tape.write_first is not None
+                        logging.warning('ETAPE %s left MOUNTED: its folder failed at the end '
+                                        'of its session (%s); it is tried again', volume, exc)
                     else:
                         self._record_failure(owner, ledger)
                     self._release_buffer(volume)
                     return False
             self.catalog.disconnect(session, retire_clean)
+            for volume in ended:
+                self._used(volume)
 
     def close(self):
         # Close admission, drain all accepted local calls, then release OS lock.

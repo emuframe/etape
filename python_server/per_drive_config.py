@@ -6,12 +6,15 @@ from pathlib import Path
 import re
 
 from aws_format import MAX_BLOCK, MAX_BLOCK_3590
+from per_drive_cloudconfig import (CloudConfiguration, LibraryCloud, cloud_configuration,
+                                   library_cloud)
 from per_drive_compression import Compression
 from per_drive_diskspace import DiskSpacePolicy, disk_space_policy
 from per_drive_policy import (DRIVE_MEDIA, IBM_CAPACITY, MAX_UNITS, LibraryPolicy,
                               valid_capacity)
 from per_drive_protocol import CONTROL_DEVICE, SYSTEM_NAME, VERSION
 from per_drive_remount import RemountPolicy, remount_policy
+import per_drive_storage
 
 
 @dataclass(frozen=True)
@@ -101,6 +104,12 @@ class LibraryConfiguration:
     # as ISMF's Scratch Threshold of an SMS library): ((medium, count), ...)
     # as configured ("scratch_threshold"); () is the default of each medium.
     scratch_threshold: tuple = ()
+    # Design 145: "local" or "network" as the library's "storage" key says,
+    # None without it (per_drive_storage finds out at the start).
+    storage: str = None
+    # Design 146: the copies of its tapes in the cloud (per_drive_cloudconfig),
+    # None without its "cloud" key.
+    cloud: LibraryCloud = None
 
 
 @dataclass(frozen=True)
@@ -145,6 +154,8 @@ class ServerConfiguration:
     # "service": {"restart": [...]}: the commands that restart this server
     # as it was installed (the installer writes them); the API shows them.
     restart_commands: tuple = ()
+    # Design 146: the S3 compatible store of the copies, None without "cloud".
+    cloud: CloudConfiguration = None
 
     @property
     def primary(self):
@@ -302,7 +313,7 @@ def _ha(value):
 
 GLOBAL_KEYS = {'compression', 'scratch_reclaim', 'rmm_agent', 'sync', 'write_pipeline',
                'indexed_tapes', 'image_scrub', 'ha', 'disk_space', 'logging', 'remount_loop',
-               'service'}
+               'service', 'cloud'}
 MAX_RESTART_COMMANDS = 4
 MAX_RESTART_LENGTH = 300
 
@@ -621,7 +632,7 @@ def _library_systems(name, data, known, standalone):
     return tuple(value)
 
 
-def _library(path, data, shared, known=None):
+def _library(path, data, shared, known=None, cloud=None):
     """One library of the file (design 53a).  Design 69: optional
     "standalone": true for units in no tape library; its devices as any
     library's, its volumes may start empty (the management API registers
@@ -630,9 +641,10 @@ def _library(path, data, shared, known=None):
     RMM settings simply do not apply to it (rmm_agent off, scratch_reclaim
     purges quarantine only: per_drive_server).  Design 91a: "systems",
     the systems it serves (_library_systems), when the file names systems
-    (known)."""
+    (known).  Design 146: "cloud", which needs the server's (cloud)."""
     optional = {'library_id', 'drive_type', 'media', 'capacity_mode', 'standalone', 'max_block',
-                'capacity_bytes', 'capacity', 'disk_space', 'scratch_threshold'}
+                'capacity_bytes', 'capacity', 'disk_space', 'scratch_threshold', 'storage',
+                'cloud'}
     if known is not None:
         # Design 91a: "systems" is a key of a library only when the file
         # names systems; without them a library is exactly as before (the
@@ -657,6 +669,10 @@ def _library(path, data, shared, known=None):
     standalone = data.get('standalone', False)
     if type(standalone) is not bool:
         raise ValueError(f'Library {name}: standalone must be true or false')
+    storage = data.get('storage')
+    if storage is not None and storage not in per_drive_storage.KINDS:
+        raise ValueError(f'Library {name}: storage is "local" or "network"')
+    copies = library_cloud(data.get('cloud'), cloud, f'Library {name}: ')
     systems = _library_systems(name, data, known, standalone)
     policy = _policy(data)
     media = data.get('media', {})
@@ -690,7 +706,8 @@ def _library(path, data, shared, known=None):
                                 library_id=library_id, drive_type=drive_type,
                                 eccst_volumes=lists['ECCST'], ehpct_volumes=lists['EHPCT'],
                                 standalone=standalone, systems=systems,
-                                scratch_threshold=threshold, **shared)
+                                scratch_threshold=threshold, storage=storage, cloud=copies,
+                                **shared)
 
 
 def load_server_configuration(path):
@@ -710,11 +727,12 @@ def load_server_configuration(path):
         raise ValueError('libraries must list at least one library')
     shared = _globals(data)
     ha = _ha(data['ha']) if 'ha' in data else None          # design 103, S3
+    cloud = cloud_configuration(data.get('cloud'), path.parent)
     # Design 91a (91.6): "systems" at the top names the z/OS systems; then
     # every library names its own.  Absent, everything is as before.
     systems = _systems(data['systems']) if 'systems' in data else ()
     known = tuple(system.name for system in systems) if 'systems' in data else None
-    libraries = tuple(_library(path, entry, shared, known) for entry in data['libraries'])
+    libraries = tuple(_library(path, entry, shared, known, cloud) for entry in data['libraries'])
     names, ids, devices, volumes, folders = set(), set(), set(), set(), []
     for lib in libraries:
         if lib.name in names:
@@ -753,7 +771,8 @@ def load_server_configuration(path):
                                logging=(_logging(data['logging'], path, ha)
                                         if 'logging' in data else None),
                                restart_commands=(_service(data['service'])
-                                                 if 'service' in data else ()))
+                                                 if 'service' in data else ()),
+                               cloud=cloud)
 
 
 def systems_session_bound(libraries, systems):

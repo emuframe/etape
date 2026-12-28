@@ -245,8 +245,12 @@ Una unidad nueva necesita tambien su sitio en el IODF (`INSTALL.md`, 2.1).
 Otras paginas: **Unidades** (cada unidad, su sesion y su volumen),
 **Auditoria** (montajes y trabajos, con el rol de auditoria),
 **Cambios** (el diario de administracion), **Configuracion** (la
-configuracion guardada y lo pendiente de reinicio), **Sistemas** (con
-varios z/OS) y **Servidores** (otros servidores ETAPE registrados).
+configuracion guardada y lo pendiente de reinicio), **Nube** (solo en un
+servidor que la usa: como van las copias de cada libreria, lo que esta en
+curso y la cola; con `operador` o `admin-librerias`, parar las copias y
+reanudarlas; y, en el menu de cada volumen, copiarlo, traerlo o quitarlo del disco:
+`ETAPE_ADMIN_GUIDE.md`, 4.3.3), **Sistemas** (con varios z/OS) y
+**Servidores** (otros servidores ETAPE registrados).
 
 ## 6. Mis claves de API
 

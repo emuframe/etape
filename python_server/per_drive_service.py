@@ -18,17 +18,18 @@ from per_drive_protocol import (CAP_PIPE, PIPE_DEPTHS, pipe_depth_bit, CAP_RMM, 
                                 encode_scra, CAP_BIGBLK, SMALL_BLOCK, BlockTooLarge, CAP_SYSTEM,
                                 CAP_EOTWARN, WBAS_PHYSICAL_END,
                                 CAP_STOREID, identity_system, helo_system,
-                                CAP_MNTLBL, CAP_VERIFY, LABEL_SL, mount_label,
-                                unmount_signal)
+                                CAP_MNTLBL, CAP_VERIFY, LABEL_SL, STATUS_RECALLING,
+                                mount_label, unmount_signal)
 from per_drive_compression import PackedBlock
 from per_drive_media import CAPACITY_KIB, LAYOUT as MNTM_LAYOUT
 import aws_format
 import per_drive_audit
+import per_drive_cloudstate as cloudstate
 import per_drive_fence as fence
 import per_drive_lab
 import per_drive_rmmflow
 import per_drive_scratchsync
-from per_drive_ownership import OwnershipError, unit_key, unit_label
+from per_drive_ownership import OwnershipError, RecallNeeded, unit_key, unit_label
 from per_drive_durability import RecoveryRequired
 from per_drive_policy import EligibilityError
 from per_drive_store import StoreUnavailable
@@ -39,6 +40,16 @@ from per_drive_times import utc_stamp
 
 class RequestError(ValueError):
     pass
+
+
+class InTheCloud(RequestError):
+    """Design 146.9: a mount not done, for the volume's image is only in the
+    cloud: the status and the text of its answer.  Never 2 nor 4: 4 would have
+    a good volume held in RMM."""
+
+    def __init__(self, status, text):
+        super().__init__(''.join(c if ' ' <= c <= '~' else '?' for c in str(text))[:256])
+        self.status = status
 
 
 # FD2 (08-10): a compressed WBAS entry the server refuses is kept for
@@ -129,7 +140,7 @@ def _test_refuse_mount(volume):
     raise RecoveryRequired(f'RECOVERY REQUIRED: {reason}')
 
 
-# D112 C1 (#385; docs/reviews/D112_FIX_20261114.md 3.5), test only:
+# D112 C1 (#385), test only:
 # ETAPE_TEST_MNTS_COUNT_PLUS1 names volumes (comma-separated) whose MNTS
 # is answered as always (status 0) but with one block more in the count
 # than the image has.  A read recovery's remount (the STC's TC2RRD, part A)
@@ -445,6 +456,9 @@ class DriveService:
         except UnsupportedRequest as exc:
             status, payload = 6, b'UNSUPPORTED'
             failure = exc
+        except InTheCloud as exc:
+            status, payload = exc.status, str(exc).encode('ascii')
+            failure = exc
         except RequestError as exc:
             status, payload = 5, str(exc).encode('ascii')[:256]
             failure = exc
@@ -504,7 +518,7 @@ class DriveService:
             mode = (chr(frame.payload[6]) if volume != 'INVALID' and
                     frame.payload[6] in b'RW' else 'INVALID')
             cause = 'OK' if failure is None else type(failure).__name__
-            if isinstance(failure, (RecoveryRequired, OwnershipError)):
+            if isinstance(failure, (RecoveryRequired, OwnershipError, InTheCloud)):
                 detail = ''.join(char if char.isprintable() else '?'
                                  for char in str(failure))[:120]
                 cause += ':' + detail
@@ -525,7 +539,9 @@ class DriveService:
             if self.system is not None:
                 text += ' system=%s'            # design 91a: last, the old fields keep
                 args.append(self.system)
-            logging.log(logging.WARNING if status else logging.INFO, text, *args)
+            # A recall on its way is no refusal: z/OS asks every few seconds.
+            logging.log(logging.INFO if status in (0, STATUS_RECALLING) else logging.WARNING,
+                        text, *args)
             # M1: the mount log with the job (ETP2 MOUNT, per_drive_audit).
             # D58 (#273): the one log of every library (the primary's, where
             # the AUDT records arrive), not this library's journal: a unit
@@ -889,6 +905,14 @@ class DriveService:
         if self.system is not None:
             self._require_own_volume(frame, volume)     # design 91a
         _test_refuse_mount(volume)
+        # Design 146.9: before anything counts this as a mount; the store
+        # looks again, under the volume's ownership.
+        require_image = getattr(self.store, 'require_image', None)
+        if require_image is not None:
+            try:
+                require_image(volume)
+            except RecallNeeded as exc:
+                raise self._recall(frame, flags, volume, exc) from exc
         self._refuse_remount_loop(frame, volume)
         catalog = getattr(self.store, 'standalone', None)
         try:
@@ -900,6 +924,8 @@ class DriveService:
                 # device) in a shared library.
                 catalog.admit(volume, self.unit, bool(flags & MNTS_SCRATCH))
             owner = self.store.mount(self.token, frame.mount, volume, mode)
+        except RecallNeeded as exc:
+            raise self._recall(frame, flags, volume, exc) from exc
         except OwnershipError as exc:
             if self.system is not None and 'IN USE' in str(exc):
                 holder = self._note_in_use_elsewhere(frame, volume)
@@ -935,6 +961,24 @@ class DriveService:
                             frame.device, frame.mount, volume, skewed)
         self._log_big_capacity(frame, volume, meta)
         return meta
+
+    def _recall(self, frame, flags, volume, exc):
+        """Design 146.9: the answer to the mount of a volume that is only in
+        the cloud.  A scratch mount changes nothing and brings nothing: z/OS
+        takes another candidate and leaves this one for a while (status 1).
+        Nor does the remount of a read recovery (7 bytes), whose program
+        waits: status 1, never 7.  Any other asks the tier for it: 7 while it
+        comes, 5 and the reason when it will not."""
+        if flags & MNTS_SCRATCH or len(frame.payload) != 33:
+            return InTheCloud(1, exc)
+        try:
+            state, text = self.store.tier.recall(volume)
+        except fence.Fenced:
+            raise
+        except Exception as error:
+            logging.exception('ETAPE cloud: the recall of %s could not be asked for', volume)
+            state, text = cloudstate.REFUSED, f'{exc}: RECALL NOT STARTED ({type(error).__name__})'
+        return InTheCloud(STATUS_RECALLING if state == cloudstate.RECALLING else 5, text)
 
     # -- the remount loop guard (per_drive_remount) ---------------------------
     def _remount_guard(self):
@@ -1392,12 +1436,19 @@ class DriveService:
             local = int(digits[8:10]) < per_drive_scratchsync.UTC_HOUR
             said = f' at {digits} (z/OS local time)' if local else f' at {utc_stamp(rmm_time)}'
         name = volume.decode('ascii')
+
+        def retained():
+            try:
+                return name in test_refused_volumes() or self.store.retains(name)
+            except OSError as exc:
+                # Not known now (D206): a 4 would take a good volume out of
+                # RMM's scratch; the STC sends the notice again.
+                raise RequestError('SCRATCH VOLUME CANNOT BE READ NOW') from exc
         if getattr(self.store.scratch, 'standalone', False):
             # Design 69: a stand-alone library has no RMM; its catalog
             # is its own (the control session's leaves it out too).
             result = 2
-        elif name in self.store.scratch.volumes and (
-                name in test_refused_volumes() or self.store.retains(name)):
+        elif name in self.store.scratch.volumes and retained():
             # 32d-1 (11-10): RMM returns to scratch a volume this server
             # refuses: 4, not marked SCRATCH, so the STC's scratch
             # selector skips it (a library's error category).

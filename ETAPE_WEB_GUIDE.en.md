@@ -246,8 +246,12 @@ unit also needs its place in the IODF (`INSTALL.en.md`, 2.1).
 Other pages: **Units** (each unit, its session and its volume),
 **Audit** (mounts and jobs, with the audit role), **Changes** (the
 administration journal), **Configuration** (the saved configuration and
-what waits for a restart), **Systems** (with several z/OS) and **Servers**
-(other registered ETAPE servers).
+what waits for a restart), **Cloud** (only on a server that uses it: how
+the copies of each library are, what is in progress and the queue; with
+`operador` or `admin-librerias`, stop the copies and start them again; and,
+in the menu of each volume, copy it, bring it back or remove it from the disk:
+`ETAPE_ADMIN_GUIDE.en.md`, 4.3.3), **Systems** (with several z/OS) and
+**Servers** (other registered ETAPE servers).
 
 ## 6. My API keys
 

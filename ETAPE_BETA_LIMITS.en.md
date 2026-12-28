@@ -1,6 +1,6 @@
 # Emuframe Tape Server (ETAPE): known limits of the beta
 
-What ETAPE 0.1.3 does not do yet, what is not measured, and what to know
+What ETAPE 0.1.4 does not do yet, what is not measured, and what to know
 before putting it in front of real work.  Each point says what happens,
 what to do and where the detail is.  ETAPE is not an IBM product: IBM
 neither supports nor endorses it (`ETAPE_ZOS_INTERFACES.en.md`, 4).
@@ -32,8 +32,16 @@ Espanol: `ETAPE_BETA_LIMITS.md`.
 - **The tape server on Windows** watches at most 510 sessions at a time:
   with more units it says so when it starts and one unit too many waits
   for another session to end.  For more, Linux (tested with 512 units).
-- **The images, on a local file system** (NTFS, ext4, xfs).  There is no
-  object storage.
+- **The images, on a local disk** (NTFS, ext4, xfs) **or in a network
+  folder.**  SMB is tested with the tape server on Windows and a file server
+  on another machine; from Linux or a container, NFS and other makers'
+  devices are not.  Adding to a tape of many GB (`DISP=MOD`) in
+  a slow folder can take longer than z/OS waits.  Before using it:
+  administration guide, 4.3.2.
+- **The cloud level (S3)** is tested with the tape server on Windows and a
+  test store of its own, not from Linux or a container, nor with a
+  provider's store: begin with `etape_cloud.py probe` and with copies, without
+  `evict` (guide, 4.3.3).  The archive classes are not accepted.
 - **Container:** the image is built from the repository
   (`docker/Dockerfile`, `INSTALL.en.md` 5.2); there is no published image
   and no deployment for orchestrators.
@@ -51,6 +59,10 @@ Espanol: `ETAPE_BETA_LIMITS.md`.
   the firewall and the address list of each system
   (`ETAPE_ADMIN_GUIDE.en.md`, 4.5.1).  TLS with z/OS AT-TLS is planned for
   after the beta (4.5.2).
+- **ETAPE does not encrypt the copies in the cloud.**  They travel over
+  HTTPS, and in the bucket they are the tape images as they are: turn on the
+  store's own encryption and limit who can read the bucket
+  (`ETAPE_ADMIN_GUIDE.en.md`, 4.3.3).
 - **RACF not documented.**  The authorizations the STC's user needs
   (DFSMSrmm through EDGXCI, the VARY of its units, the command the RMM
   exit issues through MGCRE) have not been measured with a restricted

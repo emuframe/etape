@@ -1,6 +1,6 @@
 # Licencia de la beta de Emuframe Tape Server (ETAPE)
 
-Versión 0.1.3, 27 de diciembre de 2026
+Versión 0.1.4, 28 de diciembre de 2026
 
 Copyright (c) 2026 Emuframe. Todos los derechos reservados.
 

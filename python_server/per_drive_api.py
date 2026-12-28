@@ -52,9 +52,14 @@ v1, read for the web (design 74a):
                                            any library: each volume with its
                                            status, state, media, unit and
                                            whether it is retained; counts
-                                           before the filter, total after
+                                           before the filter, total after.
+                                           "ledgers_age", of a stand-alone
+                                           one: the seconds since its folder
+                                           said which are (null: never)
   GET /api/v1/retained                     every library's retained volumes
-                                           (the published set, P14a)
+                                           (the published set, P14a); the
+                                           ledgers of a folder that does not
+                                           answer, UNREADABLE
   GET /api/v1/audit?limit=&since=&device=&volume=&job=&event=
                                            the audit journal (design 42),
                                            newest first, read from its end
@@ -75,7 +80,10 @@ Creating, changing or deleting a library still waits for the restart (the
 session bound and the thread pool are sized at the start, P25 C4; a change
 of units or capacity would change sessions already open).
   GET /api/v1/config                       the saved configuration, with
-                                           what each library has pending
+                                           what each library has pending;
+                                           "age": the seconds since it was
+                                           loaded (0, now; more, a folder
+                                           does not answer)
 
 Design 76 (76a): users and roles, checked here, never only by the web.
 While etape-state/admin/etape-users.db has no user, the single token above
@@ -235,6 +243,36 @@ For the setup and the operator (before the beta):
   GET /api/v1/users                        also each user's "tool_keys" (its
                                            keys with no end, the tool's)
 
+Design 146.14: the copies of the tapes in the cloud (per_drive_tier, which
+does the work; a server without it answers as one with nothing there).
+Every answer is of what is configured and known: never a credential, nor
+the name of the file that has them.
+  GET  /api/v1/cloud                       the store, the transfers, the
+                                           queue and each library
+  POST /api/v1/cloud/pause, /resume        the copies stopped, or on again
+                                           (200 {"paused"}); what a job waits
+                                           for keeps coming
+  POST /api/v1/libraries/{name}/volumes/{volume}/copy, /recall, /evict
+                                           202 {library, volume, order, place,
+                                           position (null: it began)}; 409 and
+                                           why.  Permission volume.cloud, body
+                                           {} or none
+  GET  /api/v1/status                      also "cloud": {state, paused,
+                                           libraries: {name: state}}, or null
+  GET  /api/v1/libraries[/{name}]          also "cloud": the library's
+                                           settings, or null
+  GET  /api/v1/config                      the same, as saved
+  GET  /api/v1/libraries/{name}/volumes    also each volume's "place" (disk,
+                                           both, cloud or missing) and
+                                           "copied_at"; both null in a library
+                                           with nothing in the cloud.
+                                           "places_age": the seconds since its
+                                           folder said so (0, now; more, it
+                                           does not answer; null, never)
+The "cloud" of the server and of a library is changed only in the
+configuration file (400 for a body that names it): whoever changed the
+endpoint would send the tapes somewhere else.
+
 It reads what the libraries publish (configuration, session catalog,
 scratch state, retained set, audit journal, disk space); it never touches
 the ETP2 path.  A bad request is answered with an error and never stops the
@@ -255,6 +293,7 @@ import stat
 import sys
 import threading
 import time
+from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path, PurePosixPath
 from urllib.parse import parse_qs, unquote, urlsplit
@@ -262,14 +301,17 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from per_drive_audit import _files as audit_files, _parse as audit_parse, volume_or_none
 from per_drive_config import (_read, expand_volumes, load_server_configuration,
                               save_server_configuration)
+import per_drive_cloudconfig as cloudconfig
 import per_drive_durability
 import per_drive_fence as fence
 import per_drive_lab
 from per_drive_durability import EvidenceAborted, RecoveryRequired
 from per_drive_drain import DrainRefused, drain_fields
 from per_drive_layout import ledger_path, state_dir, state_path
+from per_drive_look import Look
 from per_drive_policy import CARTRIDGE, DRIVE_MEDIA, IBM_CAPACITY, LibraryPolicy, describe_devices
 import per_drive_scratchsupply as scratchsupply
+import per_drive_storage
 from per_drive_scrub import LibraryScrub
 from per_drive_loopback import session_bound
 from per_drive_protocol import CONTROL_DEVICE, VERSION as PROTOCOL_VERSION
@@ -284,6 +326,7 @@ from per_drive_rmmflow import RmmAgent
 from per_drive_peers import PeerError, Peers
 from per_drive_users import (AuthError, SECURITY_ROLE, UserStore, check_name, check_password,
                              check_roles, token_principal)
+from per_drive_tier import OrderRefused
 from per_drive_webfiles import NOT_BUILT, WebFiles, WebNotServed
 
 DEFAULT_PORT = 3495
@@ -350,6 +393,12 @@ ROUTES = (
     ('GET', ('retained',), 'read'),
     ('GET', ('config',), 'read'),
     ('GET', ('setup',), 'read'),                    # the installer's zos files
+    ('GET', ('cloud',), 'read'),                    # design 146.14
+    ('POST', ('cloud', 'pause'), 'volume.cloud'),
+    ('POST', ('cloud', 'resume'), 'volume.cloud'),
+    ('POST', ('libraries', '*', 'volumes', '*', 'copy'), 'volume.cloud'),
+    ('POST', ('libraries', '*', 'volumes', '*', 'recall'), 'volume.cloud'),
+    ('POST', ('libraries', '*', 'volumes', '*', 'evict'), 'volume.cloud'),
     ('GET', ('audit',), 'audit.read'),
     ('GET', ('admin-log',), 'adminlog.read'),
     ('POST', ('libraries',), 'library.create'),
@@ -381,8 +430,14 @@ ROUTES = (
     ('POST', ('peers',), 'server.manage'),
     ('DELETE', ('peers', '*'), 'server.manage'),
 )
-# 76.5: never a secret in the admin journal.
-SECRET_KEYS = {'password', 'current', 'new'}
+# 76.5: never a secret in the admin journal.  Design 146: a "cloud" sent
+# here is refused, and recorded without its value: it may hold the store's
+# credentials, as such or inside an endpoint.
+SECRET_KEYS = {'password', 'current', 'new', 'cloud', 'credentials_file', *cloudconfig.FIELDS}
+REDACTED_DEPTH = 8          # no body this API takes nests more than two
+CLOUD_ORDERS = ('copy', 'recall', 'evict')
+CLOUD_IN_FILE = ('The "cloud" of the server and of a library is not changed by this API: it is '
+                 'changed in the server\'s configuration file, and it holds after a restart')
 
 
 def route_permission(method, resource):
@@ -396,14 +451,14 @@ MAX_BODY = 65536
 MAX_VOLUMES = 10000
 CREATE_KEYS = {'name', 'library_id', 'drive_type', 'tape_directory', 'devices',
                'capacity_bytes', 'capacity', 'capacity_mode', 'require_vol1', 'standalone',
-               'max_block', 'scratch_threshold'}
+               'max_block', 'scratch_threshold', 'storage'}
 # Design 95: "capacity" ({"MEDIAn": bytes}, the custom capacities) too; a
 # null capacity_bytes or capacity in a change removes it (IBM's again), and
 # a "capacity" replaces every custom capacity (capacity_bytes too).
 # The low-scratch warning: "scratch_threshold" ({"MEDIAn": count}, a
 # stand-alone library's); null or {} removes it (the defaults again).
 PATCH_KEYS = {'library_id', 'drive_type', 'devices', 'capacity_bytes', 'capacity', 'capacity_mode',
-              'require_vol1', 'max_block', 'scratch_threshold'}
+              'require_vol1', 'max_block', 'scratch_threshold', 'storage'}
 # Design 91a: a library's systems, only on a server that names systems (as
 # its units, they change at the next start); on another, 400 as before.
 SYSTEMS_KEY = 'systems'
@@ -423,6 +478,21 @@ def ibm_capacities(config):
     return {medium: IBM_CAPACITY[(config.drive_type, medium)] for medium in media}
 
 
+def cloud_settings(config):
+    """Design 146.14: a library's "cloud" as configured (copy,
+    copy_after_minutes, behind_hours, evict), or None without it."""
+    cloud = getattr(config, 'cloud', None)
+    return None if cloud is None else dataclasses.asdict(cloud)
+
+
+def no_cloud():
+    """GET /api/v1/cloud of a server with nothing of the cloud (146.14)."""
+    return {'configured': False, 'endpoint': None, 'region': None, 'bucket': None,
+            'prefix': None, 'storage_class': None, 'state': 'off', 'paused': False,
+            'paused_by': None, 'paused_at': None, 'last_error': None, 'transfers': [],
+            'queue': [], 'queue_total': {'copy': 0, 'recall': 0}, 'libraries': {}}
+
+
 def scratch_media_counts(config, store):
     """An SMS library's scratch volumes per medium, as RMM reported them
     (its scratch state); its warning is OAM's, so no threshold nor state.
@@ -433,7 +503,7 @@ def scratch_media_counts(config, store):
     if scratch is not None:
         counts = {medium: 0 for medium in volumes}
         configured = config.policy.volumes or ()
-        for volume, entry in scratch.snapshot().items():
+        for volume, entry in scratch.known().items():
             if (volume in configured and isinstance(entry, dict)
                     and entry.get('status') == 'SCRATCH'):
                 medium = scratchsupply.medium_of(config, volume)
@@ -558,8 +628,17 @@ def _lines_from_the_end(paths, block=65536):
 
 def users_journal_mode(server_config):
     """Design 103 (S3, D5): the users database's journal mode, DELETE with
-    "ha" (a shared store), WAL without (as before)."""
-    return 'DELETE' if getattr(server_config, 'ha', None) is not None else 'WAL'
+    "ha" (a shared store) or (design 145.4) when the primary library, where
+    it lives, is on network storage; WAL without, as before.  WAL needs
+    memory shared by its readers, which no network file system gives."""
+    if getattr(server_config, 'ha', None) is not None:
+        return 'DELETE'
+    for primary in getattr(server_config, 'libraries', ())[:1]:
+        kind = (getattr(primary, 'storage', None)
+                or per_drive_storage.describe(primary.tape_directory).kind)
+        if kind == per_drive_storage.NETWORK:
+            return 'DELETE'
+    return 'WAL'
 
 
 def load_token(directory):
@@ -722,6 +801,11 @@ class AdminJournal:
             self.count += 1
             return entry
 
+    def beside(self, directory):
+        """The journal of another library's folder, for a line that this one
+        cannot take now (per_drive_tierevict)."""
+        return AdminJournal(directory, self.clock)
+
     def entries(self, limit):
         out = []
         for line in _lines_from_the_end(self.files()):
@@ -849,11 +933,17 @@ class RefusalLimiter:
             self.record(summary)
 
 
-def _redacted(body):
-    """76.5: a request's secrets never reach the journal."""
-    if isinstance(body, dict):
-        return {key: ('***' if key in SECRET_KEYS else value) for key, value in body.items()}
-    return body
+def _redacted(body, depth=0):
+    """76.5: a request's secrets never reach the journal, at whatever depth
+    they came (a refused body is recorded too)."""
+    if not isinstance(body, (dict, list)):
+        return body
+    if depth == REDACTED_DEPTH:
+        return '...'
+    if isinstance(body, list):
+        return [_redacted(value, depth + 1) for value in body]
+    return {key: ('***' if key in SECRET_KEYS else _redacted(value, depth + 1))
+            for key, value in body.items()}
 
 
 def _shorten(body):
@@ -904,6 +994,7 @@ class ManagementApi:
         self._started = _digest(self.config_path)
         self._write_lock = threading.RLock()
         self._users_lock = threading.Lock()     # the last security administrator: check and change
+        self._looks, self._looks_lock = {}, threading.Lock()    # _look()
         self._viewing = None                # (library, volume) of the rollback view running
         self._view_lock = threading.Condition()
         self._httpd = _BoundedHTTPServer((host, port), self._handler())
@@ -973,6 +1064,19 @@ class ManagementApi:
             time.sleep(0.05)
 
     # -- views -------------------------------------------------------------
+    def _look(self, key, read, what):
+        """What a view needs of the folder of a library, which may not
+        answer: read(), in a thread (per_drive_look.Look.ask).  what: the
+        words of the log for it."""
+        def say(why):
+            logging.warning('ETAPE API: %s not known now (%s): what is shown of %s is from before',
+                            what[0], why, what[1])
+        with self._looks_lock:
+            look = self._looks.get(key)
+            if look is None:
+                look = self._looks[key] = Look(what[0], read, say)
+        return look.ask()
+
     def _libraries(self):
         return list(zip(self.config.libraries, self.router.stores()))
 
@@ -995,6 +1099,8 @@ class ManagementApi:
                    'drive_type': config.drive_type, 'primary': primary,
                    'standalone': getattr(config, 'standalone', False),
                    'tape_directory': str(config.tape_directory),
+                   # Design 145: local or network, and the file system.
+                   'storage': getattr(store, 'storage', None),
                    'units': describe_devices(config.policy.devices),
                    'unit_count': len(config.policy.devices),
                    'volumes': len(config.policy.volumes or ()),
@@ -1012,7 +1118,8 @@ class ManagementApi:
                    'mounted': len(mounted),
                    # The days a volume returned to scratch stays in quarantine
                    # (None: until removed by hand).
-                   'quarantine_days': config.reclaim.quarantine_days}
+                   'quarantine_days': config.reclaim.quarantine_days,
+                   'cloud': cloud_settings(config)}                 # design 146
         summary.update(self._scratch_supply(config, store))
         disk = getattr(self.router, 'disk_space', None)
         if disk is not None:
@@ -1034,7 +1141,7 @@ class ManagementApi:
         scratch = getattr(store, 'scratch', None)
         if scratch is not None:
             counts = {'SCRATCH': 0, 'PRIVATE': 0}
-            states = scratch.snapshot()
+            states = scratch.known()
             for entry in states.values():
                 status = entry.get('status') if isinstance(entry, dict) else None
                 if status in counts:
@@ -1210,6 +1317,8 @@ class ManagementApi:
         body['listener'] = listener_of(self.etp2)
         body['restart_commands'] = list(getattr(self.config, 'restart_commands', ()) or ())
         body['scratch_supply'] = self._supply_status()
+        tier = self._tier()
+        body['cloud'] = None if tier is None else tier.summary()    # design 146
         return body
 
     def ha_live(self):
@@ -1278,11 +1387,25 @@ class ManagementApi:
     def saved_config(self):
         """74d: the configuration file as it is now, one row per library with
         what differs from the running one (pending: 'new', 'deleted' or the
-        fields), so the web shows what waits for the restart."""
+        fields), so the web shows what waits for the restart.  It loads only
+        with the folder of each library: "age" says how old the rows are."""
+        saved = self._look('configuration', self._saved_config,
+                           ('whether the saved configuration loads is', 'it'))()
+        if saved.seen is None:
+            raise ApiError(503, 'The saved configuration cannot be looked at now: the folder of '
+                                'a library does not answer')
+        refused, rows = saved.seen
+        if refused is not None:
+            raise ApiError(409, f'The configuration file does not load: {refused}')
+        return {'pending_restart': _digest(self.config_path) != self._started,
+                'age': saved.age, 'libraries': rows}
+
+    def _saved_config(self):
+        """(why it does not load, None) or (None, its rows)."""
         try:
             saved = load_server_configuration(self.config_path)
         except (OSError, ValueError) as exc:
-            raise ApiError(409, f'The configuration file does not load: {exc}') from exc
+            return str(exc), None
         running = {lib.name: lib for lib in self.config.libraries}
 
         def row(lib, primary, now):
@@ -1304,10 +1427,19 @@ class ManagementApi:
                     'capacity_ibm': ibm_capacities(lib),
                     'capacity_mode': lib.policy.capacity_mode,
                     'max_block': lib.policy.max_block,
+                    'storage': getattr(lib, 'storage', None),       # as configured
                     'require_vol1': lib.policy.require_vol1,
                     # as configured: {medium: count}, or None (the defaults)
                     'scratch_threshold': (dict(lib.scratch_threshold)
-                                          if getattr(lib, 'scratch_threshold', ()) else None)}
+                                          if getattr(lib, 'scratch_threshold', ()) else None),
+                    'cloud': cloud_settings(lib)}                   # design 146
+
+        def cloud(lib, server):
+            """A library's cloud: its settings and, with them, the server's
+            store, which has no row of its own (a change of a global key is
+            only pending_restart): where its copies go changes too."""
+            settings = getattr(lib, 'cloud', None)
+            return settings and (settings, getattr(server, 'cloud', None))
 
         def fields(lib, now):
             return {'devices': (lib.policy.devices, now.policy.devices),
@@ -1318,6 +1450,7 @@ class ManagementApi:
                     'capacity': (media_capacities(lib), media_capacities(now)),
                     'capacity_mode': (lib.policy.capacity_mode, now.policy.capacity_mode),
                     'max_block': (lib.policy.max_block, now.policy.max_block),
+                    'storage': (getattr(lib, 'storage', None), getattr(now, 'storage', None)),
                     'require_vol1': (lib.policy.require_vol1, now.policy.require_vol1),
                     'library_id': (lib.library_id, now.library_id),
                     'drive_type': (lib.drive_type, now.drive_type),
@@ -1327,6 +1460,7 @@ class ManagementApi:
                                 tuple(getattr(now, 'systems', ()) or ())),
                     'scratch_threshold': (tuple(getattr(lib, 'scratch_threshold', ()) or ()),
                                           tuple(getattr(now, 'scratch_threshold', ()) or ())),
+                    'cloud': (cloud(lib, saved), cloud(now, self.config)),
                     'tape_directory': (Path(lib.tape_directory).resolve(),
                                        Path(now.tape_directory).resolve())}
         rows = []
@@ -1342,8 +1476,7 @@ class ManagementApi:
                 body = row(now, k == 0, now)
                 body['pending'] = ['deleted']
                 rows.append(body)
-        return {'pending_restart': _digest(self.config_path) != self._started,
-                'libraries': rows}
+        return None, rows
 
     def setup_files(self):
         """GET /api/v1/setup: what the installer wrote in the zos folder
@@ -1359,8 +1492,9 @@ class ManagementApi:
             monitor = getattr(store, 'retained_monitor', None)
             if monitor is None:
                 continue
-            with monitor.lock:
-                volumes = {v: dict(e) for v, e in monitor.volumes.items()}
+            # Without its lock, which is held while the file is written: the
+            # set is replaced whole, never changed.
+            volumes = {v: dict(e) for v, e in monitor.volumes.items()}
             for volume, entry in volumes.items():
                 out.setdefault(volume, (config.name, entry))
         return out
@@ -1393,7 +1527,26 @@ class ManagementApi:
         state['rollback'] = per_drive_rollback.offered(folder, volume, state)
         return state
 
+    def _retained_ledgers(self, name):
+        """{volume: its ledger (_ledger_state)} of the retained volumes of a
+        library, with "replacement" in one of RMM's: who replaces it."""
+        config, store = self._served(name)
+        out = {}
+        for volume, (library, _) in self._retained().items():
+            if library != name or config is None:
+                continue
+            ledger = out[volume] = self._ledger_state(config.tape_directory, volume)
+            if not getattr(config, 'standalone', False) and 'digest' in (ledger or {}):
+                try:
+                    word = self._agent(config, store).replacement(volume, ledger)
+                except OSError:
+                    word = None                             # its journals, not read now
+                ledger['replacement'] = word
+        return out
+
     def retained(self):
+        """Their ledgers are read in the folder of each library: those of one
+        that does not answer are UNREADABLE, as one that gives an error."""
         mounted, holders = {}, {}
         for _, store in self._libraries():
             for volume, entry in store.catalog.snapshot().items():
@@ -1401,25 +1554,28 @@ class ManagementApi:
                 if self._systems_named():
                     holder = store.catalog.holder(volume)
                     holders[volume] = holder[0] if holder else None
-        served = {config.name: (config, store) for config, store in self._libraries()}
-        folders = {name: config.tape_directory for name, (config, _) in served.items()}
-        alone = {name: bool(getattr(config, 'standalone', False))
-                 for name, (config, _) in served.items()}
-        rows = [{'volume': volume, 'library': name, 'source': entry.get('source'),
-                 'reason': entry.get('reason'), 'since': entry_utc(entry),
-                 'device': mounted.get(volume), 'standalone': alone.get(name, False),
-                 'ledger': self._ledger_state(folders.get(name), volume)}
-                for volume, (name, entry) in sorted(self._retained().items())]
-        for row in rows:
-            # the reason as a code the web translates ("reason" stays the text)
-            row['reason_code'] = reason_code(row['source'], row['ledger'])
-            if row['standalone'] is False and 'digest' in (row['ledger'] or {}):
-                try:
-                    word = self._agent(*served[row['library']]).replacement(row['volume'],
-                                                                            row['ledger'])
-                except OSError:
-                    word = None                             # its journals, not read now
-                row['ledger']['replacement'] = word
+        alone = {config.name: bool(getattr(config, 'standalone', False))
+                 for config, _ in self._libraries()}
+        found = sorted(self._retained().items())
+        asked = {name: self._look(('retained', name), partial(self._retained_ledgers, name),
+                                  (f'the retained ledgers of library {name} are', 'them'))
+                 for name in dict.fromkeys(name for _, (name, _) in found)}
+        ledgers = {name: answer() for name, answer in asked.items()}
+        rows = []
+        for volume, (name, entry) in found:
+            if not ledgers[name].now:
+                ledger = {'state': 'UNREADABLE',
+                          'error': f'the folder of library {name} does not answer'}
+            elif volume in ledgers[name].seen:
+                ledger = ledgers[name].seen[volume]
+            else:
+                continue                        # released since
+            rows.append({'volume': volume, 'library': name, 'source': entry.get('source'),
+                         'reason': entry.get('reason'), 'since': entry_utc(entry),
+                         'device': mounted.get(volume), 'standalone': alone.get(name, False),
+                         'ledger': ledger,
+                         # as a code the web translates ("reason" stays the text)
+                         'reason_code': reason_code(entry.get('source'), ledger)})
         if self._systems_named():
             for row in rows:
                 row['system'] = holders.get(row['volume'])      # design 91a
@@ -1454,7 +1610,7 @@ class ManagementApi:
         media = self._media(config)
         retained = {v: entry for v, (lib, entry) in self._retained().items() if lib == name}
         if getattr(config, 'standalone', False):
-            body = self.standalone_volumes(name)
+            body = self.standalone_volumes(name, set(retained))
             rows = body['volumes']
             for row in rows:
                 row['media'] = media(row['volume'])
@@ -1471,7 +1627,7 @@ class ManagementApi:
             body['counts'] = counts
         else:
             scratch = getattr(store, 'scratch', None)
-            states = scratch.snapshot() if scratch is not None else {}
+            states = scratch.known() if scratch is not None else {}
             mounted = store.catalog.snapshot()
             rows = []
             for volume in sorted(config.policy.volumes or ()):
@@ -1498,14 +1654,70 @@ class ManagementApi:
             counts = {}
             for row in rows:
                 counts[row['state']] = counts.get(row['state'], 0) + 1
-            body = {'library': name, 'standalone': False, 'counts': counts}
+            body = {'library': name, 'standalone': False, 'counts': counts, 'ledgers_age': None}
         chosen = [row for row in rows if (not state or row['state'] == state)
                   and row['volume'].startswith(prefix)]
         body['total'] = len(chosen)
         body['offset'] = offset
         body['limit'] = limit
         body['volumes'] = chosen[offset:offset + limit] if limit is not None else chosen[offset:]
+        self._add_place(config, body)
         return body
+
+    # -- the cloud (design 146) ------------------------------------------------
+    def _tier(self):
+        """The cloud's tier (per_drive_tier.CloudTier), or None: a server
+        with nothing of the cloud."""
+        return getattr(self.router, 'cloud', None)
+
+    def cloud(self):
+        """GET /api/v1/cloud (design 146.14)."""
+        tier = self._tier()
+        return no_cloud() if tier is None else tier.view()
+
+    def _add_place(self, config, body):
+        """Design 146.14: "place" and "copied_at" of these volumes, both None
+        in a library with nothing of the cloud and for a volume that is not
+        known yet, and "places_age".  All of it is what the tier last saw: no
+        file is read here."""
+        tier, places, age = self._tier(), None, None
+        if tier is not None:
+            places = tier.places(config.name)
+            if places is not None:
+                age = tier.places_age(config.name)
+        for row in body['volumes']:
+            row['place'], row['copied_at'] = (places or {}).get(row['volume'], (None, None))
+        body['places_age'] = age
+
+    def _cloud_order(self, resource, body, operator):
+        """Design 146.14: a volume's copy, recall or eviction (202: the tier
+        does it by itself), or every copy stopped or on again.  409 with the
+        tier's reason when it cannot be."""
+        if body:
+            raise ApiError(400, 'An order of the cloud takes no fields: its body is {}')
+        # An order is only in the tier's memory: no write of its own would
+        # meet the permit of a server that is no longer the holder.
+        fence.check()
+        volume = None
+        if resource[0] == 'libraries':
+            _, name, _, volume, order = resource
+            self._rollback_target(name, volume)             # 404 for what does not exist
+        tier = self._tier()
+        if tier is None or getattr(self.config, 'cloud', None) is None:
+            raise ApiError(409, 'This server has no cloud configured: "cloud", in its '
+                                'configuration file')
+        who = operator or '-'
+        try:
+            if volume is not None:
+                return 202, tier.order(name, volume, order, who)
+            return 200, tier.pause(who) if resource[1] == 'pause' else tier.resume(who)
+        except OrderRefused as exc:
+            raise ApiError(409, str(exc)) from exc
+        except fence.Fenced:
+            raise
+        except (RecoveryRequired, OSError) as exc:
+            raise ApiError(500, f'The order failed ({exc}): GET /api/v1/cloud says what stands'
+                           ) from exc
 
     def audit(self, query):
         """The audit journal (design 42) newest first, read from the end of
@@ -1589,6 +1801,16 @@ class ManagementApi:
                 logging.exception('ETAPE HA: the configuration sha256 not given to the lease')
 
     @staticmethod
+    def _storage_settles(name):
+        """A before_replace of _change: the library's folder is on what its
+        "storage" says, asked as the start asks it.  One that it would refuse
+        would keep the whole server from starting, perhaps weeks later."""
+        def check(config):
+            library = config.library_named(name)
+            per_drive_storage.settle(name, library.tape_directory, library.storage)
+        return check
+
+    @staticmethod
     def _find(data, name):
         for index, entry in enumerate(data['libraries']):
             if entry.get('name') == name:
@@ -1604,10 +1826,10 @@ class ManagementApi:
             raise ApiError(400, f'A library needs name, tape_directory and devices '
                                 f'(and optionally library_id, drive_type, capacity, capacity_bytes, '
                                 f'capacity_mode, require_vol1, scratch_threshold, '
-                                f'standalone, max_block' + (', systems)' if named else ')'))
+                                f'standalone, max_block, storage' + (', systems)' if named else ')'))
         entry = {k: body[k] for k in ('name', 'library_id', 'drive_type', 'tape_directory', 'devices',
                                       'standalone', 'max_block', 'systems', 'capacity_bytes',
-                                      'capacity', 'scratch_threshold') if k in body}
+                                      'capacity', 'scratch_threshold', 'storage') if k in body}
         if named and SYSTEMS_KEY not in body:
             # Design 91a: every library names its systems; a server of one
             # system gives it that one.
@@ -1630,7 +1852,8 @@ class ManagementApi:
         if created:
             fence.make_dir(folder, parents=True)
         try:
-            self._change(lambda data: data['libraries'].append(entry))
+            self._change(lambda data: data['libraries'].append(entry),
+                         self._storage_settles(body['name']))
         except ApiError:
             if created:
                 try:
@@ -1762,10 +1985,13 @@ class ManagementApi:
             if clash:
                 raise ApiError(409, f'Volume {clash[0]} is already configured'
                                     f'{f" (and {len(clash) - 1} more)" if len(clash) > 1 else ""}')
-            busy = [v for v in volumes if standalone.occupied(folder, v)]
+            try:
+                busy = [v for v in volumes if standalone.occupied(folder, v)]
+            except OSError as exc:
+                raise ApiError(503, f'{folder} does not answer, nothing was registered: {exc}') from exc
             if busy:
                 raise ApiError(409, f'Volume {busy[0]} already has an image or a ledger in '
-                                    f'{folder}: never overwritten')
+                                    f'{folder}, or a copy in the cloud: never overwritten')
             created, progress = [], {'saved': False}
 
             def update(data):
@@ -1814,8 +2040,32 @@ class ManagementApi:
                      'last': volumes[-1], 'media': media, 'created': len(created),
                      'scratch': len(volumes), 'restart_required': False}
 
-    def standalone_volumes(self, name):
+    def _ledgers(self, name):
+        """{volume: None, or of a retained one its "dirty" and its "ledger"}
+        of a stand-alone library: every ledger of its folder read."""
         config, store = self._standalone(name)
+        folder, out = config.tape_directory, {}
+        for volume in store.policy.volumes or ():
+            try:
+                kept = bool(store.retains(volume))
+            except Exception:
+                kept = True
+            # dirty: a write cut short, the state the operator's replace names.
+            # ledger: D131 (#405): and any retained state (RECOVERY, a rejected
+            # ledger), as the release and the replacement name it.
+            out[volume] = {'dirty': standalone.dirty_digest(folder, volume),
+                           'ledger': self._ledger_state(folder, volume)} if kept else None
+        return out
+
+    def standalone_volumes(self, name, retained=()):
+        """Which volumes are retained, and by what ledger, is read in the
+        folder; "ledgers_age": the seconds since (null: never, and then it is
+        what the memory has: `retained`).  A volume in the catalog is what the
+        catalog says now."""
+        config, store = self._standalone(name)
+        read = self._look(('ledgers', name), partial(self._ledgers, name),
+                          (f'the ledgers of library {name} are', 'them'))()
+        ledgers = read.seen or {}
         entries, reserved, _ = store.standalone.view()
         mounted = store.catalog.snapshot()
         rows, counts = [], {}
@@ -1840,19 +2090,18 @@ class ManagementApi:
                     row.update(state='RESERVED', device=f'{unit[1]:04X}', system=unit[0])
                 else:
                     row.update(state='RESERVED', device=f'{unit:04X}')
-            try:
-                row['retained'] = bool(store.retains(volume))
-            except Exception:
-                row['retained'] = True
+            if volume in mounted:
+                row['retained'] = mounted[volume]['recovery_required']
+            elif volume in ledgers:
+                row['retained'] = ledgers[volume] is not None
+            else:
+                row['retained'] = volume in retained
             if row['retained']:
-                # A write cut short: the state the operator's replace names.
-                row['dirty'] = standalone.dirty_digest(config.tape_directory, volume)
-                # D131 (#405): and any retained state (RECOVERY, a rejected
-                # ledger), as the release and the replacement name it.
-                row['ledger'] = self._ledger_state(config.tape_directory, volume)
+                row.update(ledgers.get(volume) or {'dirty': None, 'ledger': None})
             counts[row['state']] = counts.get(row['state'], 0) + 1
             rows.append(row)
-        return {'library': name, 'standalone': True, 'counts': counts, 'volumes': rows}
+        return {'library': name, 'standalone': True, 'counts': counts, 'volumes': rows,
+                'ledgers_age': read.age}
 
     def scratch_standalone_volume(self, name, volume):
         """Return a PRIVATE (or UNKNOWN) stand-alone volume to scratch:
@@ -1889,6 +2138,11 @@ class ManagementApi:
                                         'in a second') from exc
                 except RecoveryRequired as exc:
                     raise ApiError(409, f'Volume {volume}: {exc}') from exc
+                except fence.Fenced:
+                    raise
+                except OSError as exc:
+                    raise ApiError(409, standalone.not_returned(config.tape_directory, volume,
+                                                                exc)) from exc
                 try:
                     catalog.returned(volume)
                 except OSError as exc:
@@ -2329,10 +2583,10 @@ class ManagementApi:
             entry.update(body)
             if 'capacity_bytes' in body and body['capacity_bytes'] is None:
                 del entry['capacity_bytes']         # design 95: back to IBM's
-            for key in ('capacity', 'scratch_threshold'):
+            for key in ('capacity', 'scratch_threshold', 'storage'):
                 if key in body and (body[key] is None or body[key] == {}):
                     del entry[key]                  # IBM's capacities, the default thresholds
-        self._change(update)
+        self._change(update, self._storage_settles(name) if 'storage' in body else None)
         return 200, {'library': name, 'restart_required': True}
 
     def delete_library(self, name):
@@ -2396,7 +2650,7 @@ class ManagementApi:
         need = route_permission(method, resource)
         if need is None:
             raise ApiError(405 if method != 'GET' and resource and resource[0] in
-                           ('libraries', 'users', 'peers') else 404, 'Unknown path')
+                           ('libraries', 'users', 'peers', 'cloud') else 404, 'Unknown path')
         if need != SELF and not principal.can(need):
             message = f'Not allowed: the permission {need} is needed'
             if principal.kind != 'token':
@@ -2456,6 +2710,8 @@ class ManagementApi:
             return self.saved_config()                          # 74d
         if resource == ['setup']:
             return self.setup_files()
+        if resource == ['cloud']:
+            return self.cloud()                                 # design 146
         if resource == ['audit']:
             return self.audit(query)
         raise ApiError(404, 'Unknown path')
@@ -2713,11 +2969,18 @@ class ManagementApi:
     def _write(self, method, resource, body, operator=None):
         if resource[:1] == ['ha']:
             return self._ha_write(resource, {} if body is None else body)   # design 103 S5
-        if (method == 'POST' and len(resource) == 5 and resource[4] in ('scratch', 'verify')
+        cloud_order = method == 'POST' and (
+            resource[:1] == ['cloud'] or len(resource) == 5 and resource[4] in CLOUD_ORDERS)
+        if (method == 'POST' and (cloud_order or len(resource) == 5
+                                  and resource[4] in ('scratch', 'verify'))
                 and body in (None, {})):
             body = {}                   # design 69: return to scratch takes no body (100: verify)
         if method in ('POST', 'PATCH') and not isinstance(body, dict):
             raise ApiError(400, 'The body is a JSON object')
+        if isinstance(body, dict) and 'cloud' in body:
+            raise ApiError(400, CLOUD_IN_FILE)              # design 146.2: never written here
+        if cloud_order:
+            return self._cloud_order(resource, body, operator)
         if resource and resource[0] == 'peers':           # 76.12
             try:
                 if method == 'POST' and resource == ['peers']:

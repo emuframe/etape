@@ -27,6 +27,7 @@ from pathlib import Path
 import threading
 import time
 
+import per_drive_cloudstate as cloudstate
 import per_drive_durability as durability
 import per_drive_evidence
 import per_drive_fence as fence
@@ -116,6 +117,8 @@ class LibraryScrub:
         path = self.directory / name
         digest = ledger.digest
         try:
+            if cloudstate.in_cloud(self.directory, volume, ledger) is not None:
+                return 'skipped', 0, 'in the cloud'     # design 146.10: nothing to read here
             before = durability._file_identity(path)
             try:
                 # D103 (#368): a mount that starts meanwhile gets the image
