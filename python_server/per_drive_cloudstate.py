@@ -37,11 +37,13 @@ import logging
 import os
 from pathlib import Path
 import re
+import stat
 import threading
 import time
 
 import per_drive_fence as fence
-from per_drive_durability import (Ledger, RecoveryRequired, _compute_evidence, canonical, gone,
+import per_drive_reading as reading
+from per_drive_durability import (Ledger, RecoveryRequired, _compute_evidence, canonical,
                                   record_evidence, replace_file, sync_directory, validate_volume)
 from per_drive_layout import state_dir, state_path
 from per_drive_times import utc_stamp
@@ -145,7 +147,7 @@ def _bytes(where):
     next one in its place: the tier changes the states while others read."""
     for attempt in range(1, READ_ATTEMPTS + 1):
         try:
-            return where.read_bytes()
+            return reading.read_bytes(where)
         except PermissionError:
             if attempt == READ_ATTEMPTS:
                 raise
@@ -155,7 +157,9 @@ def _bytes(where):
 def read(directory, volume):
     """The state, or None: no file (most volumes: one failed open), or a
     damaged one, which is said once and counts as none.  OSError when it
-    could not be read now: that is not the same as having no copy."""
+    could not be read now: that is not the same as having no copy (D242: nor
+    is the 'not found' of a file server that is not reached, which reading
+    gives as an OSError)."""
     where = path(directory, volume)
     try:
         data = _bytes(where)
@@ -198,12 +202,8 @@ def update(directory, volume, change):
 
 def volumes(directory):
     """The volumes that have a state file, from one listing of etape-state."""
-    try:
-        with os.scandir(state_dir(directory)) as entries:
-            return {match.group(1) for match in map(_NAME.fullmatch, (e.name for e in entries))
-                    if match}
-    except FileNotFoundError:
-        return set()
+    names = (entry.name for entry in reading.entries(state_dir(directory)))
+    return {match.group(1) for match in map(_NAME.fullmatch, names) if match}
 
 
 # -- where a volume is ----------------------------------------------------------------
@@ -221,30 +221,40 @@ def pending_order(directory, volume):
     """An order of the volume cut half way left its file: it is finished, or
     removed if it had not begun (per_drive_cutorder, without looking at
     place); until then the volume is never recalled."""
-    return any(os.path.lexists(Path(directory) / f'.{volume}.{name}') for name in ORDERS)
+    return any(not reading.absent(Path(directory) / f'.{volume}.{name}', link=True)
+               for name in ORDERS)
 
 
 def _absent(image):
     """The image is not there: False too when that could not be known."""
     try:
-        os.lstat(image)
-    except OSError as exc:
-        return gone(exc)
-    return False
+        return reading.absent(image, link=True)
+    except OSError:
+        return False
+
+
+def _hidden(image):
+    """There is something of this name that cannot be looked at (stat() did
+    not see it): not the same as an image that is not there."""
+    try:
+        return not reading.absent(image, link=True)
+    except PermissionError:
+        return True
 
 
 def place(directory, volume, ledger, where=None):
     """DISK, BOTH (and a current copy), CLOUD or MISSING, which is treated as
     it was before there was a cloud.  ledger: its Ledger, or None when it is
     rejected (one of Ledger.scan with damage is); where: the (endpoint,
-    bucket) configured, or None: any."""
+    bucket) configured, or None: any.  OSError when the folder does not say
+    whether the image, or the copy's state, is there."""
     image = Path(directory) / f'{volume}.aws'
     latest = None if ledger is None or ledger.damage is not None else ledger.latest
-    present = image.exists()
+    present = not reading.absent(image)
     if latest is None:
         return DISK if present else MISSING
     if not present and (latest['state'] != 'CLEAN' or latest['image']['name'] != image.name
-                        or not _absent(image)):
+                        or _hidden(image)):
         return MISSING
     current = is_current(read(directory, volume), latest['image'], *(where or (None, None)))
     if present:
@@ -254,8 +264,10 @@ def place(directory, volume, ledger, where=None):
 
 def in_cloud(directory, volume, ledger=None):
     """The state of a volume that is only in the cloud, or None.  The usual
-    volume costs one look at its image.  ledger: when the caller has it."""
-    if (Path(directory) / f'{volume}.aws').exists() or not path(directory, volume).exists():
+    volume costs one look at its image.  ledger: when the caller has it.
+    OSError: as place()'s."""
+    if (not reading.absent(Path(directory) / f'{volume}.aws')
+            or reading.absent(path(directory, volume))):
         return None
     if ledger is None:
         try:
@@ -305,9 +317,6 @@ def retire_copy(directory, volume, folder, now=None):
     the volume was is an old one, tied to the quarantine folder (its name)
     that keeps the rest of it.  The order is done: a failure is said, and the
     copy is not the current one all the same."""
-    if not path(directory, volume).exists():
-        return
-
     def change(state):
         if state is None or state['copy'] is None:
             return None
@@ -318,7 +327,8 @@ def retire_copy(directory, volume, folder, now=None):
                                  quarantine=Path(folder).name))
         return dict(state, copy=None, labels=None)
     try:
-        update(directory, volume, change)
+        if not reading.absent(path(directory, volume)):
+            update(directory, volume, change)
     except fence.Fenced:
         raise
     except (RecoveryRequired, OSError, ValueError) as exc:
@@ -376,7 +386,7 @@ def settle_leftovers(directory):
         volume, kind = _LEFTOVER.fullmatch(name).groups()
         file = directory / name
         try:
-            if file.is_symlink() or not file.is_file():
+            if not stat.S_ISREG(os.lstat(file).st_mode):
                 logging.error('ETAPE %s is not a file: left as it is', name)
                 done[name] = 'kept'
             elif kind == 'recall':

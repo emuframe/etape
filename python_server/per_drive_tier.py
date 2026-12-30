@@ -54,6 +54,7 @@ import time
 
 import per_drive_cloudstate as cloudstate
 import per_drive_fence as fence
+import per_drive_reading as reading
 import per_drive_s3 as s3
 import per_drive_tiercheck as tiercheck
 import per_drive_tierview as tierview
@@ -1088,7 +1089,7 @@ class CloudTier:
         """Who stopped the copies, and when; a file that is not read stops
         them too: they were stopped by somebody."""
         try:
-            data = json.loads(self._pause_path().read_bytes())
+            data = json.loads(reading.read_bytes(self._pause_path()))
             return {name: data[name] if isinstance(data[name], str) else None
                     for name in ('by', 'at')}
         except FileNotFoundError:
@@ -1206,7 +1207,7 @@ class CloudTier:
 
     def _order_recall(self, library, volume, who):
         self._free(library, volume)
-        if (library.directory / f'{volume}.aws').exists():
+        if not reading.absent(library.directory / f'{volume}.aws'):
             raise OrderRefused(f'{volume} IS ON THE DISK ALREADY')
         status, text = self.recalls.ask(library, volume, ORDER)
         if status != RECALLING:

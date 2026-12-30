@@ -492,10 +492,10 @@ def not_returned(directory, volume, exc):
     folder (cutorder.keeping)."""
     kept = getattr(exc, 'kept', None)
     try:
-        began = (cutorder.pending_file(directory, volume, cutorder.RETURN).exists()
+        began = (not absent(cutorder.pending_file(directory, volume, cutorder.RETURN))
                  and (kept is not None or cutorder.began(directory, volume, cutorder.RETURN)))
-    except OSError:
-        began = False
+    except OSError:                             # not known: what was moved is in that folder
+        began = kept is not None
     if began:
         return (f'Volume {volume} not returned yet: {exc}.  It has begun, and what it held is '
                 'kept: order it again, or the next start of the server ends it')

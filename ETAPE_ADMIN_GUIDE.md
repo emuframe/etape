@@ -2,7 +2,7 @@
 
 Para quien instala, configura y opera ETAPE en z/OS.  La instalacion (requisitos de z/OS y del servidor)
 esta en `INSTALL.md`; los mensajes uno a uno, en `ETAPE_MESSAGES.md`.  Esta guia es la de
-ETAPE 0.1.4.
+ETAPE 0.1.6.
 
 English: `ETAPE_ADMIN_GUIDE.en.md`.
 
@@ -84,7 +84,7 @@ Mensajes esperados del ACTIVATE: un `ETAP505I` por rango de libreria (o
 `ETAP525I` si es stand-alone; con `DEVICES=`, `ETAP490I` con los pools),
 `ETAP510I nnn UNIT(S) VARIED ONLINE BY ETAPE`, `ETAP440I` (la direccion del
 servidor, en cada intento), `ETAP014I TCP CONNECTED OK` y, el ultimo,
-`ETAP010I ETAPE 0.1.4 ACTIVATED` (con la version del producto): solo sale
+`ETAP010I ETAPE 0.1.6 ACTIVATED` (con la version del producto): solo sale
 cuando ETAPE sirve sus unidades (nucleo, unidades y servidor).  Tras un IPL,
 el primer ACTIVATE dice ademas una vez `ETAP567I` y `ETAP574I` (los pares
 name/token) y, con un bloque de paso nuevo, `ETAP569I`.  En un sistema que
@@ -141,10 +141,10 @@ ellas.
 
 1. `F ETAPESRV,DEACTIVATE`: espera `ETAP011I`.  Pone OFFLINE sus unidades
    libres (`ETAP512I`).
-2. `P ETAPESRV`: `ETAP099I ETAPE 0.1.4 ENDED`.
+2. `P ETAPESRV`: `ETAP099I ETAPE 0.1.6 ENDED`.
 
 Al arrancar la STC dice el nombre del producto y su version:
-`ETAP000I EMUFRAME TAPE SERVER` y `ETAP001I ETAPE 0.1.4 STARTED` (seccion
+`ETAP000I EMUFRAME TAPE SERVER` y `ETAP001I ETAPE 0.1.6 STARTED` (seccion
 11), y `ETAP005I READY FOR COMMANDS` cuando ya acepta ordenes: desde ahi,
 `F ETAPESRV,ACTIVATE`.  Sus ordenes VARY las da con IEEVARYD, sin consola
 propia.
@@ -164,8 +164,24 @@ Un `P ETAPESRV` con ETAPE activo hace antes el DEACTIVATE (`ETAP008I`).
 **DEACTIVATE se rechaza si una unidad esta asignada a un trabajo**
 (`ETAP515W UNIT dddd ALLOCATED - DEACTIVATE REJECTED` por unidad y
 `ETAP516W`; con `P`, ademas `ETAP240W`); no cambia nada.  Esperar a que acaben los trabajos o
-recuperarlos (seccion 9).  Si la parada se rechaza por otra razon
-(`ETAP240W STOP REJECTED - OWNER RETAINED`), la STC sigue: ver 9.4.
+recuperarlos (seccion 9).
+
+**Y si z/OS no deja fuera de linea una unidad libre**: `ETAP513W UNIT dddd
+NOT OFFLINE RC=... RS=...` y `ETAP749W DEACTIVATE REJECTED - UNIT NOT
+OFFLINE - SEE ETAP513W` (con `P`, ademas `ETAP240W`).  Sin ETAPE, la E/S de
+una unidad en linea iria a un dispositivo que no existe.  ETAPE sigue
+activo y vuelve a poner en linea las que ya habian salido.  Lo normal es un
+`IEF238D` sin contestar (con `RC=0000000C`): hasta la respuesta, la
+asignacion de ese trabajo detiene todo VARY del sistema.  Contestarlo
+(`D R,L` lo ensena) y repetir la orden.  Mientras no se conteste, las
+unidades que ya habian salido pueden quedarse fuera de linea (`ETAP511W`
+dice la primera; `D U,,,dddd,n`, todas).  Contestado, cada una vuelve con
+`F ETAPESRV,RECOVER,UNIT=dddd` (`ETAP752I UNIT dddd BACK ON LINE`), aunque
+las demas tengan trabajos; o todas, con el DEACTIVATE y el ACTIVATE
+siguientes.
+
+Si la parada se rechaza por otra razon (`ETAP240W STOP REJECTED - OWNER
+RETAINED`), la STC sigue: ver 9.4.
 
 **El gancho de STARTIO que se queda.**  Tras la muerte
 de una STC (CANCEL, ABEND) el gancho de ETAPE sigue en el camino de la E/S
@@ -233,7 +249,10 @@ tambien lo sustituye, sin pasar por el vector de IBM.
 
 El miembro que ACTIVATE lee por la DD `ETAPECFG` del procedimiento
 (`HLQ.ETAPE.CONFIG(ETAPECFG)` en el ejemplo; `ETAPECFG.cfg` en el
-repositorio es una muestra comentada).  Registros de 80 bytes.
+repositorio es una muestra comentada).  Registros de 80 bytes:
+`RECFM=FB` (o `F`) y `LRECL=80`.  Con otro formato el ACTIVATE se rechaza
+sin leer el miembro ni cambiar nada: `ETAP751E ETAPECFG IS RECFM=x
+LRECL=nnnnn, NOT RECFM=FB LRECL=80`.
 
 ### 3.1 Formato
 
@@ -329,9 +348,14 @@ antes.  Con ellas:
   se trata como una sesion perdida: la sesion se cierra, `ETAP460I MOUNT
   RETRY AFTER A LOST SESSION`, y el montaje se repite por una sesion
   nueva, que cambia de linea si `SERVERIP` no conecta.  Sin `SERVERIP2`
-  el plazo sigue siendo de 60 s.  Un servidor que tarda mas de 15 s en
-  montar cuesta otro montaje (el servidor retira la sesion vieja al ver
-  el HELO nuevo).
+  el plazo sigue siendo de 60 s.  Si la linea esta bien y es el servidor
+  quien tarda mas de 15 s en montar, no admite la sesion nueva de la
+  unidad hasta que acaba ese montaje: si acaba pronto, el montaje se
+  repite y sigue; si unos 45 s despues de pedirlo todavia no ha acabado,
+  falla (S413) y el trabajo se puede repetir.  Pasa, por ejemplo, la
+  primera vez que se monta una imagen de muchos GB copiada a la carpeta,
+  que el servidor lee entera.  No pasa con una cinta que tiene que leer
+  porque su carpeta fallo: el montaje la espera (4.3.2).
 - El almacen: cada HELO pide la identidad del almacen (`CAP_STOREID`); la
   primera que contesta tras un ACTIVATE queda en el ECT y otra distinta
   se rechaza (`ETAP612E SERVER a.b.c.d:p HAS ANOTHER STORE - REFUSED`),
@@ -407,7 +431,7 @@ de ETAPECFG.  Sin `--host` es 127.0.0.1, donde z/OS no puede conectar.
 | `--api-host` | `127.0.0.1` | Otra direccion solo con TLS y al menos un usuario (seccion 7.4). |
 | `--api-tls-cert`, `--api-tls-key` | - | Certificado y clave PEM: la API por HTTPS (TLS 1.2 o superior). |
 | `--ui-dir` | `web/dist` del repositorio | La web construida, servida en `/ui/`. |
-| `--keepalive` | `30,10,6` | Keepalive TCP de cada sesion (inactividad, intervalo, sondas) u `off`: una sesion muerta se nota en ~90 s. |
+| `--keepalive` | `30,10,6` | Keepalive TCP de cada sesion (inactividad, intervalo, sondas) u `off`: una sesion muerta se nota en ~90 s; en Linux, en lo que diga `--retransmit` (120 s), que cuenta en lugar de las sondas (`tcp(7)`). |
 | `--request-timeout` | 10 s | Plazo de la primera peticion de una sesion. |
 | `--retransmit` | 120 s | Tiempo que TCP reintenta datos sin acuse antes de dar la conexion por perdida, u `off` (el del sistema). |
 | `--frame-timeout` | 180 s | Plazo sin un byte a mitad de una peticion (el "MIH" de la cinta). |
@@ -440,7 +464,13 @@ y la columna de un JSON mal escrito, la clave desconocida con la que se
 parece y la que falta, la carpeta de una libreria que no existe).  Lo
 mismo al arrancar: `ETAPE: SERVER NOT STARTED: motivo` (otra instancia
 tiene la carpeta de una libreria, el puerto esta ocupado, el limite de
-ficheros abiertos no llega para las unidades configuradas).
+ficheros abiertos no llega para las unidades configuradas).  Con codigo 2
+el servicio no se reintenta solo: alguien tiene que mirarlo.  Una carpeta
+que no contesta (un NAS que no esta o que aun arranca) es otra cosa: el
+servidor lo dice en esa misma linea, `tape_directory "carpeta" ... cannot
+be looked at now`, acaba con codigo 1 y el servicio se reintenta, hasta 5
+veces en 10 minutos; si la carpeta tarda mas, se arranca cuando vuelva.  No
+hay que crearla.
 
 Ficheros abiertos: cada sesion es un socket y, montada, su
 imagen.  En Linux el servidor sube el limite blando (`ulimit -n`) al duro
@@ -476,7 +506,7 @@ Nivel superior: `schema_version` 2, `protocol_version` 2, `libraries`
 | `indexed_tapes` | bool | true | Indice de bloques de cada imagen (`.VOLSER.etape-index`, se rehace si se borra). |
 | `disk_space` | `{"warn_percent": 1-100, "critical_percent": 1-100, "interval_seconds": 5-3600}`, cada clave opcional | 85, 95 y 60 | El aviso de espacio en disco de cada libreria (4.3.1): el porcentaje usado del sistema de ficheros de su carpeta que es aviso y el que es critico, y cada cuantos segundos se mira.  Solo avisa. |
 | `logging` | `{"level", "file", "max_bytes", "backups"}`, los valores de `--log-level`, `--log-file`, `--log-max-bytes` y `--log-backups`; `file` relativo al fichero | la salida de error, `INFO` | El log del servidor (4.1); cada opcion de la linea de ordenes gana a la del fichero.  Con `ha`, sin `file`: cada nodo da su `--log-file`, nunca un fichero del almacen compartido. |
-| `service` | `{"restart": ["orden", ...]}`: de 1 a 4 ordenes de 1 a 300 caracteres, sin caracteres de control | ninguna | Las ordenes que reinician el servidor tal como esta instalado.  El servidor nunca las ejecuta: la API las da (`restart_commands` de `GET /api/v1/status`) y la web las ensena en "Como aplicar" del aviso de reinicio pendiente.  El instalador la escribe al instalar el servicio (y la quita si no se pudo instalar): `["systemctl restart etape-server"]` en Linux, y en Windows `-Stop` y despues `-Start` de `install-etape-service.ps1` (en PowerShell como administrador).  En Docker se puede poner a mano: `{"restart": ["docker restart -t 120 etape-server"]}` (120 s para la parada ordenada; sin `-t`, Docker acaba el proceso a los 10 s). |
+| `service` | `{"restart": ["orden", ...]}`: de 1 a 4 ordenes de 1 a 300 caracteres, sin caracteres de control | ninguna | Las ordenes que reinician el servidor tal como esta instalado.  El servidor nunca las ejecuta: la API las da (`restart_commands` de `GET /api/v1/status`) y la web las ensena en "Como aplicar" del aviso de reinicio pendiente.  El instalador la escribe al instalar el servicio (y la quita si no se pudo instalar): `["systemctl restart etape-server"]` en Linux, y en Windows `-Stop` y despues `-Start` de `install-etape-service.ps1` (en PowerShell como administrador).  En Docker se puede poner a mano: `{"restart": ["docker restart -t 120 etape-server"]}` (120 s para la parada ordenada). |
 | `cloud` | objeto | no esta | El almacen S3 de las copias (4.3.3).  Solo se cambia en el fichero. |
 | `remount_loop` | `{"enabled": bool, "limit": 2-100, "unmount_s": 0.1-60, "gap_s": 0.1-60, "cooldown_s": 1-3600}`, cada clave opcional | encendida, 5, 2, 2 y 30 | La guarda del bucle de montajes (6.1): el montaje de un volumen que z/OS rechaza una y otra vez (un cartucho pedido como NL) se rechaza tras `limit` ciclos seguidos de ese volumen en esa unidad, y durante `cooldown_s` segundos a ese mismo trabajo (otro trabajo que pida ese volumen en esa unidad se sirve; si el montaje no trae los campos del trabajo, no se distinguen y se rechaza).  Un ciclo es un montaje descargado antes de `unmount_s` segundos, sin escribir, sin posicionar la cinta, sin leer mas alla de sus dos primeras ventanas y sin ninguna apertura en la auditoria, y pedido otra vez por el mismo trabajo antes de `gap_s` segundos.  Antes de rechazar, el montaje espera hasta 1,5 s una apertura de ese volumen en esa unidad (la auditoria llega con hasta un segundo de retraso): si llega, se sirve.  **Necesita la auditoria** (8): solo rechaza mientras una sesion del sistema de esa unidad tiene la auditoria negociada; sin diario de auditoria (la linea de arranque dice entonces `"refuses": false, "because": "no audit journal"`), o durante 75 s tras un envio de auditoria (AUDT) rechazado o contestado tarde (la STC para su auditoria 60 s, `ETAP483W`), no rechaza: sirve el montaje y lo dice en el log (`remount loop not refused`).  Sin estado en disco: un servidor que arranca cuenta desde cero.  `"enabled": false` la apaga.  Limites en 6.1. |
 
@@ -601,7 +631,8 @@ tarde, como mucho las horas de diferencia con UTC.
 
 Solo en la libreria principal: `.etape-api-token`, `.etape-cloud-paused`
 (mientras las copias a la nube estan paradas: quien las paro y cuando), `audit/` (auditoria),
-`admin/etape-admin-AAAAMM.jsonl` (diario de administracion),
+`admin/etape-admin-AAAAMM.jsonl` (diario de administracion; a su lado, el
+fichero vacio `admin/etape-admin.lock` dice quien esta escribiendo en el),
 `admin/etape-users.db` (usuarios) y `admin/etape-peers.json` (servidores
 registrados).
 
@@ -619,8 +650,9 @@ carpeta de datos entera, no solo las de las librerias.
   `etape-peers.json`), `audit/` y `.etape-api-token`.
 - Fuera de la carpeta: la carpeta entera de cada libreria con su
   `tape_directory` en otro sitio (un NAS); el certificado y la clave de TLS de la API, y la
-  definicion del servicio (la unidad de systemd o las opciones de la
-  tarea de Windows).
+  definicion del servicio (la unidad de systemd, con lo que le anadio
+  `systemctl edit` y la linea de `/etc/fstab` de una carpeta de red, o las
+  opciones de la tarea de Windows).
 
 Como restaurar (las mismas rutas, el dueno y los permisos, y `SCRFULL`
 despues en las librerias de RMM): `INSTALL.md`, seccion 8.
@@ -671,7 +703,8 @@ red (SMB o NFS).  El servidor lo averigua al arrancar; con `"storage":
 "network"` en la libreria, ademas, no arranca si lo que encuentra es un disco
 local, para que un NAS sin montar nunca parezca una libreria vacia.  La web y
 la API no aceptan un valor con el que el servidor no arrancaria: montar antes la
-carpeta.
+carpeta.  Una carpeta que se monta al entrar en ella y no se ha podido montar se
+rechaza con `NOTHING IS MOUNTED ON ...`: mirar si el servidor de ficheros contesta.
 
 En una carpeta de red el servidor hace esto de mas:
 
@@ -691,12 +724,126 @@ En una carpeta de red el servidor hace esto de mas:
 - En Linux no arranca con opciones de montaje que pueden perder datos o
   cerrojos sin avisar, y las nombra: `soft`, `softerr`, `nolock`,
   `nocto` y `local_lock` en NFS; `nobrl`, `nostrictsync` y `cache=loose` en SMB.
+- Una lectura que se corta con la conexion se repite, hasta 30 segundos, y el
+  trabajo no lo nota (en el log, `a read that its folder cut was made again`).  Si
+  la carpeta no vuelve en ese tiempo, la peticion falla y la cinta no se da por
+  danada.
+- Mientras la carpeta no contesta, el servidor no sabe que hay en ella, y no toma
+  ese silencio por una carpeta vacia: un montaje se rechaza de momento y el volumen
+  queda como estaba.  Con copias en la nube, el estado de la libreria pasa a
+  `failing`, y el sitio de cada cinta que se ve es el de antes del corte (4.3.3).
+- En NFS 4, un corte de segundos puede dejar sin candado el fichero que se esta
+  escribiendo.  Lo que se escribia se escribe otra vez y el trabajo no lo nota (en
+  el log, `the file server took its lock back`).
+
+**Un solo servidor por carpeta.**  El candado de la carpeta lo guarda el servidor
+de ficheros, y se pierde si este se reinicia o si la red falta mucho tiempo.  El
+servidor lo mira cada 5 segundos y lo toma otra vez (`the folder lock was lost with
+the connection and is taken again`).  Ademas, cada arranque deja su nombre en
+`etape-state`:
+
+- Un servidor que encuentra ahi el de otra maquina que no acabo bien espera 12
+  segundos antes de escribir nada.
+- Un servidor que ve que otro ha tomado su carpeta no escribe nada mas y acaba con
+  codigo 2: `ANOTHER SERVER HAS TAKEN carpeta`.  Si su carpeta no le contesta, lo
+  ve cuando vuelve a contestar, y antes de escribir nada mas.
+- Lo que ya habia entregado al sistema antes de ese silencio: en NFS 4 el sistema lo
+  descarta; en SMB puede llegar todavia a la carpeta, que ya es del otro.
+
+No arrancar nunca un segundo servidor sobre la misma carpeta, ni para probar: si el
+primero ha perdido el candado en ese momento, el segundo ocupa su sitio.  Para dos
+maquinas que se releven, `"ha"` (4.4).
+
+**Un arranque rechazado con `ANOTHER SERVER HOLDS`** dice de quien es la carpeta.
+Tras un corte de la red, el servidor de ficheros puede guardar un rato el candado de
+la conexion que se corto, aunque su servidor ya no exista: en NFS 4, 90 segundos; en
+SMB, entre 11 y 27 minutos en nuestras pruebas, y puede llegar a 2 horas.  Si aquel servidor acabo en orden,
+el arranque lo sabe y sirve.  Si no, comprobar que ya no corre y arrancar mas tarde,
+o reiniciar el servicio de ficheros del NAS, que lo suelta.
+
+**La base de usuarios** puede estar en esa carpeta.  En SMB desde Linux el servidor
+guarda a su lado un fichero pequeno, `etape-users.db.lock`, que no hay que borrar.
+Usar `etape_users.py` en la maquina del servidor.
+
+**En Linux, el montaje.**  Es una linea de `/etc/fstab`: la primera de estas es
+para SMB (paquete `cifs-utils`) y la segunda, para NFS (`nfs-common` o
+`nfs-utils`).
+
+```
+//nas.example/tapes     /mnt/tapes  cifs  vers=3.1.1,hard,uid=etape,gid=etape,file_mode=0600,dir_mode=0700,credentials=/etc/etape-nas.cred,_netdev,nofail  0  0
+nas.example:/vol/tapes  /mnt/tapes  nfs   nfsvers=4.2,hard,_netdev,nofail  0  0
+```
+
+- `hard`: un trabajo espera a la carpeta lo que haga falta.  Sin el, SMB da un
+  error al cabo de un rato.
+- `uid`, `gid`, `file_mode` y `dir_mode`, en SMB: los ficheros son del usuario del
+  servidor, y solo el los puede leer.  Ahi los permisos los decide el montaje, no
+  el servidor: sin estas opciones, otros usuarios de la maquina pueden leer el
+  token de la API y la base de usuarios, y el servidor lo avisa una vez en cada
+  arranque (`can be read by others than its owner`).  En NFS el NAS dice de quien
+  son: alli la carpeta tiene que ser de los numeros que da `id etape`.
+- En NFS, root no suele tener derechos en la carpeta (`root_squash`, que es lo normal
+  y se puede dejar): mirar en ella y ejecutar las herramientas con `sudo -u etape`.
+  Si no, dicen `cannot be opened by this user: run this as the account of the server`.
+- En NFS, si esta maquina llega al NAS a traves de otra (NAT, como una maquina virtual
+  o un contenedor), la exportacion necesita ademas `insecure`: sin ella el montaje se
+  rechaza.
+- `/etc/etape-nas.cred`: `username=` y `password=`, cada uno en su linea (y
+  `domain=`, si lo hay).  Es de root, con modo 0600.
+- `_netdev` y `nofail`: la carpeta se monta despues de la red, y la maquina
+  arranca aunque el NAS no conteste.
+- No poner `x-systemd.automount`: no esta probado con ETAPE, y las lineas de abajo,
+  que esperan al NAS, necesitan un montaje normal.
+- El nucleo, en SMB: 6.17 o posterior, o el de una distribucion que lleve el
+  arreglo de septiembre de 2025 para renombrar un fichero sobre otro (`smb:
+  client: fix data loss due to broken rename(2)`).  Sin el, un fichero que se
+  sustituye mientras algo lo lee se puede perder, y asi sustituye el servidor sus
+  ficheros de estado.  En diciembre de 2026 las ramas 6.6 y 6.12 no lo tenian.
+  `uname -r` da la version; la lista de cambios del paquete del nucleo dice lo que
+  lleva.
+
+Despues, `sudo systemctl daemon-reload` y `sudo mount /mnt/tapes`.  Cada libreria
+tiene dentro su carpeta (`sudo -u etape mkdir /mnt/tapes/LIB3490`) y, en la
+configuracion, `"tape_directory": "/mnt/tapes/LIB3490"` y `"storage": "network"`.
+
+**En Linux, el servicio espera a la carpeta.**  El NAS puede volver mas tarde que
+esta maquina (tras un corte de corriente, por ejemplo), y un montaje que falla no
+se repite solo.  Ejecutar `sudo systemctl edit etape-server` y escribir estas
+lineas.  `mnt-tapes.mount` es el montaje de `/mnt/tapes`; para otra carpeta, el
+nombre lo da `systemd-escape -p --suffix=mount CARPETA`.  Si la carpeta tiene un
+guion, ese nombre lleva `\x2d`: escribirlo igual en `After=`.
+
+```
+[Unit]
+After=mnt-tapes.mount
+
+[Service]
+ExecStartPre=+/bin/sh -c 'until systemctl start /mnt/tapes; do sleep 15; done'
+TimeoutStartSec=infinity
+ReadWritePaths=/mnt/tapes
+```
+
+- Antes de cada arranque del servidor se monta la carpeta.  Si falla, se intenta
+  otra vez cada 15 segundos, el tiempo que haga falta, y despues el servidor
+  arranca solo.
+- Mientras tanto no se sirve ninguna libreria.  `systemctl status etape-server`
+  dice `activating (start-pre)`, y `journalctl -u 'mnt-tapes.mount'`, por que.
+  `systemctl stop etape-server` acaba la espera.  Para servir las demas sin el NAS,
+  quitar su libreria de la configuracion, y estas lineas del servicio.
+- Al apagar la maquina, el servidor para antes de que se desmonte la carpeta.
+- No poner esta carpeta en `RequiresMountsFor=` de la unidad, que es para los
+  discos de esta maquina: sin el NAS el servicio no arrancaria, y nada lo volveria
+  a intentar.  Si toda la carpeta de datos esta en la carpeta de red, quitarla de
+  esa linea con `sudo systemctl edit --full etape-server`.
+
+En un contenedor: `INSTALL.md`, 5.2.
 
 **Antes de usarla**, con la carpeta vacia o con cintas (la primera solo toca una
 carpeta propia, que borra al acabar; las otras dos dejan
 `etape-storage-crash.dat` en la carpeta: borrarlo, y tambien el diario, al
 terminar y antes de repetirlas.  `diario.txt` va en un disco de esta maquina,
-nunca en la carpeta que se prueba):
+nunca en la carpeta que se prueba; se hace primero, y si no se puede, no queda nada
+en la carpeta):
 
 ```
 python tools/etape_storage.py CARPETA
@@ -708,7 +855,9 @@ La primera dice si sirve, a que velocidad escribe y cuanto tarda cada
 escritura.  Las otras dos comprueban que el servidor de ficheros no confirma
 datos que no ha guardado: con la segunda en marcha se reinicia el servidor de
 ficheros, y la tercera busca lo que falte.  Si falta algo, no usarla para
-cintas.  En el servidor de ficheros: un recurso SMB tiene que cumplir cada orden
+cintas.  La segunda acaba sola al llegar a `--max-mb` (10240 MB): si lo dice y aun no
+se habia reiniciado el servidor de ficheros, no se ha probado nada; borrar los dos
+ficheros y repetir con mas.  En el servidor de ficheros: un recurso SMB tiene que cumplir cada orden
 de escribir en el disco (la opcion suele llamarse `strict sync`), y una
 exportacion NFS tiene que ser `sync`, nunca `async`.  Un corte de corriente del
 servidor de ficheros no se puede probar desde aqui: hace falta que su cache lo
@@ -720,13 +869,22 @@ librerias siguen:
 - Si vuelve antes de un minuto, los trabajos siguen y no notan mas que la espera.
 - Un trabajo que **escribe** acaba pasado ese minuto con un error de E/S, y su
   volumen queda retenido (6.5): lo que habia desde la ultima sincronizacion no
-  se puede dar por bueno.  Un corte de la conexion con el servidor de ficheros
-  lo acaba antes.
+  se puede dar por bueno.  En SMB, un corte de la conexion con el servidor de
+  ficheros lo acaba antes; en NFS el trabajo sigue si la conexion vuelve.
 - Un trabajo que **lee** espera lo que haga falta (`ETAP310W`, 9.2) y sigue solo
-  cuando la carpeta vuelve (`ETAP311I`).
+  cuando la carpeta vuelve (`ETAP311I`): probado con una carpeta que falto siete
+  minutos.
 - Un trabajo que **pide una cinta** espera entre medio minuto y minuto y medio:
   si la carpeta vuelve antes, sigue; si no, acaba con S413 (`ETAP460I`,
   `ETAP052E`) y se puede repetir cuando conteste.  La unidad queda libre.
+- Una cinta que estaba montada cuando su carpeta fallo se lee entera antes de
+  volver a montarla (minutos, si es de muchos GB).  El servidor lo hace solo; un
+  trabajo que la pide mientras tanto espera lo que haga falta, y la consola lo
+  dice con `ETAP633I` y `ETAP634I`, los mismos mensajes de una cinta que viene de
+  la nube.  Se puede cancelar igual que alli (4.3.3).
+- Si lo que pide es una cinta **scratch** de una libreria stand-alone, el montaje
+  espera unos 30 segundos y falla (`ETAP524W`, `ETAP213E`).  Los montajes scratch
+  de las demas librerias siguen.
 
 Un trabajo que anade a una cinta (`DISP=MOD`) hace que el servidor copie antes lo
 que ya tenia: con una carpeta lenta y una cinta de varios GB tarda minutos.  z/OS
@@ -736,10 +894,34 @@ dice `goes on`).  Para cintas mayores, mejor un fichero nuevo que ampliar el
 ultimo.
 
 La parada del servidor espera 60 s a las unidades y 45 s a
-lo que sus servicios guardan al cerrar; si la carpeta sigue sin contestar, acaba
-con codigo 1 y nombra lo que quedo; el siguiente arranque comprueba sus
-volumenes.  Las librerias se abren una tras
-otra: una carpeta que no contesta al arrancar las retrasa a todas.
+lo que sus servicios guardan al cerrar; si la carpeta sigue sin contestar, suelta
+las librerias de las demas carpetas, acaba con codigo 1 y nombra lo que quedo; el
+siguiente arranque comprueba sus volumenes.  Las librerias se abren una tras
+otra: una carpeta que no contesta al arrancar las retrasa a todas, y el arranque
+sigue solo cuando contesta.
+
+**En Linux, con una cinta que se esta escribiendo, la parada no acaba sola.**  Lo
+que falta por escribir espera dentro del sistema a que la carpeta conteste, y
+nada acaba un proceso que espera ahi, ni `SIGKILL`.  Con una carpeta SMB que
+falto siete minutos, `systemctl stop` tardo 397 s: volvio dos segundos despues que
+la carpeta.  Con cintas que solo se leian tardo 102 s, con la carpeta todavia sin
+contestar.  Hasta que el proceso acaba, esa carpeta sigue bloqueada, y otro
+servidor que la quiera se rechaza con `ANOTHER SERVER HOLDS`.  Las librerias de las
+demas carpetas quedan libres a los dos minutos, como mucho; el log dice cuales
+(`LET GO: ... STILL HELD: ...`), y las puede servir otro servidor cuya configuracion
+no tenga las bloqueadas.  Con menos librerias o unidades cambia tambien la
+configuracion de z/OS (4.2).  Que hacer:
+
+1. Recuperar el servidor de ficheros.  El proceso acaba en el momento.
+2. `systemctl start etape-server`.  El servicio puede estar en `failed` con el
+   resultado `timeout`: es la parada larga, y el arranque lo quita.  Los volumenes
+   que se estaban escribiendo se comprueban y, si falta algo, quedan retenidos
+   (6.5).
+
+`umount -f` no sirve, ni en SMB ni en NFS (probado en los dos): el proceso sigue
+igual.  Si el servidor de ficheros no va a volver, solo un reinicio de la maquina acaba el proceso.  Antes, quitar
+esa libreria de la configuracion, y del servicio las lineas que esperan a su
+carpeta: asi se sirven las demas.
 
 Dejar la carpeta fuera del antivirus y del indexador.  Con el servidor como
 servicio de Windows, la cuenta del servicio necesita permiso en el recurso
@@ -763,7 +945,10 @@ permiso ninguna se da por buena.  Clases admitidas: `STANDARD`,
 archivo, con horas de espera, no.  No poner en el bucket reglas que borren o
 archiven objetos de ETAPE.  Una si conviene: la que aborta las subidas por
 partes sin terminar a los 7 dias; una copia cortada puede dejar partes que no
-se ven en las listas y se pagan.
+se ven en las listas y se pagan.  Y en un bucket que guarda versiones (en algunos
+proveedores, todos), otra: la que quita, pasados los dias que se quieran, las
+versiones que **no** son la ultima de su objeto.  Sin ella, lo que borra `prune` solo
+queda marcado y se sigue pagando.  `probe` dice si el bucket guarda versiones.
 
 **2. La configuracion.**  En el nivel superior del fichero:
 
@@ -786,11 +971,11 @@ y en cada libreria que copie:
 | `prefix` | texto acabado en `/` | `etape/` | Lo que va delante de cada objeto. |
 | `addressing` | `path` o `virtual` | `path` | Si el bucket va en la ruta o en el nombre de la maquina. |
 | `credentials_file` | fichero JSON | las variables `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` y `AWS_SESSION_TOKEN` | `access_key_id` y `secret_access_key`, y si hacen falta `session_token`, `proxy_user` y `proxy_password`.  Con permiso de lectura solo para la cuenta del servidor.  Se vuelve a leer cuando cambia, sin reiniciar. |
-| `ca_file` | fichero PEM | los del sistema | Las autoridades de un almacen propio; con ella, solo se aceptan esas. |
+| `ca_file` | fichero PEM | los del sistema | Las autoridades de un almacen propio; con ella, solo se aceptan esas.  Una que firma el certificado del almacen necesita `keyUsage` (abajo).  Se vuelve a leer cuando cambia, sin reiniciar: poner la nueva junto a la de antes, en el mismo fichero, antes de cambiar el certificado del almacen. |
 | `proxy` | `http://maquina:puerto` | ninguno | El proxy de salida. |
 | `storage_class` | las de arriba | `STANDARD` | La clase de las imagenes. |
 | `checksum` | `sha256` o `none` | `sha256` | `none` para un almacen que no guarda sumas; lo dice `probe`. |
-| `mb_per_second` | 0 o mas | 0, sin limite | Lo que pueden ocupar las copias entre todas.  Traer una cinta no se limita. |
+| `mb_per_second` | 0 o mas | 0, sin limite | Lo que pueden ocupar las copias entre todas.  Traer una cinta no se limita.  Con las cintas en un NAS conviene un limite: las copias las leen por la misma red que usan los trabajos. |
 | `transfers` | 1 a 16 | 2 | Copias a la vez. |
 
 | Clave de `cloud` en una libreria | Valores | Por defecto | Que hace |
@@ -799,6 +984,23 @@ y en cada libreria que copie:
 | `copy_after_minutes` | 0 a 43200 | 60 | Lo que espera desde el ultimo uso de la cinta. |
 | `behind_hours` | horas, hasta 8760 y mas que `copy_after_minutes` | 24 | El aviso `behind`: una cinta cerrada lleva mas de eso sin copia. |
 | `evict` | `{"start_percent", "stop_percent", "min_age_hours"}` | no esta | Con ella, cuando el disco pasa de `start_percent` (80) quita las cintas copiadas menos usadas hasta `stop_percent` (70), nunca una usada en las ultimas `min_age_hours` (24; como minimo 0.25).  Sin ella, ninguna cinta sale del disco sola. |
+
+**Una autoridad propia** que firma el certificado del almacen necesita la extension
+`keyUsage`, que `openssl` no pone por su cuenta.  Un almacen con un certificado
+firmado por el mismo no la necesita: ese certificado es la `ca_file`.  Sin ella, Python 3.12 acepta la autoridad, pero
+Python 3.13 y los posteriores, tambien el del contenedor, la rechazan (`CA cert
+does not include key usage extension`), y no se copia nada.  Estas ordenes hacen
+una autoridad y el certificado del almacen, y las aceptan todas las versiones:
+
+```
+openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -subj "/CN=Autoridad de cintas" -addext "keyUsage=critical,keyCertSign,cRLSign" -keyout ca.key -out ca.pem
+printf "subjectAltName=DNS:store.example\nauthorityKeyIdentifier=keyid\n" > store.ext
+openssl req -newkey rsa:2048 -nodes -subj "/CN=store.example" -keyout store.key -out store.csr
+openssl x509 -req -in store.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 825 -extfile store.ext -out store.pem
+```
+
+`ca.pem` es la `ca_file`; `store.pem` y `store.key` van en el almacen.  Para una
+direccion en vez de un nombre, `subjectAltName=IP:192.0.2.20`.
 
 **3. Probarlo** antes de arrancar, con el fichero ya puesto:
 
@@ -866,7 +1068,8 @@ esperando y se completa cuando vuelve; `ETAP634I` no lo distingue: si la espera 
 alarga, mirar el servidor.  Con `SERVERIP2`, una parada asi suele pasar las
 conexiones a la segunda direccion (`ETAP611W`).  Si no se puede traer (falta el
 objeto, no hay sitio en el disco o la nube no contesta en 30 minutos), el montaje
-se rechaza con la razon (`ETAP593W`) y el volumen no cambia.
+se rechaza con la razon (`ETAP593W`) y el volumen no cambia.  Hay sitio si, con la
+cinta dentro, el disco queda por debajo de `critical_percent` o con 20 GiB libres.
 
 Un paso que pide la cinta y no la abre (`IEFBR14`) no espera tanto: z/OS se rinde
 a los 90 segundos en una 3480, a los 3 minutos en una 3490E y a los 6 en una 3590
@@ -897,6 +1100,15 @@ mientras dure `recall-all` se niega.  Con nube o sin ella, lo mismo hacen los
 ledgers de la lista de una libreria stand-alone (`ledgers_age`) y la configuracion
 guardada (`GET /api/v1/config`, `age`); en `GET /api/v1/retained` los volumenes de
 esa libreria salen como `LEDGER_UNREADABLE` hasta que conteste.
+
+**Si es la carpeta de la primera libreria**, que guarda tambien los usuarios, el
+diario de administracion y la auditoria, las cintas de las otras librerias siguen,
+y tambien `/health` y `/ready`, pero no la administracion.  Con usuarios, cualquier
+otra peticion recibe 503 en unos segundos, el inicio de sesion tambien: nadie entra
+sin que se le compruebe.  Sin ellos, las consultas siguen con el token, y los
+cambios, `/admin-log` y `/audit` reciben 503.  No hay que reiniciar nada: todo
+sigue solo cuando la carpeta contesta.  Para no perder la administracion cuando
+falla el servidor de ficheros, poner la primera libreria en un disco local.
 
 **Copias viejas.**  El servidor no borra nunca un objeto.  Cuando una cinta se
 escribe otra vez, su copia anterior queda en el bucket hasta que un operador la
@@ -942,8 +1154,14 @@ python tools/etape_cloud.py --config FICHERO rebuild LIBRERIA --into CARPETA    
 python tools/etape_cloud.py --config FICHERO rebuild LIBRERIA --into CARPETA --yes    las usa
 ```
 
-La primera no escribe nada: dice de cada volumen que copia usaria, de que hora
-y que maquina y carpeta la hicieron.  Mirarlo antes de poner `--yes`: si una
+La carpeta nueva tiene que ser ya de la cuenta del servidor (con el servicio de
+Linux, `chown etape:etape CARPETA`).  Ejecutados como root, `rebuild` y `prune` dan
+lo que hacen al dueno de la carpeta; si es de root, `rebuild` lo avisa.
+
+En una carpeta vacia, la primera no escribe nada: dice de cada volumen que copia
+usaria, de que hora y que maquina y carpeta la hicieron.  Si la carpeta guarda
+todavia el estado de la copia de un volumen y es la misma copia (un diario danado,
+un bucket copiado a otro almacen), lo rehace en el momento, sin `--yes`.  Mirarlo antes de poner `--yes`: si una
 copia de esta carpeta se uso en otro sitio, la ultima copia de una cinta puede
 ser la suya.  Con `--host MAQUINA:CARPETA` se usan solo las de ese servidor, y
 con `--copy GENERACION`, para un volumen, una anterior.
@@ -985,7 +1203,9 @@ estan en el de antes no se pueden montar, y el servidor lo dice al arrancar:
 BUCKET...`, con la libreria en `failing` (`OnlyElsewhere`).  Antes de cambiarlo,
 todas las cintas al disco con `recall-all`.  O copiar el bucket entero al nuevo
 y, con el servidor parado y la configuracion ya cambiada, `rebuild LIBRERIA
---into` la propia carpeta de la libreria.  Si ya se cambio, volver a poner el de
+--into` la propia carpeta de la libreria.  Las versiones de los objetos pueden ser
+otras en el bucket nuevo: no importa, porque cada imagen se compara con su huella
+antes de usarla.  Si ya se cambio, volver a poner el de
 antes las recupera.
 
 **Quitar la nube, o volver a una version anterior del servidor.**  Primero todas
@@ -1038,7 +1258,9 @@ cambia nada:
    operador sobre un nodo que acaba de contestar.  Si su almacen vuelve
    despues de la toma, su supervisor lee la epoca nueva y queda en espera;
 5. el silencio visto por este nodo llega a T_take (75 s por defecto), o el
-   operador dice `--powered-off`, o la `fence_command` acabo con 0;
+   operador dice `--powered-off`, o la `fence_command` acabo con 0 (en
+   Linux, con el almacen en una carpeta de red, el silencio no basta: ver mas
+   abajo);
 6. la `fence_command`, si la hay, acaba con 0 en 30 s (si no: `FENCE
    COMMAND FAILED RC=n`; con `--powered-off` sigue, con un aviso);
 7. la calificacion del eco de las lecturas del lease: solo un aviso.
@@ -1057,6 +1279,16 @@ operador: si la maquina solo estaba congelada y vuelve, su servidor cae al
 primer intento de escribir o al siguiente latido (salida 76, nada
 escrito), salvo una escritura que ya habia pasado su comprobacion antes de
 congelarse.
+
+**En Linux, con el almacen en una carpeta de red montada con `hard`, configurar
+una `fence_command`.**  El silencio del nodo viejo, por largo que sea, no basta
+ahi.  Si solo perdio el camino al NAS, su sistema guarda lo que le faltaba por
+escribir y puede mandarlo cuando el camino vuelve, minutos u horas despues,
+tambien a una cinta que este nodo ha vuelto a escribir desde entonces: esa cinta
+quedaria danada.  Acabar el servidor en aquella maquina no lo evita.  La
+`fence_command` tiene que quitarle el acceso en el NAS o apagar la maquina.  Sin
+ella, `--powered-off` solo si la maquina esta apagada de verdad.  La toma no lo
+comprueba.
 
 **El contrato de `fence_command`** (`"ha": {"fence_command": ["programa",
 "arg", ...]}`, una lista de cadenas): ETAPE no trae ningun guion.
@@ -1350,13 +1582,13 @@ JESMSGLG de la STC.
 | Orden | Que hace | Mensajes |
 |---|---|---|
 | `ACTIVATE` | Lee ETAPECFG, instala lo necesario, pone ONLINE sus unidades y conecta con el servidor; activo sin servidor, vuelve a conectar | `ETAP010I`; sin servidor `ETAP013E`; reintento `ETAP575I`; ya activo `ETAP081W`; rechazo `ETAP082E`/`ETAP083E`, y con `ETAP250E` antes un `DEACTIVATE` (9.7); P y S `ETAP576E` |
-| `DEACTIVATE` | Termina las E/S huerfanas, pone OFFLINE sus unidades libres y desinstala; rechazada con unidades asignadas.  Sin ACTIVATE en la STC, quita el gancho de STARTIO que ETAPE dejo puesto (2.2) si ninguna unidad suya esta asignada.  Tras un ACTIVATE que dijo `ETAP250E`, acaba de deshacerlo (`ETAP251I`, 9.7) | `ETAP011I`; `ETAP515W`/`ETAP516W`; repetir si `ETAP537W`; no activo `ETAP084W`, o `ETAP096I` (gancho quitado) o `ETAP622W` (se queda) |
+| `DEACTIVATE` | Termina las E/S huerfanas, pone OFFLINE sus unidades libres y desinstala; rechazada con unidades asignadas o con una que z/OS no deja fuera de linea (2.2).  Sin ACTIVATE en la STC, quita el gancho de STARTIO que ETAPE dejo puesto (2.2) si ninguna unidad suya esta asignada.  Tras un ACTIVATE que dijo `ETAP250E`, acaba de deshacerlo (`ETAP251I`, 9.7) | `ETAP011I`; `ETAP515W`/`ETAP516W`; `ETAP513W`/`ETAP749W`; repetir si `ETAP537W`; no activo `ETAP084W`, o `ETAP096I` (gancho quitado) o `ETAP622W` (se queda) |
 | `STATUS` | El resumen: unidades y rangos, unidades por estado, conexion con el servidor y solo las unidades con un problema (las 32 primeras) | `ETAP020I` inactivo / `ETAP021I` activo (detras, `ETAP742W` si `EMULATOR=NO` y la maquina no es un 1090, 2.1; tambien con `DETAIL`), `ETAP556I`-`ETAP560I`, `ETAP057I`, `ETAP561I` al final |
 | `STATUS,UNIT=dddd` | Las lineas de esa unidad (recuperacion, montaje, cesion, progreso) | las de `STATUS,DETAIL` de esa unidad y `ETAP561I`; `ETAP543W`/`ETAP492W` si la unidad no vale |
 | `STATUS,DETAIL` | La salida entera de antes (unas 18 lineas por unidad: unas 4.650 con 256), para soporte y para las herramientas | termina en `ETAP068I` |
 | `FAIL,UNIT=dddd` | Termina con un error permanente la E/S retenida de esa unidad (9.1, punto 2; las lineas `ETAP313I` y `ETAP319I` dicen siempre ERA 47, el de una 3480); el trabajo acaba con su error de E/S | `ETAP314I`/`ETAP318I`; huerfana terminada `ETAP319I`; rechazada `ETAP321E`; sin E/S retenida `ETAP315W`; repetir si `ETAP320W`; unidad ajena `ETAP492W` |
 | `FAIL,UNIT=ALL` | Lo mismo en todas las unidades | `ETAP452I`; `ETAP453W`: alguna unidad estaba ocupada o lo rechazo, repetir; si sigue, `FAIL,UNIT=dddd` de cada unidad en uso dice cual |
-| `RECOVER,UNIT=dddd` | Devuelve al servicio una unidad aislada (PH02: `ETAP307W`, `ETAP454W`) (para `ETAP347W`, 9.4); con ETAPE activo, tambien una fuera de linea, que pone en linea, y una que aun tiene el volumen de un trabajo que ya se fue: primero lo descarga y lo devuelve al servidor | `ETAP450I`, antes `ETAP631I` si descargo un volumen; el volumen no se pudo descargar `ETAP632E ... R=n` (1 z/OS no publico la unidad no preparada, 2 el servidor no lo devolvio, o paso 60 s sin contestar ni avanzar (mientras copia o relee la cinta, la orden puede tardar unos 7 minutos), 3 el servidor fallo hace menos de 60 s: repetir despues o hacer un ciclo) y `ETAP272E R=4`; borrada pero sin poder ponerla en linea `ETAP602W` (el siguiente ACTIVATE la pone); aun asignada o con E/S de IOS `ETAP451E`; con ETAPE inactivo `ETAP446I`, o `ETAP447E` si la unidad no esta fuera de linea y libre; algo la usa todavia `ETAP448E` (9.7); rechazada `ETAP272E R=n` (abajo) |
+| `RECOVER,UNIT=dddd` | Devuelve al servicio una unidad aislada (PH02: `ETAP307W`, `ETAP454W`) (para `ETAP347W`, 9.4); con ETAPE activo, tambien una fuera de linea, que pone en linea (`ETAP752I` si no estaba aislada), y una que aun tiene el volumen de un trabajo que ya se fue: primero lo descarga y lo devuelve al servidor | `ETAP450I`, antes `ETAP631I` si descargo un volumen; el volumen no se pudo descargar `ETAP632E ... R=n` (1 z/OS no publico la unidad no preparada, 2 el servidor no lo devolvio, o paso 60 s sin contestar ni avanzar (mientras copia o relee la cinta, la orden puede tardar unos 7 minutos), 3 el servidor fallo hace menos de 60 s: repetir despues o hacer un ciclo) y `ETAP272E R=4`; borrada pero sin poder ponerla en linea `ETAP602W` (el siguiente ACTIVATE la pone); aun asignada o con E/S de IOS `ETAP451E`; con ETAPE inactivo `ETAP446I`, o `ETAP447E` si la unidad no esta fuera de linea y libre; algo la usa todavia `ETAP448E` (9.7); rechazada `ETAP272E R=n` (abajo) |
 | `RECOVER,UNIT=ALL` | Lo mismo, una a una, para todas las unidades en PH02 | `ETAP596I RECOVER nnn CLEARED nnn REFUSED nnn OFFLINE`; `STATUS` dice cuales siguen en PH02 (las 32 primeras; con ETAPE inactivo y mas de 8, solo cuantas).  Con muchas unidades fuera de linea el gestor espera mientras tanto (un VARY por unidad): mejor sin carga |
 | `RECOVER,READERS` | Quita los lectores sin dueno que un fallo dejo en las tablas de ETAPE: los que hacen que `DEACTIVATE` diga `ETAP299W`/`ETAP292W` sin trabajos de cinta, o `ACTIVATE` `ETAP582E`, `ETAP297E` o `ETAP104E` con `S=10` (9.7).  Antes lo demuestra: ninguna unidad de ETAPE asignada, la entrada cerrada y cuatro segundos sin movimiento; con ETAPE activo pone sus unidades fuera de linea y otra vez en linea (unos segundos: mejor sin carga).  Sin nada que quitar responde enseguida y no toca nada | `ETAP731I` (nada que quitar); `ETAP732W` por unidad y `ETAP733W` el resumen; no hecha `ETAP734E R=n` (abajo); quedan lectores `ETAP735W` o `ETAP736W` (repetir sin cintas en uso); una unidad que no sale de linea `ETAP741W`; `ETAP737E`: seguir con `DEACTIVATE` |
 | `TRACE` | Vuelca el anillo de traza | `ETAP100I`-`ETAP103I` |
@@ -1543,6 +1775,25 @@ cuarentena no depende de esta clave.
 
 La devolucion de scratch se ha probado con RMM en modo `PROTECT`, el que toma
 por omision; los otros modos (`OPMODE`) no se han probado.
+
+**Borrar los datos antes de reutilizar un volumen.**  Un volumen devuelto a
+scratch conserva sus datos hasta que se escribe otra vez o se recupera su
+espacio.  Para que no los conserve, RMM tiene la accion de liberacion
+`ERASE` (`RMM CV volser RELEASEACTION(ERASE)`, la clase de seguridad de
+`SECCLS` o el atributo ERASE del perfil de RACF) y el programa `EDGINERS`
+con `ERASE`, que monta el volumen y lo borra con la orden DATA SECURITY
+ERASE.  Despues, en la imagen quedan la etiqueta del volumen y lo que
+`EDGINERS` escribe detras; lo que habia ya no se puede leer desde z/OS ni
+esta en el fichero `VOLSER.aws`.  No llega a tres sitios:
+
+- las copias que ya existian: la cuarentena (se borra a los
+  `quarantine_days`), las de la nube (`prune`, 4.3.3) y las copias de
+  seguridad de la instalacion;
+- los bloques que el fichero deja libres en el disco del servidor: nadie
+  escribe encima hasta que el sistema de ficheros los vuelve a usar.  Si eso
+  importa, tener las cintas en un disco cifrado;
+- un volumen retenido (6.5): no se puede montar, y su contenido se queda
+  hasta que se libera.
 
 **El servidor y z/OS, con la misma hora UTC.**  `SCRDELTA` y `SCRFULL`
 mandan con cada volumen la hora en que RMM lo devolvio, en UTC.  El
@@ -1738,7 +1989,9 @@ repite nada: el trabajo acaba con error y el volumen queda **retenido**
 La STC lo aprende y no lo vuelve a elegir como scratch (`ETAP467I`).  Con
 `rmm_agent`, el servidor pide y ETAPESRV hace en RMM lo de una libreria real
 con un cartucho danado: un scratch pasa a `STATUS(USER) HOLD`, uno con
-datos a `HOLD` (`ETAP471I`/`ETAP472W`).  La web lo muestra en **Retenidos**;
+datos a `HOLD` (`ETAP471I`/`ETAP472W`).  Solo a uno con una escritura cortada
+(`DIRTY` o `RECOVERY`, abajo) le anota ademas un error de escritura permanente,
+por el que la politica de RMM puede sustituirlo.  La web lo muestra en **Retenidos**;
 `GET /api/v1/retained` da de cada uno su diario (`ledger`): el estado, el
 resumen (`digest`) que nombra ese estado y lo que se puede hacer
 (`action`).
@@ -1748,7 +2001,7 @@ resumen (`digest`) que nombra ese estado y lo que se puede hacer
 | `DIRTY` | Una escritura cortada (la sesion se perdio entre dos FSYN). | **Volver al ultimo fichero confirmado** (web o `rollback`), si el trabajo que escribia ya acabo: quedan los ficheros anteriores.  Si el servidor dice que no se puede, o no se quiere lo que vuelve, **sustituir**: stand-alone, el operador (web o `replace`); de RMM, el flujo de RMM cuando RMM lo libera; se pierde todo lo que tenia el volumen. |
 | `RECOVERY` | Un fallo que pudo cambiar la imagen o el diario (un disco lleno al escribir, un error al confirmar). | **Liberar** (`release`) si la imagen sigue siendo la ultima confirmada; con escrituras cortadas detras de ella, volver al ultimo fichero confirmado; si no, sustituir (en una libreria de RMM, por orden del operador, abajo). |
 | `REJECTED` | El diario no se puede leer: una linea danada. | Danada solo la ultima linea: **liberar**; antes: sustituir (en una libreria de RMM, por orden del operador, abajo).  Con una copia en la nube no se sustituye: se rehace desde ella (4.3.3). |
-| `MOUNTED`, `CLEAN` | La imagen no se pudo comprobar contra la ultima confirmada al acabar la sesion o al arrancar: no se pudo leer (un error pasajero: sin ficheros, un fichero ocupado), falta o no coincide. | **Liberar**: la lee entera y, si es la ultima confirmada, la devuelve tal cual (o el siguiente arranque).  Si no lo es, ninguna orden lo sustituye: reponer su imagen buena desde una copia, con el servidor parado; sin ella, sigue retenido.  Si esa imagen es su copia en la nube, el servidor lo dice: de un `CLEAN` se aparta `VOLSER.aws` y el siguiente montaje la trae; un `MOUNTED` se rehace desde ella (4.3.3). |
+| `MOUNTED`, `CLEAN` | La imagen no se pudo comprobar contra la ultima confirmada al acabar la sesion o al arrancar: no se pudo leer (un error pasajero: sin ficheros, un fichero ocupado, una carpeta que no contesta), falta o no coincide. | Si solo no se pudo leer, nada: el servidor la vuelve a leer por si mismo y, si es la ultima confirmada, el volumen deja de estar retenido y RMM recupera lo que tenia; un trabajo que la pide antes hace que la lea en el acto.  Si sigue aqui: **liberar**: la lee entera y, si es la ultima confirmada, la devuelve tal cual (o el siguiente arranque).  Si no lo es, ninguna orden lo sustituye: reponer su imagen buena desde una copia, con el servidor parado; sin ella, sigue retenido.  Si esa imagen es su copia en la nube, el servidor lo dice: de un `CLEAN` se aparta `VOLSER.aws` y el siguiente montaje la trae; un `MOUNTED` se rehace desde ella (4.3.3). |
 
 **Que hacer primero, para no perder datos.**  Volver al ultimo fichero
 confirmado (o liberar, si no hubo escrituras cortadas): conserva todo lo que
@@ -2193,6 +2446,8 @@ de hasta 4 TB vale tambien con compresion.
   los ficheros de la carpeta).  La pagina Puesta en marcha ensena asi el
   ETAPECFG que escribio el instalador y su trabajo de prueba.  Nunca da un
   error: sin carpeta, `null`, `{}` y `[]`.
+- Un programa que llama a la API codifica los nombres de una ruta, como en
+  cualquier URL: la libreria `LIB@1` es `/api/v1/libraries/LIB%401`.
 - Sin token, para la supervision: `GET /api/v1/health` (el proceso
   contesta: vivo) y `GET /api/v1/ready`, que da 200 `{"status": "ready"}`
   solo cuando el servidor puede servir cintas ya (ETP2 escucha, las
@@ -2217,7 +2472,8 @@ de hasta 4 TB vale tambien con compresion.
 
 - **Token** (mientras no hay usuarios): la API pide `Bearer` con el
   contenido de `.etape-api-token` y ese token tiene todos los permisos.
-  Solo para una instalacion local de una persona.
+  Solo para una instalacion local de una persona.  En Windows el fichero tiene
+  los permisos de su carpeta: quien puede leerlo, en `INSTALL.md`, 5.3.
 - **Usuarios** (desde el primero): cada persona entra con su usuario y
   contrasena (minimo 12 caracteres); la sesion caduca a los 30 minutos sin
   actividad del usuario o a las 12 horas; 5 intentos fallidos seguidos
@@ -2369,7 +2625,10 @@ propias operaciones con sus usuarios.
 
 Toda operacion que cambia algo (por la web, la API o `etape_users.py`)
 queda en `admin/etape-admin-AAAAMM.jsonl` con quien, desde donde, que y el
-resultado.  Si el diario no se puede escribir, el cambio se rechaza (503).
+resultado.  Cada linea tiene su numero (`n`), tambien las de `etape_users.py`
+junto a un servidor en marcha; un diario de una version anterior puede tener
+alguno repetido, y entonces se guardan y se ensenan las dos lineas.  Si el
+diario no se puede escribir, el cambio se rechaza (503).
 Una cinta que sale del disco (4.3.3) se anota antes de salir.  Si es de otra
 libreria y la carpeta de la primera no contesta en 15 segundos, o da un error,
 esa linea queda en el `etape-state/admin` de la libreria de la cinta, y el log lo
@@ -2462,7 +2721,10 @@ En orden:
 
 1. **CANCEL del trabajo** (`C nombre`): termina en segundos (S222) y la
    unidad queda libre y se reutiliza.  ETAPE termina sola en ~1 minuto
-   una E/S que ya no tiene dueno (`ETAP325W ORPHAN I/O ENDED`).
+   una E/S que ya no tiene dueno (`ETAP325W ORPHAN I/O ENDED`).  Si unos
+   segundos despues sale `ETAP750W UNIT dddd ORPHAN I/O NOT ENDED`, no lo
+   consiguio: lo intenta otra vez cada minuto, y en seguida con `FAIL,UNIT=`
+   (punto 2) o con un DEACTIVATE.
 2. Si la E/S esta retenida esperando al servidor: `F ETAPESRV,FAIL,UNIT=dddd`;
    el trabajo recibe en el mismo segundo el error permanente de su tipo de
    unidad y termina con su error de E/S: `IOS000I dddd,...,FEN,...` en una
@@ -2571,9 +2833,10 @@ trabajo que espera su montaje mientras tanto se trata como en 2.3
   preparada y sus montajes fallarian; `V dddd,OFFLINE` y el siguiente
   ciclo la pone ONLINE no preparada.
 - `ETAP511W UNIT dddd NOT ONLINE RC= RS=`: z/OS no puso esa unidad en linea
-  (los codigos son los de su servicio IEEVARYD).  Las demas sirven.  El
-  siguiente ACTIVATE lo intenta otra vez: sin trabajos de cinta,
-  `DEACTIVATE` y `ACTIVATE`.  Nunca un VARY ONLINE a mano (9.6).
+  (los codigos son los de su servicio IEEVARYD).  Las demas sirven.
+  `F ETAPESRV,RECOVER,UNIT=dddd` lo intenta otra vez en cualquier momento
+  (`ETAP752I`), y tambien el siguiente ACTIVATE.  Nunca un VARY ONLINE a
+  mano (9.6).
 - `ETAP347W UNIT dddd NOT RETIRED AFTER ITS UNLOAD` (tras un `ETAP226E`):
   ETAPE lo vuelve a intentar solo cada pocos segundos.  Sin un `ETAP339I` de
   esa unidad en los dos minutos siguientes: esa unidad
@@ -2588,8 +2851,9 @@ trabajo que espera su montaje mientras tanto se trata como en 2.3
 - `ETAP538E MOUNT CONTEXT CHANGED - OWNER RETAINED`: una unidad no admite mas
   montajes.  Cancelar el trabajo que espera en ella, `V dddd,OFFLINE` y, sin
   trabajos de cinta, el ultimo punto de esta lista.
-- `ETAP272E ... R=6` a un `RECOVER,UNIT=dddd`: la unidad no esta aislada y
-  esta orden no tiene nada que recuperar en ella.  Si la unidad sirve, no
+- `ETAP272E ... R=6` a un `RECOVER,UNIT=dddd`: la unidad no esta aislada ni
+  fuera de linea y esta orden no tiene nada que recuperar en ella (o, tras un
+  `ETAP511W`, z/OS sigue sin ponerla en linea).  Si la unidad sirve, no
   hacer nada.  Si no sirve: sin trabajos de cinta, `DEACTIVATE` y `ACTIVATE`
   en la misma STC; si el DEACTIVATE se rechaza una y otra vez, el ultimo
   punto de esta lista.
@@ -2631,10 +2895,10 @@ dice: `ETAP628W U=dddd RETAINED I/O NOT PURGED R=1`.
 
 Queda un resto pequeno en la memoria comun de z/OS por cada suceso: una
 celda de 136 bytes en la SQA (por debajo de la linea de 16 MB) y cuatro de
-1 KB en la ESQA; si el OPEN era de ADRDSSU (DFSMSdss), tambien una pagina
+256 bytes (1 KB en total) en la ESQA; si el OPEN era de ADRDSSU (DFSMSdss), tambien una pagina
 fija del iniciador, una por pagina y no por suceso.  **No hace falta un
 IPL:** el resto pertenece al address space del iniciador y z/OS lo libera
-cuando ese address space termina (medido el 18-11 con la celda de la SQA).
+cuando ese address space termina (medido el 29-12-2026: las cinco celdas).
 Si hay muchos `ETAP628W ... R=1` desde el ultimo IPL, se limpia parando y
 arrancando el iniciador en un momento sin trabajos:
 
@@ -2659,9 +2923,7 @@ cualquier unidad de cinta; ETAPESRV no lo hace.
 Cada E/S y cada OPEN, CLOSE o EOV de cinta se cuenta en las tablas de
 ETAPE mientras pasa por el (un "lector").  Si una de esas operaciones
 acaba con un error del sistema en mal sitio, su cuenta se queda puesta
-sin dueno.  Tambien la deja un `FORCE` dado justo despues del `CANCEL` a un
-trabajo que esperaba su cinta: esperar unos segundos a que el `CANCEL` acabe
-(lo hace solo) antes de pensar en un `FORCE`.  ETAPE sigue sirviendo, pero:
+sin dueno.  ETAPE sigue sirviendo, pero:
 
 - `F ETAPESRV,DEACTIVATE` responde `ETAP299W OCE GATE READERS ACTIVE` y
   `ETAP292W` una y otra vez, **sin ningun trabajo de cinta en marcha**;
@@ -2782,7 +3044,7 @@ Para automatizar la consola, los que piden atencion del operador:
 - ACTIVATE rechazado: `ETAP082E`/`ETAP083E`, `ETAP333E` (falta ECSA fija para
   el nucleo de canal, unos 3,1 MB), `ETAP565E` (version de z/OS
   no admitida), `ETAP716E` (tipo de maquina distinto de 1090 con
-  `EMULATOR=YES`, 2.1), `ETAP529E`/`ETAP530E` (ETAPECFG), `ETAP104E`, `ETAP504E`,
+  `EMULATOR=YES`, 2.1), `ETAP529E`/`ETAP530E`/`ETAP751E` (ETAPECFG), `ETAP104E`, `ETAP504E`,
   `ETAP507E` y `ETAP571E` (recargar las salidas OCE: INSTALL.md, 7; si la
   STC anterior acabo mal o `ETAP105I` dice `S=10`, antes leer alli "Guardar
   la biblioteca anterior"),
@@ -2800,6 +3062,9 @@ Para automatizar la consola, los que piden atencion del operador:
   conexion en una escritura o en un posicionamiento: cada E/S siguiente
   del volumen acaba con error y la unidad se retira al descargar).
 - Unidades: `ETAP515W`/`ETAP516W` (DEACTIVATE con unidades asignadas),
+  `ETAP513W`/`ETAP749W` (DEACTIVATE con una unidad que z/OS no deja fuera de
+  linea: contestar el `IEF238D` y repetir, 2.2), `ETAP750W` (una E/S sin
+  dueno que ETAPE aun no ha podido terminar, 9.1),
   `ETAP307W`/`ETAP454W` (unidades aisladas), `ETAP347W`/`ETAP488I`/`ETAP538E`
   (una unidad fuera de servicio, 9.4), `ETAP355E` (lectura cercada:
   `FAIL,UNIT=`; con `ETAP226E` no hace falta, la E/S siguiente acaba
@@ -2910,14 +3175,14 @@ Para automatizar la consola, los que piden atencion del operador:
 
 ## 11. Version del producto
 
-ETAPE se numera 0.MENOR.PARCHE (hoy **0.1.4**, arreglos y mejoras
+ETAPE se numera 0.MENOR.PARCHE (hoy **0.1.6**, arreglos y mejoras
 pequenas de la beta publica).  Un cambio del producto es una version nueva:
 el MENOR sube cuando cambia el comportamiento, y el PARCHE con arreglos o
 mejoras pequenas que no cambian la configuracion, las cintas ni el
 protocolo; 1.0.0 llegara cuando el producto cumpla sus
 criterios de estabilidad.  Una sola
 fuente, el fichero `VERSION`: la STC la dice al
-arrancar (`ETAP001I ETAPE 0.1.4 STARTED`), en el ACTIVATE y el DEACTIVATE
+arrancar (`ETAP001I ETAPE 0.1.6 STARTED`), en el ACTIVATE y el DEACTIVATE
 (`ETAP010I`, `ETAP011I`) y al acabar (`ETAP099I`); el servidor al arrancar
 (`"product"` en su linea de escucha) y la API en `GET /api/v1/status`
 (`product`), que la web muestra en el Resumen.  No es la version del

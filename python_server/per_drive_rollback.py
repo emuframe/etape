@@ -67,11 +67,13 @@ import aws_format
 import aws_index
 import per_drive_cloudstate as cloudstate
 import per_drive_fence as fence
+import per_drive_reading as reading
 import per_drive_tapefiles as tapefiles
 import per_drive_writepoint as writepoint
 from per_drive_durability import (EvidenceAborted, Ledger, RecoveryRequired, _compute_evidence,
                                   canonical, committed_prefix, confirm_written, forget_evidence,
-                                  record_evidence, replace_file, sync_directory, validate_volume)
+                                  record_evidence, replace_file, sync_directory, unless,
+                                  validate_volume)
 from per_drive_layout import state_path
 from per_drive_publication import publish_committed
 from per_drive_release import (RELEASED, RMM_JOURNAL, ReleaseRefused, _state, cut_write,
@@ -103,14 +105,16 @@ def _read(directory):
     """Every record of the journal that is one, in order; OSError when the
     file cannot be read.  Kept while the file does not change."""
     path = state_path(directory, JOURNAL)
+    stat = reading.stat(path)
+    if stat is None:
+        return []
+    key, mark = str(path), (stat.st_mtime_ns, stat.st_size)
+    with _CACHE_LOCK:
+        kept = _CACHE.get(key)
+    if kept is not None and kept[0] == mark:
+        return kept[1]
     try:
-        stat = path.stat()
-        key, mark = str(path), (stat.st_mtime_ns, stat.st_size)
-        with _CACHE_LOCK:
-            kept = _CACHE.get(key)
-        if kept is not None and kept[0] == mark:
-            return kept[1]
-        data = path.read_bytes()
+        data = reading.read_bytes(path)
     except FileNotFoundError:
         return []
     records = [r for r in whole_lines(data, path)
@@ -225,7 +229,7 @@ class _Committed:
         room = self._cut - self._at
         if room > 0:
             with memoryview(view) as whole, whole[:min(len(whole), room)] as part:
-                got = self._stream.readinto(part) or 0
+                got = self._stream.readinto(part)
         else:
             piece = self._last[-room:len(self._last)][:len(view)] if self._last else b''
             got = len(piece)
@@ -238,7 +242,7 @@ def _final_tape_mark(path, size):
     """The committed image's last six bytes, where a new file replaced them
     (committed_prefix, final_tapemark_replaced): its first record carries
     the tape mark's own previous length."""
-    with open(path, 'rb') as stream:
+    with reading.open_read(path) as stream:
         stream.seek(size - aws_format.HEADER_SIZE)
         _, previous, _ = aws_format.unpack_header(stream.read(aws_format.HEADER_SIZE))
     return aws_format.pack_header(0, previous, aws_format.AWS_TM)
@@ -249,7 +253,7 @@ def _walk(path, offset, previous, abort):
     they read."""
     index = aws_index.Index()
     torn = False
-    with open(path, 'rb', buffering=0) as raw:
+    with reading.open_read(path, buffering=0, each=unless(abort, 'view')) as raw:
         size = os.fstat(raw.fileno()).st_size
         try:
             aws_index._walk(_Committed(raw, size, abort=abort), offset, previous, None, index, None)
@@ -397,7 +401,7 @@ def _standing(directory, volume, digest):
                                    'release it')
     if cloudstate.in_cloud(directory, volume, ledger) is not None:
         raise RollbackRefused(409, cloudstate.recall_text(volume))
-    if not image.is_file() or image.is_symlink():
+    if not reading.plain(image):
         raise RollbackRefused(409, f'{volume}: its image is missing: ' + without_image(
             directory, volume, found['state'], committed, 'replace it'))
     if not found['uncommitted']:
@@ -456,7 +460,7 @@ def _look(directory, volume, digest=None, abort=None, scratch=False, listed=None
     path = directory / f'{volume}.aws'
     last = _final_tape_mark(path, committed['size']) if prefix.get('final_tapemark_replaced') else b''
     index = aws_index.Index()
-    with open(path, 'rb', buffering=0) as raw:
+    with reading.open_read(path, buffering=0, each=unless(abort, 'view')) as raw:
         try:
             records, _ = aws_index._walk(_Committed(raw, committed['size'], last, abort), 0, 0, None,
                                          index, None)
@@ -528,14 +532,10 @@ def _root(volume, image):
     return checksum, canonical(dict(record=record, sha256=checksum)) + b'\n'
 
 
-def _sync_file(path):
-    with fence.open_write(path, 'r+b') as stream:
-        stream.fsync()
-
-
 def _copy(source, target):
-    """source's bytes in target, on disk."""
-    with fence.open_write(target, 'wb') as out:
+    """source's bytes in target, on disk.  own_name: the name is the order's,
+    and whoever ends the order writes the same bytes there."""
+    with fence.open_write(target, 'wb', own_name=True) as out:
         while True:
             chunk = source(CHUNK)
             if not chunk:
@@ -548,12 +548,12 @@ def _keep_original(directory, volume, folder, original):
     """The cut VOLSER.aws under its name in `folder` too, whole and on disk
     before anything replaces it (the module's step 3)."""
     source, target = directory / f'{volume}.aws', folder / f'{volume}.aws'
-    if target.exists():
+    if not reading.absent(target):
         if not os.path.samefile(source, target) and not _is(target, original):
             raise RollbackRefused(409, f'{volume}: {target.name} in {folder.name} is not the '
                                        'original: move it away and ask again')
         return
-    _sync_file(source)
+    fence.sync_file(source)
     try:
         fence.link(source, target)
     except fence.Fenced:
@@ -564,7 +564,7 @@ def _keep_original(directory, volume, folder, original):
         if not room(directory, original['size'] + MARGIN, temporary):
             raise RollbackRefused(409, f'{volume}: there is not enough free space to keep a copy '
                                        f'of its original ({original["size"]} bytes)') from exc
-        with open(source, 'rb') as stream:
+        with reading.open_read(source) as stream:
             _copy(stream.read, temporary)
         if not _is(temporary, original):
             raise RecoveryRequired('RECOVERY REQUIRED: the copy of the original differs')
@@ -587,7 +587,7 @@ def _replace_image(look, volume, order):
     directory, committed = look['directory'], look['committed']
     stable = directory / f'{volume}.aws'
     pending_image = directory / _pending_name(volume, order)
-    with open(stable, 'rb', buffering=0) as raw:
+    with reading.open_read(stable, buffering=0) as raw:
         image = _Committed(raw, committed['size'], look['last'])
         buffer = bytearray(CHUNK)
         _copy(lambda size: bytes(memoryview(buffer)[:image.readinto(buffer)]), pending_image)
@@ -596,7 +596,7 @@ def _replace_image(look, volume, order):
         raise RecoveryRequired('RECOVERY REQUIRED: the new image is not the committed one')
     _confirm(pending_image, committed, directory)
     replace_file(pending_image, stable)
-    _sync_file(stable)
+    fence.sync_file(stable)
     sync_directory(directory)
     record_evidence(stable, committed)
 
@@ -673,7 +673,7 @@ def _do(look, volume, order, operator, now):
                                    f'{MARGIN >> 20} MiB)')
     if order is None:
         name = f'{folder_stamp(now)}-{volume}{SUFFIX}'
-        if (directory / QUARANTINE / name).exists():
+        if not reading.absent(directory / QUARANTINE / name):
             raise RollbackRefused(409, f'{volume}: asked a moment ago: try again in a second')
         other = pending(directory, volume)
         if other is not None:                           # of a state that is gone
@@ -688,11 +688,11 @@ def _do(look, volume, order, operator, now):
         _append(directory, order)
     folder = directory / QUARANTINE / order['folder']
     fence.make_dir(folder, parents=True, exist_ok=True)
-    fence.write_atomic(folder / ledger.path.name, ledger.path.read_bytes())
+    fence.write_atomic(folder / ledger.path.name, reading.read_bytes(ledger.path))
     own = directory / _pending_name(volume, order)
     for leftover in volume_files(directory, volume):
         if leftover not in (stable, ledger.path, own):
-            _sync_file(leftover)
+            fence.sync_file(leftover)
             replace_file(leftover, folder / leftover.name)
     if tail:
         _keep_original(directory, volume, folder, order['original'])
@@ -701,7 +701,7 @@ def _do(look, volume, order, operator, now):
     if tail:
         _replace_image(look, volume, order)
     elif order['original'] is not None and not (
-            (folder / stable.name).is_file() and _is(folder / stable.name, order['original'])):
+            reading.plain(folder / stable.name) and _is(folder / stable.name, order['original'])):
         logging.warning('ETAPE %s: the cut original is no longer whole in %s', volume, folder.name)
     root, wire = _root(volume, look['committed'])
     if root != order['root']:

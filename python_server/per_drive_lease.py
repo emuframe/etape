@@ -44,6 +44,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import per_drive_rawio as rawio
+import per_drive_reading as reading
 from per_drive_clock import clock as _system_clock
 from per_drive_layout import STATE_DIR, state_dir
 from per_drive_storeid import FILE as STORE_ID_FILE, SIZE as STORE_ID_SIZE
@@ -316,7 +317,7 @@ def read_store_id(directory):
     does, at a server's start)."""
     path = store_id_path(directory)
     try:
-        text = path.read_text(encoding='ascii').strip()
+        text = reading.read_text(path, 'ascii').strip()
     except FileNotFoundError:
         return None
     except (OSError, UnicodeDecodeError) as exc:
@@ -359,11 +360,10 @@ class Seen:
 
 def list_epochs(directory):
     """The epoch numbers in the directory, ascending (a listing: the client
-    may cache it for a few seconds, which only delays a new epoch)."""
-    try:
-        names = os.listdir(directory)
-    except FileNotFoundError:
-        return []
+    may cache it for a few seconds, which only delays a new epoch).  OSError
+    when it cannot be listed, or its folder does not say that it is not
+    there: that is never "no epochs"."""
+    names = [entry.name for entry in reading.entries(directory)]
     return sorted(int(m.group(1)) for m in map(_EPOCH_FILE.fullmatch, names) if m)
 
 
@@ -373,24 +373,23 @@ def newest_epoch(directory):
 
 
 def list_asks(directory):
-    try:
-        names = os.listdir(directory)
-    except FileNotFoundError:
-        return []
+    names = [entry.name for entry in reading.entries(directory)]
     return sorted(m.group(1) for m in map(_ASK_FILE.fullmatch, names) if m)
 
 
 def _look(path, check, direct_io, clock):
     seen = Seen(name=Path(path).name)
     t0 = clock()
+    data = None
     try:
-        data = rawio.read_record(path, direct_io=direct_io)
-    except FileNotFoundError:
-        seen.missing = True
-        data = None
+        try:
+            data = rawio.read_record(path, direct_io=direct_io)
+        except FileNotFoundError:
+            seen.missing = reading.absent(path)
+            if not seen.missing:
+                raise reading.unreached(path) from None
     except OSError as exc:
         seen.error = f'{type(exc).__name__}: {exc}'
-        data = None
     seen.at = clock()
     seen.read_ms = (seen.at - t0) * 1000
     if data is not None:
@@ -1044,7 +1043,7 @@ class Standby:
 
 def _times_for(record, config):
     if config:
-        data = json.loads(Path(config).read_text(encoding='utf-8'))
+        data = json.loads(reading.read_text(config))
         ha = data.get('ha', data) if isinstance(data, dict) else data
         return Times.from_ha(ha), f'CONFIGURATION {config}'
     if record is not None:

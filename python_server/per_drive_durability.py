@@ -1,5 +1,4 @@
 """Append-only volume ledger and validated AWS evidence for staged M1."""
-import errno
 import hashlib
 import json
 import logging
@@ -13,7 +12,9 @@ import aws_format
 import per_drive_fence as fence
 import per_drive_progress as progress
 import per_drive_rawio as rawio
+import per_drive_reading as reading
 from per_drive_protocol import CONTROL_DEVICE
+from per_drive_reading import absent, gone, present  # noqa: F401 (its importers')
 
 
 class RecoveryRequired(RuntimeError):
@@ -74,43 +75,6 @@ def set_ha_identity(on):
 
 def ha_identity():
     return _HA_IDENTITY
-
-
-# FileNotFoundError on Windows, of a file server it does not reach or of a
-# share that server does not export yet.
-_UNREACHABLE = frozenset({53, 67})
-
-
-def gone(exc):
-    """Whether this error is the folder's answer that a name is not there,
-    and not a file server that does not answer."""
-    return (isinstance(exc, (FileNotFoundError, NotADirectoryError))
-            and getattr(exc, 'winerror', None) not in _UNREACHABLE)
-
-
-def present(path):
-    """Whether a file or a folder is there; an OSError when that could not
-    be known.  Path.exists() says False then too (Python 3.14): a volume
-    whose file server had stopped looked like one with no ledger."""
-    try:
-        os.stat(path)
-    except OSError as exc:
-        if gone(exc):
-            return False
-        if isinstance(exc, FileNotFoundError):      # its callers take one for a missing file
-            raise OSError(errno.EIO, f'{path}: ITS FOLDER DOES NOT ANSWER') from exc
-        raise
-    return True
-
-
-def absent(path, folder):
-    """Whether a file of a library's folder is not there and the folder is;
-    an OSError when it could not be known, or the folder is not there."""
-    if present(path):
-        return False
-    if not present(folder):
-        raise OSError(errno.EIO, f'{folder}: THE FOLDER IS NOT THERE')
-    return True
 
 
 # Design 145.4: the same identity for the files of a folder on network
@@ -180,7 +144,7 @@ def confirm_written(path, evidence, folder, each=None):
         return True
     digest = hashlib.sha256()
     try:
-        for chunk in rawio.read_back(path, 0, evidence['size'] + 1):
+        for chunk in rawio.read_back(path, 0, evidence['size'] + 1, each):
             digest.update(chunk)
             progress.tick()
             if each is not None:
@@ -219,6 +183,16 @@ def replace_file(source, target, attempts=None, delay=None, sleep=None):
     """os.replace, retried a bounded number of times on PermissionError only.
     HA2 (design 103 phase 2): the only rename, under the write permit
     (per_drive_fence.replace); attempts=1 is a single try."""
+    return _patiently(lambda: fence.replace(source, target), attempts, delay, sleep)
+
+
+def remove_file(path):
+    """A file less, tried as often as a rename: someone (an antivirus) may
+    have it open for a moment."""
+    _patiently(lambda: fence.remove(path, missing_ok=True))
+
+
+def _patiently(call, attempts=None, delay=None, sleep=None):
     attempts = REPLACE_ATTEMPTS if attempts is None else attempts
     delay = REPLACE_DELAY if delay is None else delay
     if sleep is None:
@@ -226,7 +200,7 @@ def replace_file(source, target, attempts=None, delay=None, sleep=None):
         sleep = time.sleep
     for attempt in range(1, attempts + 1):
         try:
-            fence.replace(source, target)
+            call()
             return attempt
         except PermissionError:
             if attempt == attempts:
@@ -286,6 +260,17 @@ class EvidenceAborted(Exception):
     """D103 (#368): a background reader gave the image up (abort() said so)."""
 
 
+def unless(abort, name):
+    """The each() of per_drive_reading for a reader with an abort (or None)."""
+    if abort is None:
+        return None
+
+    def each():
+        if abort():
+            raise EvidenceAborted(name)
+    return each
+
+
 def _compute_evidence(path, name, abort=None):
     """SHA-256, size and record count of the valid AWS records of an image.
 
@@ -318,7 +303,7 @@ def _compute_evidence(path, name, abort=None):
     view = memoryview(buffer)
     start = end = 0
     eof = False
-    with path.open('rb', buffering=0) as stream:
+    with reading.open_read(path, buffering=0, each=unless(abort, name)) as stream:
 
         def have(need):
             """At least `need` bytes after `start`, unless the file ends."""
@@ -407,7 +392,7 @@ def committed_prefix(directory, volume, image, abort=None):
     path = Path(directory) / (volume + '.aws')
     if image['name'] != path.name:
         return {'prefix': 'not published', 'tail_bytes': 0}
-    if not path.is_file() or path.is_symlink():
+    if not reading.plain(path):
         return {'prefix': 'absent', 'tail_bytes': 0}
     size = path.stat().st_size
     if size < image['size']:
@@ -415,7 +400,7 @@ def committed_prefix(directory, volume, image, abort=None):
     header = aws_format.HEADER_SIZE
     head = max(image['size'] - header, 0)
     digest, left = hashlib.sha256(), head
-    with path.open('rb') as stream:
+    with reading.open_read(path, each=unless(abort, path.name)) as stream:
         while left:
             if abort is not None and abort():
                 raise EvidenceAborted(path.name)
@@ -472,7 +457,6 @@ class Ledger:
     one repair only, a torn last append (torn_fragment): the record that
     was never answered is dropped, and cut from the file before the next
     append."""
-    atomic = False          # the first record and its file appear together (recover)
 
     def __init__(self, directory, volume):
         validate_volume(volume)
@@ -545,7 +529,7 @@ class Ledger:
         # D131 (#405): a read that fails (EMFILE, a file held a moment) is
         # an OSError, not a rejected ledger: the volume is not refused for
         # it, the request is.
-        data = self.path.read_bytes()
+        data = reading.read_bytes(self.path)
         self._parse(data)
         if self.damage is not None:
             raise RecoveryRequired('RECOVERY REQUIRED: ledger rejected: ' + self.damage['reason'])
@@ -642,7 +626,7 @@ class Ledger:
         if ledger.path.is_symlink():
             raise RecoveryRequired('RECOVERY REQUIRED: symlink ledger')
         if present(ledger.path):
-            data = ledger.path.read_bytes()
+            data = reading.read_bytes(ledger.path)
             ledger.file_sha256 = hashlib.sha256(data).hexdigest()
             ledger._parse(data)
         return ledger
@@ -678,13 +662,16 @@ class Ledger:
                 new = False
             if new:
                 fence.make_dir(self.path.parent, exist_ok=True)
-            if new and self.atomic:
+            if new:
+                # The first record and its file appear together: a cut between
+                # the two, or a create that a silent file server does when the
+                # folder is another server's, would leave an empty ledger, and
+                # a good volume retained.
                 if present(self.path):
                     raise FileExistsError(f'{self.path.name} was made since it was read')
                 fence.write_atomic(self.path, wire)
             else:
-                fence.append_record(self.path, wire, new=new,
-                                    short='Short ledger write')
+                fence.append_record(self.path, wire, short='Short ledger write')
         except BaseException:
             self.failed = True
             raise
@@ -711,10 +698,15 @@ Caller holds the folder lock and exclusive volume ownership.
         # rewrote it (two fsyncs, ~3.5 ms a volume, ~14 s for 4,020).  The
         # bytes on disk are already the durable checkpoint: keep them.
         try:
-            if self.path.read_bytes() == wire:
+            if reading.read_bytes(self.path) == wire:
                 self.latest, self.digest = record, checksum
                 self.records = [(record, checksum)]
                 return
+        except BlockingIOError:
+            # D210: it was waited for, and a request has no time for the two
+            # reads below.  As when they fail: the disk says how the volume is.
+            self.failed = True
+            raise
         except OSError:
             pass
         fence.make_dir(self.path.parent, exist_ok=True)
@@ -722,8 +714,7 @@ Caller holds the folder lock and exclusive volume ownership.
             # HA2: a failed one keeps its staged copy for the sweep of the
             # next publication (leftover()), as before.
             fence.write_atomic(self.path, wire, keep_failed=True)
-            with fence.open_write(self.path, 'r+b') as stream:
-                stream.fsync()
+            fence.sync_file(self.path)
             verified = Ledger(self.directory, self.volume)
             if verified.latest != record or verified.digest != checksum:
                 raise RecoveryRequired('RECOVERY REQUIRED: checkpoint readback mismatch')
@@ -753,16 +744,11 @@ REQUIRED.  Returns True when it re-rooted the ledger on VOLSER.aws."""
         self.checkpoint(expected)
         return True
 
-    def recover(self, atomic=False, abort=None):
+    def recover(self, abort=None):
         """Only at initial mount in a newly locked process, before admitting I/O.
-        abort: as image_evidence's.
-        atomic: for an order that has just put a new tape there (design
-        146.10): a cut between the making of the file and its first byte
-        would leave an empty ledger, which is rejected, and the volume
-        retained with nothing on it to keep."""
+        abort: as image_evidence's."""
         if self.latest is None:
             image = image_evidence(self.directory, self.volume, self.volume + '.aws')
-            self.atomic = atomic
             self.append('CLEAN', image)
         elif self.latest['state'] in ('DIRTY', 'RECOVERY'):
             raise RecoveryRequired('RECOVERY REQUIRED: ' + self.latest['state'])

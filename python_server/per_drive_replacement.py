@@ -35,6 +35,7 @@ from pathlib import Path
 import per_drive_cloudstate as cloudstate
 import per_drive_cutorder as cutorder
 import per_drive_fence as fence
+import per_drive_reading as reading
 import tape_init
 from per_drive_cutorder import QUARANTINE
 from per_drive_durability import (Ledger, RecoveryRequired, committed_prefix, leftover,
@@ -90,7 +91,7 @@ def whole_lines(data, path):
 def _lines(path):
     path = Path(path)
     try:
-        return whole_lines(path.read_bytes(), path)
+        return whole_lines(reading.read_bytes(path), path)
     except FileNotFoundError:
         return []
 
@@ -154,7 +155,10 @@ def append(path, *records, short='Short write'):
     first: the new one would join it."""
     path = Path(path)
     fence.make_dir(path.parent, exist_ok=True)
-    data = path.read_bytes() if path.exists() else b''
+    try:
+        data = reading.read_bytes(path)
+    except FileNotFoundError:
+        data = b''
     if data and not data.endswith(b'\n'):
         with fence.open_write(path, 'r+b') as stream:
             stream.truncate(data.rfind(b'\n') + 1)
@@ -165,7 +169,7 @@ def append(path, *records, short='Short write'):
 
 def _sha256(path):
     digest = hashlib.sha256()
-    with open(path, 'rb') as stream:
+    with reading.open_read(path) as stream:
         for block in iter(lambda: stream.read(1024 * 1024), b''):
             digest.update(block)
     return digest.hexdigest()
@@ -173,16 +177,17 @@ def _sha256(path):
 
 def volume_files(directory, volume):
     """The image, the ledger and leftover candidates of one volume
-    (09-10: the ledger and its staged copies in etape-state)."""
+    (09-10: the ledger and its staged copies in etape-state).  OSError when
+    the folder does not say: an order never leaves one of them behind."""
     directory = Path(directory)
     pattern = leftover(volume)
     ledger = ledger_path(directory, volume)
-    files = [p for p in (directory / f'{volume}.aws', ledger) if p.exists()]
+    files = [p for p in (directory / f'{volume}.aws', ledger) if not reading.absent(p)]
     for folder in (directory, ledger.parent):
-        if folder.is_dir():
-            files += sorted(p for p in folder.iterdir() if pattern.fullmatch(p.name))
+        files += sorted(folder / entry.name for entry in reading.entries(folder)
+                        if pattern.fullmatch(entry.name))
     for path in files:
-        if path.is_symlink() or not path.is_file():
+        if not reading.plain(path):
             raise RecoveryRequired(f'RECOVERY REQUIRED: unsafe path {path.name}')
     return files
 
@@ -209,7 +214,7 @@ def install_template(directory, volume, pending):
     image = Path(directory) / f'{volume}.aws'
     replace_file(pending, image, attempts=1)
     sync_directory(image.parent)
-    Ledger(directory, volume).recover(atomic=True)
+    Ledger(directory, volume).recover()
     return image
 
 
@@ -228,7 +233,7 @@ def finish_cut(directory, volume, kind, suffix, now=None):
     from the folder (the cut lost the digests the first pass had taken)."""
     directory = Path(directory)
     pending = pending_template(directory, volume, kind)
-    if pending.read_bytes() != tape_init.scratch_image(volume):
+    if reading.read_bytes(pending) != tape_init.scratch_image(volume):
         write_pending_template(directory, volume, kind)
     target = cutorder.join_folder(directory, volume, suffix, now)
     with cutorder.keeping(target):
@@ -236,7 +241,7 @@ def finish_cut(directory, volume, kind, suffix, now=None):
             replace_file(path, target / path.name, attempts=cutorder.tries(path))
         image = install_template(directory, volume, pending)
         moved = {path.name: {'size': path.stat().st_size, 'sha256': _sha256(path), 'from': 'read'}
-                 for path in sorted(target.iterdir()) if path.is_file()}
+                 for path in sorted(target.iterdir()) if reading.plain(path)}
     return target, moved, image
 
 
@@ -252,11 +257,12 @@ def journal_installed(directory, volume, approval, now=None):
     and RMM kept the volume held or pending replacement.  The record,
     marked resumed, or None when no folder holds the approved ledger."""
     directory = Path(directory)
-    image = directory / f'{volume}.aws'
-    if not image.exists():
+    image, quarantine = directory / f'{volume}.aws', directory / QUARANTINE
+    if reading.absent(image):
         return None
     name = ledger_path(directory, volume).name
-    for folder in reversed(by_age((directory / QUARANTINE).glob(f'*-{volume}'))):
+    for folder in reversed(by_age(quarantine / entry.name for entry in reading.entries(quarantine)
+                                  if entry.name.endswith(f'-{volume}'))):
         try:
             last = (_lines(folder / name) or [{}])[-1]
             if approval['digest'] in (last.get('sha256'), _sha256(folder / name)):
@@ -266,10 +272,10 @@ def journal_installed(directory, volume, approval, now=None):
     else:
         return None
     if Ledger(directory, volume).latest is None:
-        Ledger(directory, volume).recover(atomic=True)
+        Ledger(directory, volume).recover()
     cloudstate.retire_copy(directory, volume, folder, now)
     moved = {path.name: {'size': path.stat().st_size, 'sha256': _sha256(path), 'from': 'read'}
-             for path in sorted(folder.iterdir()) if path.is_file()}
+             for path in sorted(folder.iterdir()) if reading.plain(path)}
     record = _record(directory, volume, approval, folder, image, now, moved=moved,
                      last_record=last.get('record'), committed_prefix=None, resumed=True)
     append(state_path(directory, REPLACED), record)
@@ -289,7 +295,7 @@ def refuse_unrooted(directory, volume):
 def _of_this_state(directory, volume, approval):
     """The approval is for the ledger that a cut replacement had not moved
     yet, or it had: only an approved one is."""
-    if not ledger_path(directory, volume).exists():
+    if reading.absent(ledger_path(directory, volume)):
         return True
     ledger = Ledger.scan(directory, volume)
     return approval['digest'] in (ledger.digest, ledger.file_sha256)
@@ -376,13 +382,13 @@ def replace_approved(directory, volumes=None):
         if mark_key(approval) in done:
             # Replaced by a build that left the ledger to the first mount:
             # root it now (idempotent; nothing else is touched).
-            if not ledger_path(directory, volume).exists() and \
-                    (Path(directory) / f'{volume}.aws').exists():
-                try:
+            try:
+                if (reading.absent(ledger_path(directory, volume))
+                        and not reading.absent(Path(directory) / f'{volume}.aws')):
                     Ledger(directory, volume).recover()
                     logging.warning('ETAPE rooted the CLEAN ledger of replaced volume %s', volume)
-                except (RecoveryRequired, OSError, ValueError) as exc:
-                    logging.error('ETAPE ledger of replaced volume %s not rooted: %s', volume, exc)
+            except (RecoveryRequired, OSError, ValueError) as exc:
+                logging.error('ETAPE ledger of replaced volume %s not rooted: %s', volume, exc)
             continue
         try:
             record = replace_one(directory, volume, approval)

@@ -67,13 +67,17 @@ names: give them all.
 
 The configuration is the server's (--config, else ETAPE_CONFIG).  status and
 recall-all ask the management API (--url), with the token file of
---token-file or the one beside the primary library.  No secret is shown.
+--token-file or the one beside the primary library.  One with TLS is
+verified against the system's CAs, or --cafile; --insecure-loopback does not
+verify the certificate of a loopback address (this machine, or inside the
+server's container).  No secret is shown.
 Plain standard library.  Exit status: 0 done; 1 refused, something is not
 right, or the server or the store does not answer; 2 usage.
 """
 import argparse
 import base64
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 import hashlib
 import json
@@ -93,10 +97,13 @@ sys.path[:0] = [str(ROOT / 'python_server'), str(ROOT / 'tools')]
 import per_drive_cloudmanifest as cm  # noqa: E402
 import per_drive_cloudstate as cloudstate  # noqa: E402
 import per_drive_fence as fence  # noqa: E402
+import per_drive_reading as reading  # noqa: E402
 import per_drive_s3 as s3  # noqa: E402
 import per_drive_standalone as standalone  # noqa: E402
 import tape_init  # noqa: E402
-from etape_standalone import DEFAULT_URL, Refused, Unconfigured, read_token, send, token_path  # noqa: E402
+from etape_health import add_tls_options  # noqa: E402
+from etape_standalone import (DEFAULT_URL, Refused, Unconfigured, api_sender, read_token,  # noqa: E402
+                              token_path)
 from per_drive_cloudconfig import CredentialSource, cloud_configuration  # noqa: E402
 from per_drive_config import _read, expand_volumes, load_server_configuration  # noqa: E402
 from per_drive_diskspace import size_text  # noqa: E402
@@ -104,12 +111,14 @@ from per_drive_durability import (Ledger, RecoveryRequired, _compute_evidence, c
                                   replace_file, sync_directory)
 from per_drive_ha import LeaseHeld, check_unleased  # noqa: E402
 from per_drive_layout import ledger_path, state_dir, state_path  # noqa: E402
+from per_drive_fileowner import as_root, give_back, no_folder, tool_owner  # noqa: E402
+from per_drive_owner import Claim, Taken  # noqa: E402
 from per_drive_ownership import FolderLock  # noqa: E402
 from per_drive_process import apply_umask  # noqa: E402
 from per_drive_replacement import QUARANTINE  # noqa: E402
 from per_drive_retained import publish, read as read_entries  # noqa: E402
 from per_drive_scratchsync import FILE as SCRATCH_FILE, PRIVATE, SCRATCH, _valid  # noqa: E402
-from per_drive_storage import StorageRefused, settle  # noqa: E402
+from per_drive_storage import NETWORK, StorageRefused, describe, settle  # noqa: E402
 from per_drive_storeid import FILE as STORE_FILE  # noqa: E402
 from per_drive_times import QUARANTINED, entry_epoch, epoch, utc_stamp  # noqa: E402
 
@@ -162,6 +171,7 @@ def parse(argv=None):
                         help=f'the management API (default {DEFAULT_URL})')
     parser.add_argument('--token-file', type=Path, default=None,
                         help='the API token file (default: the one beside the primary library)')
+    add_tls_options(parser)
     commands = parser.add_subparsers(dest='command', required=True)
     commands.add_parser('probe', help='does the store serve, and how to configure it')
     commands.add_parser('status', help='what the server says of its copies')
@@ -276,9 +286,10 @@ def open_client(settings, **more):
 class Api:
     """The running server's management API."""
 
-    def __init__(self, args, sender):
+    def __init__(self, args, sender, err):
         self.base = args.url.rstrip('/') + '/api/v1'
-        self.token, self.sender = read_token(token_path(args)), sender
+        self.token = read_token(token_path(args))
+        self.sender = sender or api_sender(args, err)
 
     def get(self, path):
         status, answer = self.sender('GET', self.base + path, self.token, None)
@@ -381,10 +392,18 @@ def fault(client, settings, copy, read=False):
         return f'its manifest, without which nothing is built again: {plain(exc)}'
     if (manifest['key'], manifest['image']) != (copy['key'], image):
         return 'its manifest is of another copy'
+    version_id = copy['version_id']
     try:
-        head = client.head(copy['key'], copy['version_id'])
+        try:
+            head = client.head(copy['key'], version_id)
+        except s3.CloudRefused as exc:
+            if version_id is None or exc.code not in s3.NOT_THERE:
+                raise
+            # In a bucket copied from another, the versions are others: the
+            # server too brings the one that is there.
+            version_id, head = None, client.head(copy['key'])
         return (difference(head, image, manifest['checksum'])
-                or (read_whole(client, copy['key'], image, copy['version_id']) if read else None))
+                or (read_whole(client, copy['key'], image, version_id) if read else None))
     except s3.CloudRefused as exc:
         return f'its object cannot be read: {plain(exc)}'
 
@@ -433,8 +452,8 @@ def show_library(name, row, out):
                       f'{ranges(check[what])}', file=out)
 
 
-def status(args, out, sender, **_):
-    view = Api(args, sender).get('/cloud')
+def status(args, out, sender, err, **_):
+    view = Api(args, sender, err).get('/cloud')
     if view['configured']:
         print(f'{view["endpoint"]}, bucket {view["bucket"]}, prefix {view["prefix"] or "(none)"} '
               f'({view["region"]}, {view["storage_class"]}): {view["state"]}', file=out)
@@ -755,7 +774,7 @@ def look_at(client, settings, directory, volume, read=False):
         except RecoveryRequired:
             ledger = None
         latest = ledger.latest if ledger is not None else None
-        on_disk = (Path(directory) / f'{volume}.aws').exists()
+        on_disk = not reading.absent(Path(directory) / f'{volume}.aws')
         only = '' if on_disk else '; ITS IMAGE IS NOT ON THE DISK'
         if (copy['endpoint'], copy['bucket']) != (settings.endpoint, settings.bucket):
             return 'elsewhere', (f'its copy is in bucket {plain(copy["bucket"])} of '
@@ -839,9 +858,9 @@ def room(libraries, needs):
     return reasons
 
 
-def recall_all(args, out, sender, wait, **_):
+def recall_all(args, out, sender, wait, err, **_):
     config, libraries = configuration(args)
-    api = Api(args, sender)
+    api = Api(args, sender, err)
     view = api.get('/cloud')['libraries']
     others = sorted(name for name in view if config.library_named(name) is None)
     if others and args.library is None:
@@ -949,10 +968,16 @@ def follow(api, left, said, out, wait):
 # -- the bucket, as prune and rebuild see it ---------------------------------------------------
 
 def stored_identity(directory):
-    """The store identity in a primary library's folder, or None."""
+    """The store identity in a primary library's folder, or None: it has
+    none, or there is no such folder.  OSError when that is not known: another
+    one would be taken for this server's."""
     try:
-        text = state_path(directory, STORE_FILE).read_text(encoding='ascii').strip().upper()
-    except (OSError, ValueError):
+        text = reading.read_text(state_path(directory, STORE_FILE), 'ascii').strip().upper()
+    except (FileNotFoundError, ValueError):
+        return None
+    except OSError:
+        if reading.present(directory):
+            raise
         return None
     return text if STORE_ID.fullmatch(text) else None
 
@@ -1020,7 +1045,7 @@ def keep_list(directory, offered, unknown):
 def kept_list(directory, library, code):
     """(offered, unknown) of the list that gave this code."""
     try:
-        body = state_path(directory, LIST_FILE).read_bytes()
+        body = reading.read_bytes(state_path(directory, LIST_FILE))
     except FileNotFoundError:
         body = None
     if body is None or _code(body) != code:
@@ -1311,7 +1336,8 @@ def prune(args, out, **_):
         print(refusal, file=out)
         return 0 if args.yes is None else 1
     if work.found and listed is None:
-        code = keep_list(directory, work.offered, work.unknown)
+        with left_to_owner(directory, out, lambda: ((), (state_path(directory, LIST_FILE),))):
+            code = keep_list(directory, work.offered, work.unknown)
         hosts = ''.join(f' --host "{name}"' for name in args.host)
         print('NOTHING WAS DELETED'
               + ('.' if args.yes is None else ': --yes takes the code of a list.')
@@ -1331,6 +1357,21 @@ def prune(args, out, **_):
         else:
             print(f'It is not known whether the bucket keeps versions ({versions})', file=out)
     return 1 if args.yes is not None and work.found and listed is None else 0
+
+
+@contextmanager
+def left_to_owner(directory, out, made):
+    """D217: what is made in here as root is given to the owner of the
+    library's folder, whatever way this ends.  made(): (folders, files)."""
+    owner = tool_owner(directory)
+    try:
+        yield
+    finally:
+        try:
+            give_back(owner, *made())
+        except OSError as exc:
+            print(f"NOTE: files of {directory} are still root's, and the server may not open them "
+                  f'({_reason(exc)}): chown -R {owner[0]}:{owner[1]} {directory}', file=out)
 
 
 # -- rebuild --------------------------------------------------------------------------------
@@ -1425,7 +1466,7 @@ class Rebuild:
         None) for nothing, or (DONE, the ledger's image) when all that it
         lacks is the state of its copy."""
         image, path = self.directory / f'{volume}.aws', ledger_path(self.directory, volume)
-        if os.path.lexists(image):
+        if not reading.absent(image, link=True):
             why = 'its image is in the folder'
             both = f'move both away: {image} and {path}'
             try:
@@ -1868,8 +1909,9 @@ def folder_of(args, data):
     """The configuration file's entry of the library (None: it has none),
     after the folder was checked against the others'."""
     directory = args.into
-    if not directory.is_dir():
-        raise Unconfigured(f'{directory} is not a folder: create it')
+    why = no_folder(directory, ': create it')
+    if why:
+        raise Unconfigured(why)
     own = None
     for entry in data.get('libraries') or ():
         if entry.get('name') == args.library:
@@ -1894,10 +1936,20 @@ def rebuild(args, out, **_):
         folders.insert(0, _folder(args, data['libraries'][0]))
     try:
         check_unleased([SimpleNamespace(name=args.library, tape_directory=folder)
-                        for folder in dict.fromkeys(folders) if folder.is_dir()],
+                        for folder in dict.fromkeys(folders) if reading.present(folder)],
                        emit=lambda event: None)
     except LeaseHeld as exc:
         raise Refused(f'stop the server first: {exc}') from None
+    if as_root() and tool_owner(directory) is None:
+        print(f"NOTE: {directory} is root's, and so will be what is made in it: if the server runs "
+              'as another user,\n  give it the folder before it starts (chown -R)', file=out)
+    with left_to_owner(directory, out, lambda: (
+            (state_dir(directory),),
+            (directory / '.etape-server.lock', *directory.glob('*.aws')))):
+        return _locked_rebuild(args, out, settings, own, primary, directory, folders)
+
+
+def _locked_rebuild(args, out, settings, own, primary, directory, folders):
     lock, client = FolderLock(directory), open_client(settings)
     mask = apply_umask()                            # as the server makes its files
     try:
@@ -1906,7 +1958,9 @@ def rebuild(args, out, **_):
         except PermissionError:
             raise Refused(f'a server holds {directory} (its .etape-server.lock): stop it '
                           'first') from None
-        return _rebuild(args, out, settings, client, own, primary, directory, folders)
+        with ExitStack() as held:
+            return _rebuild(args, out, settings, client, own, primary, directory, folders,
+                            lambda: claim_folder(args.library, directory, lock, held))
     finally:
         client.close()
         lock.close()
@@ -1914,7 +1968,18 @@ def rebuild(args, out, **_):
             apply_umask(mask)
 
 
-def _rebuild(args, out, settings, client, own, primary, directory, folders):
+def claim_folder(library, directory, lock, held):
+    """D212: a folder on network storage is taken as a server takes it, until
+    `held` (an ExitStack) ends: one of another machine that lost its lock with
+    the connection sees it, and stops."""
+    if describe(directory).kind == NETWORK:
+        try:
+            held.enter_context(Claim(library, directory, lock).take()).settle()
+        except Taken as exc:
+            raise Refused(str(exc)) from None
+
+
+def _rebuild(args, out, settings, client, own, primary, directory, folders, claim):
     store = find_store(args, client, settings, folders)
     bucket = Bucket(client, settings, store, args.library)
     print(f'Library {args.library}, from {settings.endpoint}, bucket {settings.bucket}, store '
@@ -1955,6 +2020,7 @@ def _rebuild(args, out, settings, client, own, primary, directory, folders):
         work.ask(build)
         return 1
     fence.make_dir(state_dir(directory), exist_ok=True)
+    claim()
     try:
         for plan, _ in each(client, work.finish, plans, settings.transfers if args.images else 1):
             work.show(plan)
@@ -1989,11 +2055,11 @@ COMMANDS = {'probe': probe, 'status': status, 'verify': verify, 'recall-all': re
             'prune': prune, 'rebuild': rebuild}
 
 
-def main(argv=None, sender=send, out=None, err=None, wait=time.sleep):
+def main(argv=None, sender=None, out=None, err=None, wait=time.sleep):
     out, err = out or sys.stdout, err or sys.stderr
     args = parse(argv)                      # usage errors exit 2 (argparse)
     try:
-        return COMMANDS[args.command](args, out, sender=sender, wait=wait)
+        return COMMANDS[args.command](args, out, sender=sender, wait=wait, err=err)
     except Unconfigured as exc:
         print(f'etape_cloud: {exc}', file=err)
         return 2

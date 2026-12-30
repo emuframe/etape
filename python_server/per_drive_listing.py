@@ -12,6 +12,8 @@ os.scandir with the same filter.
 """
 import os
 
+import per_drive_reading as reading
+
 if os.name == 'nt':
     import ctypes
     from ctypes import wintypes
@@ -38,7 +40,8 @@ if os.name == 'nt':
 def prefix_names(directory, prefix):
     """Every entry name of `directory` that starts with `prefix` (compared
     without case).  FileNotFoundError if the folder does not exist; any other
-    failure is an OSError, never a shorter answer."""
+    failure is an OSError, never a shorter answer, and that of a file server
+    that is not reached no FileNotFoundError (D242)."""
     if not prefix or any(c in prefix for c in '*?<>"/\\'):
         raise ValueError('Invalid listing prefix')
     folded = prefix.casefold()
@@ -51,12 +54,15 @@ def prefix_names(directory, prefix):
     if handle == _INVALID:
         error = ctypes.get_last_error()
         if error == _FILE_NOT_FOUND:
-            if not os.path.isdir(directory):
+            if not reading.present(directory):
                 raise FileNotFoundError(2, 'No such folder', os.fspath(directory))
             return []
         if error == _PATH_NOT_FOUND:
             raise FileNotFoundError(2, 'No such folder', os.fspath(directory))
-        raise ctypes.WinError(error)
+        failed = ctypes.WinError(error)
+        if isinstance(failed, FileNotFoundError):
+            raise reading.unreached(directory) from failed
+        raise failed
     names = []
     try:
         while True:

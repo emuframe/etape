@@ -121,7 +121,7 @@ secciones 2 a 6.
    IODF nuevo** (en IBM Z Development and Test Environment, ademas
    reiniciar el entorno con el mapa de dispositivos nuevo): es el paso mas
    largo de la instalacion, empezarlo el primer dia.
-4. Subir `etape-zos-0.1.4.xmit` en binario a `SYS2.ETAPE.XMIT` (seccion 3)
+4. Subir `etape-zos-0.1.6.xmit` en binario a `SYS2.ETAPE.XMIT` (seccion 3)
    y lanzar `ETAPEINS.jcl`, de la carpeta `zos` de los datos: recibe la
    biblioteca y escribe ETAPECFG, el procedimiento ETAPESRV y el miembro
    PROGET (la APF y las salidas).  Todos sus pasos, RC 0.  Es para una
@@ -199,7 +199,7 @@ que); 2 una respuesta que falta o no vale.
 
 | Pieza | Donde se publica | Destino |
 |---|---|---|
-| Biblioteca de carga de z/OS (los cuatro modulos de abajo) | `etape-zos-0.1.4.xmit`, en la release de GitHub de la version | `hlq.ETAPE.LOADLIB`, autorizada APF |
+| Biblioteca de carga de z/OS (los cuatro modulos de abajo) | `etape-zos-0.1.6.xmit`, en la release de GitHub de la version | `hlq.ETAPE.LOADLIB`, autorizada APF |
 | Procedimiento de la STC | `ETAPESRV_PROC.jcl` | una PROCLIB, miembro `ETAPESRV` |
 | Configuracion (muestra comentada) | `ETAPECFG.cfg` | `hlq.ETAPE.CONFIG(ETAPECFG)` |
 | Trabajos de scratch | `EXPROC.jcl`, `SCRDELTA.jcl`, `SCRDALOC.jcl`, `SCRFULL.jcl` | `hlq.ETAPE.JCL` |
@@ -250,8 +250,10 @@ z/OS es solo el XMIT de cada release.
   entran por un bloque de paso de 8 KB (dos paginas) de CSA que
   queda hasta el IPL (`ETAP569I` al crearlo); un bloque sirve 128 ACTIVATE
   y se reutiliza mientras no cambien el build ni los rangos de unidades.
-  Con mas de 128 bloques (1 MB) sale `ETAP573W`: planificar un IPL.  Por
-  que este punto, que usa ETAPE de z/OS y con que salvaguardas:
+  Con mas de 128 bloques (1 MB) sale `ETAP573W`: planificar un IPL.  El
+  codigo de `IFG019VM` que usan esas E/S corre en una copia de 12 KB en CSA
+  fija, que hace el ACTIVATE y que queda tambien hasta el IPL: la que carga
+  z/OS para las salidas es paginable.  Por que este punto, que usa ETAPE de z/OS y con que salvaguardas:
   `ETAPE_ZOS_INTERFACES.md` (en ingles, `ETAPE_ZOS_INTERFACES.en.md`).
 - **Sin CVTUSER.**  ETAPE no lee ni escribe CVTUSER: sus tablas se
   anclan en los pares name/token de sistema `ZETECT` y `ZETAPEGN`,
@@ -309,7 +311,11 @@ z/OS es solo el XMIT de cada release.
 - **Unidades stand-alone**: sin libreria de SMS ni OAM, pero con dos
   ajustes en z/OS.  Las ACS de SMS: la de STORCLAS deja sin clase el
   esoterico de ETAPE y todo VOL=REF a un data set no SMS (traducir,
-  validar y activar la configuracion de SMS).  DFSMSrmm, si esta: que
+  validar y activar la configuracion de SMS).  Sin lo primero, el fichero
+  nuevo acaba con IGD17045I o en disco; sin lo segundo, el segundo fichero de
+  una cinta, con IGD305I.  Por ejemplo, el primer `WHEN` de la rutina:
+  `WHEN (&UNIT = 'ETAPESA' OR &ANYVOL = 'REF=NS')`, con `SET &STORCLAS = ''`
+  y `EXIT`.  DFSMSrmm, si esta: que
   ignore sus volumenes (por ejemplo `OPENRULE VOLUME(SA*) TYPE(NORMM)
   OUTPUT(IGNORE)` en EDGRMMxx para su prefijo; vale con `F DFRMM,M=xx`).
   Los trabajos nombran siempre ese esoterico en `UNIT=`, tambien al leer
@@ -455,7 +461,7 @@ y lo que no.
 
 De la release de GitHub de la version, en el PC:
 
-- `etape-zos-0.1.4.xmit`: la biblioteca de carga de z/OS (seccion 1).
+- `etape-zos-0.1.6.xmit`: la biblioteca de carga de z/OS (seccion 1).
 - `SHA256SUMS`: la suma SHA-256 de cada fichero de la release.
 
 **Antes de subir nada a z/OS**, comprobar la suma.  En Linux (con
@@ -469,14 +475,14 @@ En Windows (PowerShell), y comparar el `Hash` con la linea del fichero en
 `SHA256SUMS` (las mayusculas no cuentan):
 
 ```
-Get-FileHash -Algorithm SHA256 etape-zos-0.1.4.xmit
+Get-FileHash -Algorithm SHA256 etape-zos-0.1.6.xmit
 ```
 
 Y su procedencia, con la CLI de GitHub (`OWNER/REPO` es el repositorio de
 ETAPE en GitHub):
 
 ```
-gh attestation verify etape-zos-0.1.4.xmit --repo OWNER/REPO
+gh attestation verify etape-zos-0.1.6.xmit --repo OWNER/REPO
 ```
 
 Cada fichero de la release lleva una atestacion de Sigstore que hace el
@@ -506,12 +512,12 @@ comprobacion falla, no subir el fichero.
    ftp <direccion de z/OS>
    binary
    quote site recfm=fb lrecl=80 blksize=3120
-   put etape-zos-0.1.4.xmit 'hlq.ETAPE.XMIT'
+   put etape-zos-0.1.6.xmit 'hlq.ETAPE.XMIT'
    quit
    ```
 
    O con la subida de ficheros de z/OSMF o de Zowe en modo binario (por
-   ejemplo `zowe zos-files upload file-to-data-set etape-zos-0.1.4.xmit
+   ejemplo `zowe zos-files upload file-to-data-set etape-zos-0.1.6.xmit
    "hlq.ETAPE.XMIT" --binary`).
 
 3. Recibirlo en una biblioteca que todavia no existe: RECEIVE la crea con
@@ -638,10 +644,14 @@ https://www.ibm.com/docs/en/zos/3.1.0?topic=pr-lla-parmlib-data-sets-lla-managed
    `tools/` (las herramientas del operador), `deploy/` (el servicio) y el
    fichero `VERSION` (de el lee el servidor su version) con la estructura del repositorio: el servidor sirve la web de `web/dist`,
    junto a `python_server/` (en otro sitio, `--ui-dir`).
-2. Una carpeta por libreria para sus imagenes (el servidor no las crea), y el fichero de
+2. Una carpeta por libreria para sus imagenes (el servidor no las crea; ninguna
+   debajo de una carpeta que se llame `etape-state` o `quarantine`, que son
+   nombres de ETAPE), y el fichero de
    configuracion (`ETAPE_ADMIN_GUIDE.md`, seccion 4.2): cada libreria con
    sus `devices` (las mismas unidades que su rango `UNITS=`), sus
-   volumenes y su capacidad.
+   volumenes y su capacidad.  En Windows, una carpeta creada en la raiz de
+   un disco la leen todos los usuarios de la maquina, y estas tienen las
+   cintas, los usuarios y el token de la API: 5.3 las restringe.
 3. Arrancar el servidor como un servicio, que no depende de una sesion
    de usuario y vuelve a arrancar si falla (5.1 en Linux, 5.3 en
    Windows, 5.2 en Docker).  A mano, para una prueba:
@@ -680,7 +690,9 @@ configuracion o un arranque rechazados, ni el 75, el lease de otro
 servidor), `LimitNOFILE=` suficiente (seccion 2.2), el log rotado en
 `/var/log/etape` y el resto del sistema de solo lectura para el
 (`ProtectSystem=strict`; `ReadWritePaths=`, la carpeta de la configuracion
-y la de cada libreria).  Ajustar las rutas y las opciones del fichero y:
+y la de cada libreria).  Con `RequiresMountsFor=`, las mismas carpetas, el
+servicio arranca despues de que se monten sus discos y para antes de que se
+desmonten.  Ajustar las rutas y las opciones del fichero y:
 
 ```
 sudo useradd --system --home-dir /srv/etape --shell /usr/sbin/nologin etape
@@ -690,6 +702,15 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now etape-server
 python3 tools/etape_health.py --ready
 ```
+
+Una libreria en otro disco de la maquina va en las dos lineas,
+`ReadWritePaths=` y `RequiresMountsFor=`, con un blanco entre carpetas.  Una en
+una carpeta de red no va en ninguna: tiene su linea en `/etc/fstab` y sus
+lineas para el servicio, que esperan al NAS si vuelve mas tarde que la maquina
+(`ETAPE_ADMIN_GUIDE.md`, 4.3.2).  Si falta una carpeta en `ReadWritePaths=`, el
+arranque lo dice (`CANNOT WRITE IN carpeta: Read-only file system`) y acaba con
+codigo 2: el servicio no se reintenta solo.  Anadirla, `systemctl daemon-reload` y
+arrancar otra vez.
 
 `systemctl stop etape-server` es la parada ordenada (SIGTERM: el servidor
 cierra sus sesiones y sus volumenes).  Los eventos JSON y los errores de
@@ -741,19 +762,21 @@ arranque, en el diario: `journalctl -u etape-server`; el log, en
      firewalld, en otra zona, por ejemplo `etape-admin`: z/OS no necesita
      la API ni esos PC el puerto de ETP2).
   5. La web: `https://<servidor>:3495/ui/`.  Por HTTP sin TLS no contesta.
-  6. Las herramientas del operador, tambien por https: `etape_standalone.py`
-     con `--url https://<servidor>:3495` (el nombre de su certificado,
-     firmado por quien la maquina reconozca) y `etape_diag.py` con
-     `--cafile` o `--insecure-loopback` (5.4).  En la maquina del
-     servidor, `etape_health.py` y `etape_diag.py` necesitan tambien la
-     direccion de la API: `--url https://127.0.0.1:3495` (o la variable
-     `ETAPE_API_URL`; con otra direccion que `0.0.0.0` en `--api-host`,
-     esa, y `--cafile`).  La leen de la linea de ordenes del servidor solo
-     en Linux y solo de un servidor del mismo usuario (el servicio corre
-     como `etape`); si no, preguntan a `http://127.0.0.1:3495`, que ya no
+  6. Las herramientas del operador, tambien por https: `etape_standalone.py`,
+     `etape_cloud.py` y `etape_diag.py` con `--url https://<servidor>:3495` (el
+     nombre de su certificado, firmado por quien la maquina reconozca o por la
+     autoridad de `--cafile FICHERO`).  Ninguna usa un proxy.  En la maquina del
+     servidor, todas, y `etape_health.py`, necesitan tambien la
+     direccion de la API: `--url https://127.0.0.1:3495` (con otra direccion
+     que `0.0.0.0` en `--api-host`, esa, y `--cafile`).
+     `etape_standalone.py` y `etape_cloud.py` la toman solo de `--url`.
+     `etape_health.py` y `etape_diag.py` la toman tambien de la variable
+     `ETAPE_API_URL` o, solo en Linux y solo de un servidor del mismo usuario
+     (el servicio corre como `etape`), de la linea de ordenes del servidor.
+     Sin ella, todas preguntan a `http://127.0.0.1:3495`, que ya no
      contesta.  `etape_health.py` no comprueba el certificado en el
-     loopback; `etape_diag.py` necesita alli tambien `--insecure-loopback`
-     (o `--cafile`).  Desde entonces, donde esta guia dice
+     loopback; las otras tres necesitan alli tambien `--insecure-loopback`
+     (o `--cafile`), que solo vale para esta maquina.  Desde entonces, donde esta guia dice
      `etape_health.py --ready` (secciones 6, 7 y 8):
      `python tools/etape_health.py --url https://127.0.0.1:3495 --ready`.
 
@@ -772,20 +795,45 @@ en `/data`.
    construida en `web/dist`):
 
    ```
-   docker build -f docker/Dockerfile -t etape-server:0.1.4 .
+   docker build -f docker/Dockerfile -t etape-server:0.1.6 .
    ```
 
 2. El volumen con la configuracion (`ETAPE_CONFIG=/data/etape.json`) y una
    carpeta por libreria (`tape_directory` es relativo a `/data`).  El
-   formato y un ejemplo de libreria: `ETAPE_ADMIN_GUIDE.md`, 4.2.
+   formato y un ejemplo de libreria: `ETAPE_ADMIN_GUIDE.md`, 4.2.  Con los
+   ficheros preparados en la carpeta actual de la maquina:
+
+   ```
+   docker run --rm -v etape-data:/data --entrypoint mkdir etape-server:0.1.6 -p /data/LIB3490
+   docker run --rm -i -v etape-data:/data --entrypoint sh etape-server:0.1.6 \
+     -c 'umask 077; cat > /data/etape.json' < etape.json
+   docker run --rm -i -v etape-data:/data --entrypoint sh etape-server:0.1.6 \
+     -c 'umask 077; cat > /data/cloud.json' < cloud.json
+   ```
+
+   La primera hace la carpeta de una libreria; la ultima es solo para la nube
+   (`"credentials_file": "cloud.json"`; `ETAPE_ADMIN_GUIDE.md`, 4.3.3).  Lo que
+   se hace asi es del usuario del contenedor, y solo el puede leer los
+   ficheros.  `docker cp` los dejaria de root, y el servidor no podria leer las
+   credenciales.
 
 3. Arrancar.  ETP2 en el puerto 3490 (el `SERVERPORT` de ETAPECFG); la API
    y la web solo en el loopback del contenedor:
 
    ```
    docker run -d --name etape-server --hostname "etape-$(hostname)" \
-     -v etape-data:/data -p 3490:3490 etape-server:0.1.4
+     --restart unless-stopped --stop-timeout 120 \
+     -v etape-data:/data -p 3490:3490 etape-server:0.1.6
    ```
+
+   Con `--restart unless-stopped`, Docker lo vuelve a arrancar si falla y cuando
+   arrancan la maquina o Docker, salvo que alguien lo haya parado.  Sin ella se
+   queda parado.  Con `--stop-timeout 120` tiene tiempo para la parada ordenada,
+   que puede tardar 105 s: sin ella, Docker acaba el proceso a los 10 s de
+   pedirle que pare.  Con una configuracion que el servidor rechaza, el
+   contenedor acaba en el momento, y Docker puede volver a arrancarlo una y otra
+   vez: `docker logs etape-server` dice por que, y `docker stop etape-server` lo
+   deja parado mientras se corrige.
 
    El `--hostname` es el nombre de esta instalacion, y no lo puede tener
    otra: las copias en la nube dicen que maquina las hizo.  Con
@@ -803,6 +851,35 @@ en `/data`.
    mas.  Si el contenedor ya llevaba `TZ`, dejarlo: las horas sin `Z` de la
    0.1.1 se leen con ella (`ETAPE_ADMIN_GUIDE.md`, 4.3).
 
+   **Una libreria en una carpeta de red.**  La carpeta se monta en la maquina, no
+   en el contenedor, con la linea de `ETAPE_ADMIN_GUIDE.md`, 4.3.2, y
+   `uid=1000,gid=1000` en SMB; en NFS tiene que ser del 1000 en el NAS.  El
+   contenedor la recibe con una opcion mas, `-v /mnt/tapes:/data/tapes`, y la
+   libreria lleva `"tape_directory": "tapes/LIB3490"` y `"storage": "network"`.
+
+   - La carpeta tiene que estar montada antes de que Docker arranque el
+     contenedor: una que se monta despues no se ve dentro hasta que el contenedor
+     arranca otra vez (`docker restart etape-server`).  Con
+     `"storage": "network"` el servidor no arranca sobre la carpeta vacia.
+   - Para que Docker espere al NAS cuando arranca la maquina,
+     `sudo systemctl edit docker` con las lineas de esa seccion, sin
+     `ReadWritePaths=`.  Todos los contenedores de la maquina esperan con el.
+   - La carpeta de la libreria, si no esta hecha todavia:
+     `docker run --rm -v etape-data:/data -v /mnt/tapes:/data/tapes --entrypoint mkdir
+     etape-server:0.1.6 -p /data/tapes/LIB3490`.
+   - Para probar la carpeta, como en esa seccion, con el diario en el volumen:
+
+     ```
+     docker exec -it -w /data etape-server python /app/tools/etape_storage.py /data/tapes/LIB3490
+     docker exec -it -w /data etape-server python /app/tools/etape_storage.py /data/tapes/LIB3490 --crash-write diario.txt
+     docker exec -it -w /data etape-server python /app/tools/etape_storage.py /data/tapes/LIB3490 --crash-verify diario.txt
+     ```
+
+     Antes del primer arranque del servidor, lo mismo con
+     `docker run --rm -it -v etape-data:/data -v /mnt/tapes:/data/tapes -w /data
+     --entrypoint python etape-server:0.1.6` en vez de `docker exec -it -w /data
+     etape-server python`.
+
    Las herramientas se usan desde dentro:
    `docker exec etape-server python /app/tools/etape_standalone.py ...` y
    `docker exec -it etape-server python /app/tools/etape_users.py list`
@@ -814,13 +891,16 @@ en `/data`.
    Las de las cintas en red y en la nube (`ETAPE_ADMIN_GUIDE.md`, 4.3.2 y
    4.3.3), igual:
    `docker exec etape-server python /app/tools/etape_cloud.py probe`.  Lo
-   que pide el servidor parado (`rebuild`), en un contenedor aparte con el
-   mismo volumen:
+   que pide el servidor parado (`rebuild`), en un contenedor aparte con los
+   mismos `-v` que el servidor, tambien el de la carpeta de red:
 
    ```
-   docker run --rm -v etape-data:/data --entrypoint python \
-     etape-server:0.1.4 /app/tools/etape_cloud.py rebuild LIBRERIA --into /data/CARPETA
+   docker run --rm -v etape-data:/data -v /mnt/tapes:/data/tapes --entrypoint python \
+     etape-server:0.1.6 /app/tools/etape_cloud.py rebuild LIBRERIA --into /data/tapes/CARPETA
    ```
+
+   Para una libreria que esta en el volumen, sin el segundo `-v` y con
+   `--into /data/CARPETA`.
 
 4. La web y la API desde otras maquinas: hacen falta usuarios y TLS; sin
    usuarios el servidor no abre la API fuera del loopback (lo dice en una
@@ -829,7 +909,7 @@ en `/data`.
 
      ```
      docker run --rm -it -v etape-data:/data --entrypoint python \
-       etape-server:0.1.4 /app/tools/etape_users.py add admin --role admin-seguridad
+       etape-server:0.1.6 /app/tools/etape_users.py add admin --role admin-seguridad
      ```
 
    - Un certificado y su clave en una carpeta que el usuario del
@@ -842,17 +922,31 @@ en `/data`.
 
      ```
      docker run -d --name etape-server --hostname "etape-$(hostname)" \
+       --restart unless-stopped --stop-timeout 120 \
        -v etape-data:/data -v "$PWD/certs:/certs:ro" -p 3490:3490 -p 3495:3495 \
-       etape-server:0.1.4 /data/etape.json --host 0.0.0.0 --port 3490 \
+       etape-server:0.1.6 /data/etape.json --host 0.0.0.0 --port 3490 \
        --api-host 0.0.0.0 --api-port 3495 \
        --api-tls-cert /certs/api.pem --api-tls-key /certs/api.key
      ```
 
    - La web: `https://<maquina>:3495/ui/`.  Por HTTP sin TLS no contesta;
      sin sesion, la API da 401.
-   - Las herramientas, con usuarios, necesitan una clave de servicio:
-     `docker exec etape-server python /app/tools/etape_users.py key admin
-     --file <fichero del token>` (`ETAPE_ADMIN_GUIDE.md`, 7.4).
+   - Las herramientas, con usuarios, necesitan una clave de servicio, de un
+     usuario propio (`ETAPE_ADMIN_GUIDE.md`, 7.4): `admin`, solo con
+     `admin-seguridad`, no toca ninguna cinta.
+
+     ```
+     docker exec -it etape-server python /app/tools/etape_users.py add etape-tools \
+       --role operador --role admin-librerias
+     docker exec etape-server python /app/tools/etape_users.py key etape-tools \
+       --file /data/etape-tools.token
+     ```
+
+   - `etape_cloud.py` y `etape_standalone.py` se usan entonces con la direccion de la
+     API y sin comprobar el certificado, porque la conexion no sale del contenedor;
+     estas opciones van antes de la orden:
+     `docker exec etape-server python /app/tools/etape_cloud.py --url
+     https://127.0.0.1:3495 --insecure-loopback --token-file /data/etape-tools.token status`.
 
 5. Con z/OS detras de NAT (Docker Desktop, WSL), la lista `addresses` de
    un sistema ve la direccion de la NAT, no la de z/OS: proteger la red
@@ -876,7 +970,12 @@ las cuentas locales) y el Python del servidor.
 Hace falta Python 3.11 o posterior instalado para todos los usuarios (por
 ejemplo en `C:\Program Files\Python314`: uno instalado para un solo
 usuario no lo puede ejecutar la cuenta de la tarea).  Desde PowerShell
-como administrador, en la carpeta del servidor:
+como administrador, en la carpeta del servidor.  Si PowerShell no carga el
+script (la ejecucion de scripts esta deshabilitada, o el fichero no esta firmado
+digitalmente), antes, en esa misma ventana,
+`Set-ExecutionPolicy -Scope Process Bypass -Force`: solo vale para esa ventana, y
+hace falta otra vez en cada una nueva (tambien en 7.1).  Una directiva de grupo
+puede impedirlo.
 
 ```
 .\deploy\windows\install-etape-service.ps1 -Install -Configuration D:\ETAPE\data\etape.json `
@@ -896,9 +995,50 @@ como administrador, en la carpeta del servidor:
   permiso en el recurso compartido (`ETAPE_ADMIN_GUIDE.md`, 4.3.2).  La cuenta
   recibe
   Modificar sobre la carpeta de la configuracion y la de cada libreria, y
-  Leer sobre la instalacion; necesita el derecho de iniciar sesion como
-  proceso por lotes, que el Programador de tareas da al registrar la tarea
-  (una directiva de dominio puede quitarlo).
+  Leer sobre la instalacion, y el derecho de iniciar sesion como proceso por
+  lotes si no lo tiene: sin el, Windows no ejecuta nunca la tarea.  Una
+  directiva de la maquina o del dominio puede negarselo, y entonces
+  `-Install` lo dice y para.  Una directiva de dominio que fija quien tiene ese
+  derecho lo vuelve a quitar en su siguiente actualizacion, y la tarea deja de
+  arrancar: incluir la cuenta en esa directiva.
+- Quien lee los datos: la carpeta de la configuracion y la de cada libreria
+  tienen las cintas, los usuarios y el token de la API.  Una que puedan leer
+  todos los usuarios de la maquina (como la creada en la raiz de un disco)
+  queda solo para el sistema, los administradores, quien instala y la cuenta,
+  sin herencia; una cuenta a la que se le dio por su nombre (la de las copias
+  de seguridad, por ejemplo) la conserva.  Una carpeta con otros ficheros que
+  los de ETAPE no se cambia: un aviso lo dice y da la orden (en un servidor de
+  ficheros se hace alli).  A mano, para un servidor que no arranca este script
+  (`etape` es la cuenta con la que corre; en PowerShell como administrador):
+
+  ```
+  icacls D:\ETAPE\data /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "$(whoami):(OI)(CI)F" "etape:(OI)(CI)M" /remove:g "*S-1-1-0" "*S-1-5-11" "*S-1-5-32-545"
+  ```
+
+  El log del servidor dice en cada arranque si otros pueden leer el token:
+  `can be read by other users of this machine`.
+- Quien puede cambiar los programas: la tarea los ejecuta con los permisos de
+  la cuenta.  Una carpeta de instalacion que puedan cambiar todos los usuarios
+  de la maquina (como la creada en la raiz de un disco) les deja solo el
+  derecho a leerla, y lo mismo la carpeta en la que esta (`C:\ETAPE`) y la que
+  tiene dentro los datos: quien pudiera cambiarles el nombre pondria otra en su
+  sitio.  Una con otros ficheros
+  que los de ETAPE, o la de Python, no se cambia: un aviso lo dice y da la orden
+  (en un servidor de ficheros se hace alli).  A mano:
+
+  ```
+  icacls C:\ETAPE\server /inheritance:d
+  icacls C:\ETAPE\server /remove:g "*S-1-1-0" "*S-1-5-11" "*S-1-5-32-545"
+  icacls C:\ETAPE\server /grant "*S-1-5-11:(OI)(CI)RX" "*S-1-5-32-545:(OI)(CI)RX"
+  icacls C:\ETAPE /inheritance:d
+  icacls C:\ETAPE /remove:g "*S-1-1-0" "*S-1-5-11" "*S-1-5-32-545"
+  icacls C:\ETAPE /grant "*S-1-5-11:(OI)(CI)RX" "*S-1-5-32-545:(OI)(CI)RX"
+  ```
+
+  Las tres ultimas, tambien para la carpeta que tiene dentro los datos, si es
+  otra (`D:\ETAPE`), y despues de la orden de los datos: con ella ya no toman
+  nada de la carpeta de encima.
+
 - Los ficheros, en `C:\ProgramData\ETAPE\logs` (`-LogDirectory`):
   `etape-server.log`, el log, rotado a 50 MB con 10 guardados
   (`-LogMaxBytes`, `-LogBackups`), y `etape-console.log`, los eventos JSON
@@ -931,18 +1071,22 @@ opciones nuevas, en un reinicio planificado (sin trabajos de cinta,
 `F ETAPESRV,DEACTIVATE` antes y `F ETAPESRV,ACTIVATE` despues).  Desde
 PowerShell como administrador, en la carpeta del servidor:
 
-1. Anotar las opciones con que se instalo (`-Configuration`, `-Python`,
-   `-LogDirectory` y las del servidor):
-   `(Get-ScheduledTask -TaskName 'ETAPE tape server').Actions | Select-Object Execute, Arguments`.
-   `Execute` es `-Python`; en `Arguments`, la carpeta de `--console-log`
-   es `-LogDirectory`, el fichero tras `--` es `-Configuration`, y lo que
-   le sigue hasta `--log-file`, las opciones del servidor.
+1. Anotar las opciones con que se instalo (la cuenta, `-Configuration`,
+   `-Python`, `-LogDirectory` y las del servidor):
+   `Get-ScheduledTask -TaskName 'ETAPE tape server' | ForEach-Object { $_.Principal.UserId; $_.Actions | Format-List Execute, Arguments }`.
+   La primera linea es la cuenta: `etape` no necesita opcion, `SERVICIO LOCAL`
+   (Windows la da en su idioma) es `-Account 'NT AUTHORITY\LOCAL SERVICE'`, una
+   que creo este script con otro nombre es `-Account NOMBRE`, y cualquier otra se
+   vuelve a dar con `-Credential`, para lo que hace falta su contrasena.  Sin ella, `-Install` usa `etape`.  `Execute` es `-Python`; en
+   `Arguments`, la carpeta de `--console-log` es `-LogDirectory`, el fichero
+   tras `--` es `-Configuration`, y lo que le sigue hasta `--log-file`, las
+   opciones del servidor.
 2. El certificado y su clave en una carpeta que solo lean el sistema,
    los administradores y la cuenta de la tarea (`etape` por defecto), por
    ejemplo `C:\ETAPE\certs`:
 
    ```
-   icacls C:\ETAPE\certs /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "etape:(OI)(CI)R"
+   icacls C:\ETAPE\certs /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "etape:(OI)(CI)R" /remove:g "*S-1-1-0" "*S-1-5-11" "*S-1-5-32-545"
    ```
 
 3. `-Uninstall` (para el servidor de forma ordenada y quita la tarea) y
@@ -1063,7 +1207,7 @@ ensena el ETAPECFG que escribio el instalador (sin el, los rangos
 | `ETAP013E SERVER NOT CONNECTED - ACTIVATE TO RETRY` | z/OS no tiene conexion TCP con el servidor. | Que el servidor este arrancado (`etape_health.py --ready`) y escuchando en la direccion y el puerto de `SERVERIP` y `SERVERPORT` de ETAPECFG (`--host`, `--port`; el primer paso de Puesta en marcha los dice), y que el cortafuegos de su maquina deje entrar ese puerto desde z/OS (2.2).  Despues, otro `F ETAPESRV,ACTIVATE`; no hace falta DEACTIVATE. |
 | `ETAP592E UNIT dddd HELO REFUSED ST=n texto` | El servidor rechazo la sesion; el texto dice por que. | `SYSTEM IDENTITY REQUIRED`, `INVALID SYSTEM IDENTITY` o `UNKNOWN SYSTEM n`: el nombre del sistema no es el del servidor: corregir `SYSTEM=` de ETAPECFG o `systems` de `etape.json`.  `ADDRESS NOT OF SYSTEM n`: z/OS conecta desde una direccion que no esta en `addresses` de ese sistema en `etape.json`: anadirla, con el servidor parado (`ETAPE_ADMIN_GUIDE.md`, 4.2.1).  El log del servidor dice ademas la direccion de la que llego.  `CAPABILITY WORD REQUIRED`: la STC es de un nivel anterior al del servidor: poner los dos al mismo nivel (7). |
 | `ETAP716E MACHINE TYPE tttt NOT ALLOWED FOR THIS BUILD - ACTIVATE REJECTED` | La beta solo se activa en el tipo de maquina 1090: IBM Z Development and Test Environment o un entorno equivalente. | Usarla alli.  `EMULATOR=NO` no tiene soporte y es por cuenta y riesgo de la instalacion (2.3). |
-| `ETAP104E OCE INSTALLATION CHECK FAILED` (con `ETAP105I` y `ETAP082E`) | El `IFG019VM` de ETAPE no es el unico modulo de OCE_VOLUMEMOUNT, OCE_FILESTART y OCE_FILEEND. | Con la STC parada (`P ETAPESRV`), `SET PROG=xx` o las ordenes `SETPROG` de la seccion 4; `D PROG,EXIT` de cada una debe ensenar un solo `IFG019VM`.  Despues, `S ETAPESRV` y `F ETAPESRV,ACTIVATE`.  Si la STC anterior acabo mal (CANCEL, ABEND) desde el ultimo IPL y ninguna otra se ha activado despues, solo anadir las salidas que falten (`SETPROG EXIT,ADD`), sin quitar ningun `IFG019VM`; con `ETAP504E`, `ETAP507E` o `ETAP571E`, seccion 7, "Guardar la biblioteca anterior".  Si `ETAP105I` dice `S=10`, no recargar nada: la misma seccion. |
+| `ETAP104E OCE INSTALLATION CHECK FAILED` (con `ETAP105I` y `ETAP082E`) | El `IFG019VM` de ETAPE no es el unico modulo de OCE_VOLUMEMOUNT, OCE_FILESTART y OCE_FILEEND. | Con la STC parada (`P ETAPESRV`), `SET PROG=xx` o las ordenes `SETPROG` de la seccion 4; `D PROG,EXIT` de cada una debe ensenar un solo `IFG019VM`.  Despues, `S ETAPESRV` y `F ETAPESRV,ACTIVATE`.  Si la STC anterior acabo mal (CANCEL, ABEND) desde el ultimo IPL y ninguna otra se ha activado despues, solo anadir las salidas que falten (`SETPROG EXIT,ADD`), sin quitar ningun `IFG019VM`; con `ETAP504E`, `ETAP507E` o `ETAP571E`, seccion 7, "Guardar la biblioteca anterior".  Si `ETAP105I` dice `S=10`, no recargar nada: la misma seccion.  Con `S=11` las salidas estan bien y faltan 12 KB de ECSA fija para la copia del modulo: liberar ECSA y repetir el ACTIVATE; nada ha cambiado. |
 | `ETAP517W UNIT dddd NOT CONNECTED TO A SUBCHANNEL` | La unidad esta en el IODF pero no tiene subcanal; las demas siguen. | En IBM Z Development and Test Environment, su linea en el mapa de dispositivos (`DEVMAP_EXAMPLE.txt`); despues, reiniciar el entorno con ese mapa y hacer el IPL (2.1). |
 
 ## 7. Actualizar a una version nueva
@@ -1095,26 +1239,33 @@ Despues:
    version en servicio, y despues otra vez el DEACTIVATE.  Tras `ETAP011I`,
    `P ETAPESRV`.
 3. Parar el servidor de cintas: `systemctl stop etape-server` (Linux),
-   `.\deploy\windows\install-etape-service.ps1 -Stop` (Windows) o
+   `.\deploy\windows\install-etape-service.ps1 -Uninstall` (Windows, en
+   PowerShell como administrador y tras anotar las opciones con que se instalo:
+   5.3, "La web desde otro equipo", punto 1; lo para de forma ordenada y quita
+   la tarea) o
    `docker stop -t 120 etape-server` (Docker: 120 s para la parada
-   ordenada; sin `-t`, Docker acaba el proceso a los 10 s).
+   ordenada; sin `-t`, un contenedor hecho sin el `--stop-timeout` de 5.2 se
+   acaba a los 10 s).  Si no acaba y hay una carpeta de red,
+   `ETAPE_ADMIN_GUIDE.md`, 4.3.2.
 4. La copia de seguridad de la seccion 8.
 5. Sustituir por los de la version nueva, en la misma carpeta (las rutas
    del servicio no cambian), el fichero `VERSION` de su raiz (de el lee el
    servidor su version: la de **Acerca de** del punto 8), `python_server/`,
    `web/dist`, `tools/`, `deploy/` y `docker/` con `.dockerignore`, tras
    guardar una copia de la carpeta de la instalacion anterior (por ejemplo
-   `/opt/etape` como `/opt/etape-0.1.3`).  La carpeta de datos no se toca.
+   `/opt/etape` como `/opt/etape-0.1.4`).  La carpeta de datos no se toca.
    En Docker, la imagen nueva se construye desde esa carpeta ya
    sustituida (su `VERSION` va dentro de la imagen) con su version
-   (`docker build ... -t etape-server:0.1.4`), y un contenedor nuevo con el
+   (`docker build ... -t etape-server:0.1.6`), y un contenedor nuevo con el
    mismo volumen (`docker rm etape-server` y el mismo `docker run` con la
-   imagen nueva y, si no lo llevaba, el `--hostname` de 5.2; si llevaba
-   `-e TZ=`, tambien); la imagen anterior se queda.
-6. Arrancar el servidor (`systemctl start etape-server`, `-Start` o el
-   `docker run`) y `python tools/etape_health.py --ready`: `ETAPE READY:
-   OK` (en Docker, con `docker exec`, 5.2; con la API en TLS, con su
-   `--url`, 5.1, punto 6).
+   imagen nueva y, si no los llevaba, el `--hostname`, el `--restart` y el
+   `--stop-timeout` de 5.2; si llevaba `-e TZ=`, tambien); la imagen anterior se
+   queda.
+6. Arrancar el servidor (`systemctl start etape-server`, el `docker run` o, en
+   Windows, `-Install` con la cuenta y las opciones anotadas: mira otra vez quien puede
+   leer los datos y cambiar los programas) y `python tools/etape_health.py
+   --ready`: `ETAPE READY: OK` (en Docker, con `docker exec`, 5.2; con la API
+   en TLS o en otro puerto, con su `--url`, 5.1, punto 6).
 7. En z/OS, con la STC parada: 7.2, puntos 3 a 5.
 8. `S ETAPESRV` y `F ETAPESRV,ACTIVATE`.  `ETAP010I` dice la version de la
    parte de z/OS, y la pagina **Acerca de** de la web la del servidor: las
@@ -1123,8 +1274,8 @@ Despues:
 ### 7.2 La parte de z/OS
 
 1. Descargar, verificar y recibir el XMIT de la version nueva (seccion 3)
-   en una biblioteca nueva, por ejemplo `hlq.ETAPE.V014.LOADLIB` para la
-   0.1.4, y autorizarla APF (seccion 4, punto 1).
+   en una biblioteca nueva, por ejemplo `hlq.ETAPE.V016.LOADLIB` para la
+   0.1.6, y autorizarla APF (seccion 4, punto 1).
 2. Leer las notas de la version: dicen si cambian `IFG019VM` o `ETAPUX20`
    y cualquier otro paso.
 3. Con la STC parada (7.1, punto 2), poner la biblioteca nueva en todo lo
@@ -1146,16 +1297,17 @@ Despues:
   seis ordenes responden `CSV420I`, y `D PROG,EXIT,EN=OCE_VOLUMEMOUNT,DIAG`
   (y lo mismo con `OCE_FILESTART` y `OCE_FILEEND`) muestra un solo
   `IFG019VM`.  El ACTIVATE dice ademas
-  `ETAP107I OCE PROVIDER REPLACED - NEW COPY OF IFG019VM` si la copia nueva
-  esta en otra direccion; si z/OS la carga donde estaba la anterior, no sale
-  y no es un error.  Si la recarga se olvida, ningun mensaje lo dice: esta
+  `ETAP107I OCE PROVIDER REPLACED - NEW COPY OF IFG019VM` si el modulo es
+  otro.  No sale si es el mismo, ni, en la primera actualizacion desde la
+  0.1.4 o una anterior, si z/OS lo carga donde estaba el de antes, y no es un
+  error.  Si la recarga se olvida, ningun mensaje lo dice: esta
   version acepta la copia de una anterior, y entonces falta lo que arregla
   `IFG019VM`.  Esa comprobacion es la unica.  Entre versiones no compatibles, el ACTIVATE se rechaza con `ETAP507E`,
   `ETAP504E` o `ETAP571E`.  Sin IPL.  La STC tiene que haber parado tras un
   DEACTIVATE normal (`ETAP011I`); si acabo mal, el orden es otro (7.3,
   "Guardar la biblioteca anterior").
   Una version nueva puede dejar un bloque de paso nuevo en CSA hasta el
-  IPL (`ETAP569I`; seccion 2.1).
+  IPL (`ETAP569I`; seccion 2.1), y un `IFG019VM` distinto, su copia (12 KB).
 
   ```
   SETPROG EXIT,DELETE,EXITNAME=OCE_VOLUMEMOUNT,MODNAME=IFG019VM
@@ -1325,8 +1477,10 @@ Todo lo del servidor de cintas esta en su carpeta de datos (la del
 instalador: `/srv/etape`, en Windows `%ProgramData%\ETAPE`), salvo lo que
 se dice abajo que esta fuera.  La copia se hace con el
 servidor parado: mientras tanto no sirve cintas.  Sin trabajos de cinta,
-`F ETAPESRV,DEACTIVATE`, parar el servidor (7.1, punto 3), copiar,
-arrancarlo y `F ETAPESRV,ACTIVATE` en la misma STC (sin `P` ni `S`).
+`F ETAPESRV,DEACTIVATE`, parar el servidor (7.1, punto 3; en Windows, aqui con
+`-Stop`, que conserva la tarea, y no `-Uninstall`), copiar,
+arrancarlo (en Windows, `-Start`) y `F ETAPESRV,ACTIVATE` en la misma STC (sin
+`P` ni `S`).
 
 **Que copiar: la carpeta de datos entera.**  Tiene:
 
@@ -1349,9 +1503,9 @@ cada libreria que tenga su `tape_directory` en otro sitio** (un NAS, por
 ejemplo); el `credentials_file` y el `ca_file` de la nube, si estan en otro
 sitio; los ficheros del certificado y la clave de TLS de la API (5.1), y la
 definicion del servicio (la unidad
-`/etc/systemd/system/etape-server.service`, o las opciones de la tarea de
-Windows:
-`(Get-ScheduledTask -TaskName 'ETAPE tape server').Actions | Select-Object Execute, Arguments`,
+`/etc/systemd/system/etape-server.service`, o la cuenta y las opciones de la
+tarea de Windows:
+`Get-ScheduledTask -TaskName 'ETAPE tape server' | ForEach-Object { $_.Principal.UserId; $_.Actions | Format-List Execute, Arguments }`,
 5.3).
 Con `cloud`, las cintas que solo estan en la nube no van en la copia: su
 imagen esta en el bucket.  No borrar alli las copias que necesite una copia
@@ -1368,7 +1522,9 @@ del almacen: guardarla donde solo la lean quienes administran el servidor.
 2. Su dueno y sus permisos: en Linux `chown -R etape:etape /srv/etape`
    (el usuario del servicio); en Windows, `-Uninstall` y otra vez
    `-Install` con las mismas opciones (5.3: da a la cuenta Modificar sobre
-   las carpetas), o `icacls`.
+   las carpetas y se las quita a los demas usuarios de la maquina), o el
+   `icacls` de 5.3: una carpeta que se vuelve a crear tiene los permisos de
+   su disco.
 3. Arrancar el servidor, `python tools/etape_health.py --ready` (con la API
    en TLS, con su `--url`: 5.1, punto 6) y `F ETAPESRV,ACTIVATE`.
 4. Librerias de RMM: lanzar `SCRFULL` (seccion 4, punto 4).  El estado de

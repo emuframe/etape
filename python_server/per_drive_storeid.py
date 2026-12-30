@@ -15,6 +15,7 @@ import secrets
 from pathlib import Path
 
 import per_drive_fence as fence
+import per_drive_reading as reading
 from per_drive_layout import state_path
 
 FILE = '.etape-store-id'
@@ -41,7 +42,7 @@ def store_identity(directory):
             with stream:
                 stream.write((made.hex().upper() + '\n').encode('ascii'))
                 stream.fsync()
-    text = path.read_text(encoding='ascii').strip()
+    text = reading.read_text(path, 'ascii').strip()
     try:
         value = bytes.fromhex(text)
     except ValueError:

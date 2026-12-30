@@ -30,6 +30,7 @@ import aws_format
 import per_drive_cloudstate as cloudstate
 import per_drive_cutorder as cutorder
 import per_drive_fence as fence
+import per_drive_reading as reading
 import per_drive_rollback
 from per_drive_durability import (Ledger, RecoveryRequired, image_evidence, replace_file,
                                   validate_volume)
@@ -300,7 +301,7 @@ def _label_group(stream, volume):
 def first_labels(path, volume):
     """Design 146.5: what the cloud state keeps in "labels" when an image is
     copied: its first label group, in hexadecimal; None without one."""
-    with open(path, 'rb') as stream:
+    with reading.open_read(path) as stream:
         group = _label_group(stream, volume)
     return None if group is None else group.hex()
 
@@ -325,7 +326,7 @@ def label_stub(path, volume):
     initialised the volume; a blank image made every reclaimed volume
     unusable for scratch.  A real scratch cartridge keeps its old labels
     until it is overwritten; so does this one, without the data."""
-    with open(path, 'rb') as stream:
+    with reading.open_read(path) as stream:
         group = _label_group(stream, volume)
         if group is None or (len(stream.read(len(aws_format.AWS_SCRATCH_TRAILER) + 1))
                              <= len(aws_format.AWS_SCRATCH_TRAILER)):
@@ -361,12 +362,12 @@ def _whole_stub(directory, volume, folder):
     earlier version wrote it under this name): from the image that it took to
     `folder`, or from the labels kept of one that is only in the cloud."""
     pending = _pending_stub(directory, volume)
-    data = pending.read_bytes()
+    data = reading.read_bytes(pending)
     if _label_group(io.BytesIO(data), volume) == data:
         return pending
     old = folder / f'{volume}.aws'
-    if old.exists():
-        with open(old, 'rb') as stream:
+    if not reading.absent(old):
+        with reading.open_read(old) as stream:
             stub = _label_group(stream, volume)
     else:
         state = cloudstate.read(directory, volume)
@@ -391,10 +392,10 @@ def _finish_reclaim(directory, volume, now=None):
     for path in volume_files(directory, volume):
         replace_file(path, target / path.name, attempts=cutorder.tries(path))
     replace_file(pending, image, attempts=1)
-    Ledger(directory, volume).recover(atomic=True)
+    Ledger(directory, volume).recover()
     cloudstate.retire_copy(directory, volume, target, now)
     moved = {path.name: {'size': path.stat().st_size, 'sha256': _sha256(path), 'from': 'read'}
-             for path in sorted(target.iterdir()) if path.is_file()}
+             for path in sorted(target.iterdir()) if reading.plain(path)}
     record = {'volume': volume, 't': utc_stamp(now),
               'quarantine': str(target.relative_to(directory)), 'moved': moved,
               'last_record': None, 'resumed': True,
@@ -443,8 +444,8 @@ def reclaim_kind(directory, volume):
     image = directory / f'{volume}.aws'
     try:
         validate_volume(volume)
-        if not image.exists():
-            if _pending_stub(directory, volume).exists():
+        if reading.absent(image):
+            if not reading.absent(_pending_stub(directory, volume)):
                 return ('finish' if cutorder.began(directory, volume, cutorder.RECLAIM)
                         else 'reclaim')
             state = cloudstate.in_cloud(directory, volume)
@@ -471,7 +472,7 @@ def reclaim_one(directory, volume, now=None):
     if cutorder.cut(directory, volume, cutorder.RECLAIM):
         return _finish_reclaim(directory, volume, now)       # D64: a cut one
     cloud = None
-    if not image.exists():
+    if reading.absent(image):
         cloud = cloudstate.in_cloud(directory, volume)
         if cloud is None:
             return None
@@ -495,7 +496,7 @@ def reclaim_one(directory, volume, now=None):
             moved[path.name] = {'size': path.stat().st_size, 'sha256': digest, 'from': source}
             replace_file(path, target / path.name, attempts=cutorder.tries(path))
         replace_file(pending, image, attempts=1)
-    Ledger(directory, volume).recover(atomic=True)
+    Ledger(directory, volume).recover()
     cloudstate.retire_copy(directory, volume, target, now)
     record = {'volume': volume, 't': utc_stamp(now),
               'quarantine': str(target.relative_to(directory)), 'moved': moved,

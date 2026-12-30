@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 
 import per_drive_cloudstate as cloudstate
+import per_drive_reading as reading
 import tape_init
 
 
@@ -67,15 +68,15 @@ def initialize_scratch(directory: Path, volumes: list[str]) -> tuple[int, int]:
     directory = Path(directory).resolve(strict=True)
     created = skipped = 0
     copied = cloudstate.volumes(directory) & set(volumes)
-    lost = sorted(v for v in copied if not (directory / f"{v}.aws").exists()
+    lost = sorted(v for v in copied if reading.absent(directory / f"{v}.aws")
                   and cloudstate.unrooted_copy(directory, v) is not None)
     if lost:
         raise ValueError(cloudstate.rebuild_text(lost[0])
                          + (f' (and {len(lost) - 1} more)' if len(lost) > 1 else ''))
     for volume in volumes:
         path = directory / f"{volume}.aws"
-        if path.exists() or (volume in copied
-                             and cloudstate.in_cloud(directory, volume) is not None):
+        if not reading.absent(path) or (
+                volume in copied and cloudstate.in_cloud(directory, volume) is not None):
             skipped += 1
             continue
         tape_init.write_scratch_tape(path, volume, overwrite=False)

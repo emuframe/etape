@@ -6,8 +6,12 @@ no deadline, so the server kept the unit and answered the successor's HELO
 DEVICE IN USE.  With keepalive the stack probes an idle connection and,
 when the peer stops answering, reports an error on the socket, which ends
 the session as any reset does.  Default (30, 10, 6): the first probe after
-30 s idle, then every 10 s, six unanswered probes: about 90 s.  A live z/OS
-stack answers probes at once, however busy its jobs are.
+30 s idle, then every 10 s, six unanswered probes: about 90 s.  On Linux,
+with a retransmission limit (retransmit(), 120 s by default), that limit
+instead of the six probes: "when used with the TCP keepalive (SO_KEEPALIVE)
+option, TCP_USER_TIMEOUT will override keepalive to determine when to close
+a connection due to keepalive failure" (tcp(7), man-pages; not measured).  A
+live z/OS stack answers probes at once, however busy its jobs are.
 """
 import socket
 import sys

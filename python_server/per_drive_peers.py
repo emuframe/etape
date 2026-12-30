@@ -19,6 +19,7 @@ import threading
 from urllib.parse import urlsplit
 
 import per_drive_fence as fence
+import per_drive_reading as reading
 
 PEERS_FILE = 'etape-peers.json'
 MAX_PEERS = 64
@@ -69,7 +70,7 @@ class Peers:
         """A missing file is no peer; a damaged one too (no trust is safer
         than a wrong one), and it says so."""
         try:
-            data = json.loads(self.path.read_text(encoding='utf-8'))
+            data = json.loads(reading.read_text(self.path))
             peers = [{'name': p['name'], 'url': origin(p['url'])} for p in data['peers']
                      if NAME.fullmatch(p['name'])]
             return peers[:MAX_PEERS]
@@ -86,13 +87,13 @@ class Peers:
         fence.write_atomic(self.path, text.replace('\n', os.linesep).encode('utf-8'),
                            keep_failed=True, attempts=1)
 
+    # Without the lock, which is held while the file is written (D245: every
+    # page asks for the origins): the list is replaced whole, never changed.
     def list(self):
-        with self._lock:
-            return [dict(p) for p in self._peers]
+        return [dict(p) for p in self._peers]
 
     def origins(self):
-        with self._lock:
-            return {p['url'] for p in self._peers}
+        return {p['url'] for p in self._peers}
 
     def add(self, name, url):
         if not isinstance(name, str) or not NAME.fullmatch(name):

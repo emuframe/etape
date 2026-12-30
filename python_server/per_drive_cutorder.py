@@ -23,6 +23,7 @@ import re
 
 import per_drive_cloudstate as cloudstate
 import per_drive_fence as fence
+import per_drive_reading as reading
 from per_drive_durability import Ledger, RecoveryRequired, _compute_evidence
 from per_drive_layout import ledger_path
 from per_drive_times import by_age, folder_stamp
@@ -43,11 +44,7 @@ def pending_file(directory, volume, order):
 
 def _there(path):
     """OSError when that cannot be known: it is neither yes nor no."""
-    try:
-        os.lstat(path)
-    except FileNotFoundError:
-        return False
-    return True
+    return not reading.absent(path, link=True)
 
 
 def _folder(directory, volume, suffix):
@@ -55,8 +52,9 @@ def _folder(directory, volume, suffix):
     its kind, or None.  Not one that has a ledger already while the volume's
     is still in its place: that is of another order, whatever its stamp says
     (the clock may have been put back)."""
-    ledger = ledger_path(directory, volume)
-    folders = by_age((Path(directory) / QUARANTINE).glob(f'*-{volume}{suffix}'))
+    ledger, quarantine = ledger_path(directory, volume), Path(directory) / QUARANTINE
+    folders = by_age(quarantine / entry.name for entry in reading.entries(quarantine)
+                     if entry.name.endswith(f'-{volume}{suffix}'))
     if _there(ledger):
         folders = [folder for folder in folders if not _there(folder / ledger.name)]
     return folders[-1] if folders else None

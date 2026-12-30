@@ -5,8 +5,10 @@ an unreadable ledger or image) or when the ownership catalog marks it
 recovery_required (a session died with uncommitted writes, an operation
 failed).  Every MNTS of it gets RECOVERY until a restart recovers it or
 the manual maintenance repairs it; RMM must not offer it as scratch
-(design 24).  The set is written to one JSON file, replaced atomically
-whenever it changes; the server's RMM agent (per_drive_rmmflow) reads it.
+(design 24).  One whose image or ledger only could not be read, at the start
+too (D240), is read again by itself, and then it is no longer here.  The set
+is written to one JSON file, replaced atomically whenever it changes; the
+server's RMM agent (per_drive_rmmflow) reads it.
 
 A DIRTY ledger alone is not a signal: every volume being written is DIRTY
 between two FSYNs.  Only the server knows which ones have no live owner.
@@ -18,6 +20,7 @@ import threading
 from pathlib import Path
 
 import per_drive_fence as fence
+import per_drive_reading as reading
 from per_drive_times import utc_stamp
 
 SCHEMA = 1
@@ -44,7 +47,7 @@ def read_published(path):
     """(generated, volumes) of one read of the file, or (None, {}) when it
     does not exist.  The guard needs both from the same version (10-10)."""
     try:
-        body = json.loads(Path(path).read_text(encoding='utf-8'))
+        body = json.loads(reading.read_text(path))
     except FileNotFoundError:
         return None, {}
     if body.get('schema') != SCHEMA or not isinstance(body.get('volumes'), dict):
@@ -62,16 +65,21 @@ class RetainedMonitor:
     """
 
     def __init__(self, catalog, path, startup, interval=2.0, scratch=None, unread=None,
-                 waiting=lambda: True):
+                 waiting=lambda: True, readings=None, in_service=lambda volume: False):
         self.catalog = catalog
         self.unread = unread              # D206: the store's verify_unread, before each pass
         self.waiting = waiting            # whether it has something to do
+        self.readings = readings          # D239: the store's, which end with this
+        self.in_service = in_service      # the store's
         self.reader = self.problem = None
         self.scratch = scratch            # D200: its state, written again if that failed
         self.path = Path(path)
         self.interval = interval
         self.volumes = {v: dict(source='startup', reason=str(r), since=utc_stamp())
                         for v, r in startup.items()}
+        # D240: those of the start that wait for their folder are in the
+        # catalog (PerDriveStore.wait_for_folder), until they are read.
+        self.waited = frozenset(startup) & frozenset(catalog.snapshot())
         self.stop = threading.Event()
         self.thread = None
         self.failures = 0
@@ -79,9 +87,20 @@ class RetainedMonitor:
         self.unwritten = False            # the last publication failed: the file is an older one
         self.lock = threading.RLock()     # 32e-3: forget() comes from another thread
 
+    def _refused(self, volume, entry):
+        """D240: whether the start's refusal still holds: not of one that has
+        been read since, nor of one that a session has in service.  entry: its
+        one in the catalog, or None."""
+        if entry is None:
+            return volume not in self.waited
+        return entry['recovery_required'] or not (volume in self.waited
+                                                  or self.in_service(volume))
+
     def current(self):
-        merged = {v: dict(e) for v, e in self.volumes.items() if e['source'] == 'startup'}
-        for volume, entry in self.catalog.snapshot().items():
+        held = self.catalog.snapshot()
+        merged = {v: dict(e) for v, e in self.volumes.items()
+                  if e['source'] == 'startup' and self._refused(v, held.get(v))}
+        for volume, entry in held.items():
             if not entry['recovery_required'] or volume in merged:
                 continue
             owner = entry['owner']
@@ -190,10 +209,13 @@ class RetainedMonitor:
         """per_drive_ha.still_running: the threads that a stop may not leave
         behind a closed store (the reading of an image that has not come back)."""
         return [thread.name for thread in (self.thread, self.reader)
-                if thread is not None and thread.is_alive()]
+                if thread is not None and thread.is_alive()] + (
+                    [] if self.readings is None else self.readings.still_running())
 
     def close(self):
         self.stop.set()
+        if self.readings is not None:
+            self.readings.close()
         if self.thread is not None:
             self.thread.join(timeout=5)
             if self.reader is not None and not self.thread.is_alive():

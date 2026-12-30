@@ -21,6 +21,7 @@ import threading
 
 import per_drive_durability as durability
 import per_drive_fence as fence
+import per_drive_reading as reading
 from per_drive_layout import state_path
 
 STATE = '.etape-evidence'
@@ -72,7 +73,7 @@ def load_counted(directory):
     used to be dropped without a word; their images are read again)."""
     directory = Path(directory)
     try:
-        data = state_path(directory, STATE).read_bytes()
+        data = reading.read_bytes(state_path(directory, STATE))
     except OSError:
         return 0, 0
     try:

@@ -160,6 +160,7 @@ def save_library(tier, library, stop):
             pass
     if library.saved == content:
         return False
+    fence.check(library.directory)          # D223: of who has the folder now, not of this one
     tier.client.put(key, data, stop)
     library.saved = content
     return True

@@ -19,16 +19,17 @@ any point leaves at most an object that no state names, and an upload that
 the next copy, or the next start, aborts by its upload_id.
 """
 import hashlib
-import os
 import threading
 import time
 
 import per_drive_cloudmanifest as cloudmanifest
 import per_drive_cloudstate as cloudstate
 import per_drive_fence as fence
+import per_drive_reading as reading
 import per_drive_s3 as s3
 from per_drive_durability import Ledger, RecoveryRequired
 from per_drive_layout import ledger_path
+from per_drive_reading import stat as stat_of
 from per_drive_s3 import CloudError, CloudRefused, CloudStopped, CloudUnavailable
 from per_drive_scratchsync import first_labels
 from per_drive_tierscan import closed
@@ -116,11 +117,8 @@ class _Watch:
             raise ImageMoved(f'{volume} is not closed')
 
     def _now(self):
-        try:
-            found = os.stat(self.path)
-        except FileNotFoundError:
-            return None
-        return found.st_mtime_ns, found.st_size, found.st_ino
+        found = stat_of(self.path)
+        return None if found is None else (found.st_mtime_ns, found.st_size, found.st_ino)
 
     def check(self):
         now = self._now()
@@ -138,13 +136,14 @@ def read_part(path, start, length, between=lambda: None):
     """The bytes [start, start + length) of an image; EOFError when it ends
     before.  A long part lets go of the file every HOLD seconds, and between()
     ends it before it takes the file again: who wants to rename the image
-    looks for it every 50 ms, and would never find it free in between."""
+    looks for it every 50 ms, and would never find it free in between.  It is
+    asked too before a read that the folder cut is made again."""
     data = bytearray(length)
     view, at = memoryview(data), 0
     while at < length:
         if at:
             between()
-        with open(path, 'rb', buffering=0) as stream:
+        with reading.open_read(path, buffering=0, each=between) as stream:
             stream.seek(start + at)
             limit = time.monotonic() + HOLD
             while at < length:
@@ -170,6 +169,7 @@ def settle(tier, library, volume, stop, pending=None):
         if pending is None:
             return False
     if pending['upload_id']:
+        fence.check(library.directory)      # D223: it may be the copy of who has the folder now
         try:
             tier.client.abort_upload(pending['key'], pending['upload_id'], stop)
         except CloudError as exc:
@@ -212,7 +212,7 @@ class Copy:
             head = self._head(stored, expected)
             made = self._made(head)
             data = self._manifest(made, head, labels)
-            fence.check()
+            fence.check(self.path)
             self.client.put(made['manifest'], data, self.stop)
         except fence.Fenced:
             raise
@@ -282,7 +282,7 @@ class Copy:
                              'names: its copy was aborted')
         labels = first_labels(self.path, self.volume)
         self.watch.check()                  # after the labels: they are of this image too
-        fence.check()
+        fence.check(self.path)
         return labels
 
     def _next(self, start, length):
@@ -307,7 +307,7 @@ class Copy:
         for number, start in enumerate(range(0, size, self.part), 1):
             body = self._next(start, min(self.part, size - start))
             digest.update(body)
-            fence.check()
+            fence.check(self.path)
             parts.append(self.client.put_part(key, upload_id, number, body, self.stop))
             self.progress(min(size, start + self.part))
         labels = self._sure(digest)

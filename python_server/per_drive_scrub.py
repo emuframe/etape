@@ -31,6 +31,7 @@ import per_drive_cloudstate as cloudstate
 import per_drive_durability as durability
 import per_drive_evidence
 import per_drive_fence as fence
+import per_drive_reading as reading
 from per_drive_durability import Ledger, RecoveryRequired
 from per_drive_layout import ledger_path, state_path
 
@@ -62,7 +63,7 @@ class LibraryScrub:
 
     def _load(self):
         try:
-            body = json.loads(self.path.read_text(encoding='utf-8'))
+            body = json.loads(reading.read_text(self.path))
             entries = body.get('volumes', {}) if isinstance(body, dict) else {}
         except FileNotFoundError:
             return {}
@@ -182,7 +183,7 @@ def forget_mismatches(directory, volumes):
 def _append(path, record):
     path = Path(path)
     fence.make_dir(path.parent, exist_ok=True)
-    fence.append_record(path, (json.dumps(record, sort_keys=True) + '\n').encode('utf-8'))
+    fence.append_line(path, (json.dumps(record, sort_keys=True) + '\n').encode('utf-8'))
 
 
 class ImageScrub:

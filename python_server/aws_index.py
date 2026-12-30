@@ -22,6 +22,7 @@ import threading
 
 import aws_format
 import per_drive_progress as progress
+import per_drive_reading as reading
 
 KIND_DATA, KIND_ZLIB, KIND_TM = 0, 1, 2
 
@@ -35,8 +36,8 @@ OPEN_DELAY = 0.05
 
 
 def open_for_reading(path, attempts=None, delay=None, sleep=None):
-    """open(path, 'rb'), retried a bounded number of times on
-    PermissionError only."""
+    """per_drive_reading.open_read(path), retried a bounded number of times
+    on PermissionError only."""
     attempts = OPEN_ATTEMPTS if attempts is None else attempts
     delay = OPEN_DELAY if delay is None else delay
     if sleep is None:
@@ -44,7 +45,7 @@ def open_for_reading(path, attempts=None, delay=None, sleep=None):
         sleep = time.sleep
     for attempt in range(1, attempts + 1):
         try:
-            return open(path, 'rb')
+            return reading.open_read(path)
         except PermissionError:
             if attempt == attempts:
                 raise
@@ -237,7 +238,7 @@ def scan_index(path, evidence):
     image with its evidence.  Its records and size must be the evidence's."""
     index = Index()
     try:
-        with Path(path).open('rb', buffering=0) as stream:
+        with reading.open_read(path, buffering=0) as stream:
             count, size = _walk(stream, 0, 0, None, index, None)
     except OSError as exc:
         raise LoadRefused(f'image unreadable: {exc}') from exc
@@ -352,6 +353,10 @@ class PrefixHasher:
                                         name=f'etape-hash-{self._path.stem}')
         self._thread.start()
 
+    def _wanted(self):
+        if self._cancelled.is_set():
+            raise LoadRefused('hash cancelled')
+
     def _run(self):
         try:
             digest = hashlib.sha256()
@@ -360,7 +365,7 @@ class PrefixHasher:
             buffer = bytearray(min(_CHUNK, max(remaining, 1)))
             view = memoryview(buffer)
             try:
-                with self._path.open('rb', buffering=0) as stream:
+                with reading.open_read(self._path, buffering=0, each=self._wanted) as stream:
                     while True:
                         if position == self._cut and self._cut_digest is None:
                             self._cut_digest = digest.copy()
@@ -378,8 +383,7 @@ class PrefixHasher:
                         self._position = position
             finally:
                 view.release()
-            if self._cancelled.is_set():
-                raise LoadRefused('hash cancelled')
+            self._wanted()
             if digest.hexdigest() != self._expected:
                 raise ImageMismatch('committed image changed')
             self._digest = digest
@@ -629,7 +633,7 @@ class IndexedBlocks:
         if self.persisted > len(self.index) or offset != self.index.end(self.persisted):
             raise LoadRefused('append not where the kept records end')
         appended = Index()
-        with self.path.open('rb', buffering=0) as stream:
+        with reading.open_read(self.path, buffering=0) as stream:
             count, _ = _walk(stream, offset, previous, None, appended, None)
         if count != len(self.tail) or any(
                 (appended.kinds[k] == KIND_TM) != block.is_tapemark

@@ -2,7 +2,7 @@
 
     python tools/etape_storage.py FOLDER [--writers N] [--mb N] [--files N]
                                          [--json OUT]
-    python tools/etape_storage.py FOLDER --crash-write JOURNAL
+    python tools/etape_storage.py FOLDER --crash-write JOURNAL [--max-mb N]
     python tools/etape_storage.py FOLDER --crash-verify JOURNAL
 
 The first form takes about a minute.  It works only inside a folder of its
@@ -22,11 +22,12 @@ own, FOLDER/etape-storage-<id>, which it removes at the end, and says:
 The second and the third try a file server that stops.  --crash-write
 appends numbered records and writes each one's number to JOURNAL, a file on
 a disk of THIS computer, once the flush has ended.  Stop or restart the file
-server meanwhile; the write ends with an error or with Ctrl+C.  When the
-folder is back, --crash-verify reads the records: one that JOURNAL says was
-flushed and is not there means the file server confirms data it has not
-stored, and it must not hold tapes.  Nothing here can try a power cut of the
-file server: only its maker can say that its cache survives one.
+server meanwhile; the write ends with an error, with Ctrl+C or at --max-mb
+(10240: nobody stopped it).  When the folder is back, --crash-verify reads the
+records: one that JOURNAL says was flushed and is not there means the file
+server confirms data it has not stored, and it must not hold tapes.  Nothing
+here can try a power cut of the file server: only its maker can say that its
+cache survives one.
 
 Exit 0: usable.  1: a usage error.  2: do not use this folder.
 """
@@ -47,8 +48,10 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'python_server'))
 
 import per_drive_rawio as rawio  # noqa: E402
+import per_drive_reading as reading  # noqa: E402
 import per_drive_storage as storage  # noqa: E402
 from per_drive_durability import sync_directory  # noqa: E402
+from per_drive_fileowner import no_folder  # noqa: E402
 from per_drive_store import PerDriveStore, group_for  # noqa: E402
 
 BLOCK = 512 * 1024
@@ -79,12 +82,15 @@ def append_flushed(path, blocks, times, failures, group, read_back):
     """`blocks` appends of 512 KB, each opened, written and closed as the
     server stores a write request; every `group` of them, and the last ones,
     are flushed and (read_back) read from the folder and compared, as it does
-    on network storage.  The times are those of a group's end."""
+    on network storage; with the file locked where it locks it (NFS 4).  The
+    times are those of a group's end."""
     data = os.urandom(BLOCK)
     sure = 0
     try:
         for number in range(1, blocks + 1):
             with open(path, 'ab') as stream:
+                if storage.fence.locks_files(path):
+                    storage.fence.lock(stream)
                 stream.write(data)
                 if number % group and number < blocks:
                     continue
@@ -172,6 +178,9 @@ def listing(folder, files):
 def measure(folder, writers, megabytes, files):
     """(the results, the reasons not to use it, the warnings)."""
     where = storage.describe(folder)
+    if where.fstype == storage.AUTOMOUNT:
+        raise OSError(f'{folder}: nothing is mounted on it (an automount that could not mount it): '
+                      'does the file server answer?')
     result = {'folder': str(folder), 'kind': where.kind, 'file_system': where.fstype,
               'source': where.source, 'options': list(where.options)}
     problems = [f'it is mounted with {option}, which can lose data or locks without an error'
@@ -231,10 +240,15 @@ def crash_write(folder, journal, limit=None):
     """Append records until an error, Ctrl+C or `limit`; the last number
     JOURNAL holds is flushed.  Returns (records flushed, the error or None)."""
     path = folder / MARKER
-    with open(path, 'xb'):
-        pass
     number, error = 0, None
     with open(journal, 'x', encoding='ascii') as said:
+        try:
+            with open(path, 'xb'):
+                pass
+        except BaseException:
+            said.close()
+            journal.unlink()                    # it says nothing yet
+            raise
         try:
             while limit is None or number < limit:
                 with open(path, 'ab') as stream:
@@ -265,7 +279,7 @@ def crash_verify(folder, journal):
         past_cache = False
         print('WARNING: this folder is read through the cache of this computer: to be sure, run '
               '--crash-verify from another one')
-    with open(path, 'rb') as stream:
+    with reading.open_read(path) as stream:
         for number in range(1, flushed + 1):
             start = (number - 1) * RECORD_SIZE
             got = (b''.join(rawio.read_back(path, start, start + RECORD_SIZE)) if past_cache
@@ -315,18 +329,28 @@ def main(argv=None):
     parser.add_argument('--json', type=Path, metavar='OUT', help='write the figures to a file')
     parser.add_argument('--crash-write', type=Path, metavar='JOURNAL')
     parser.add_argument('--crash-verify', type=Path, metavar='JOURNAL')
+    parser.add_argument('--max-mb', type=int, default=10240,
+                        help='megabytes at which --crash-write ends by itself (10240)')
     args = parser.parse_args(argv)
-    if not args.folder.is_dir():
-        print(f'etape_storage.py: {args.folder} is not a folder', file=sys.stderr)
+    why = no_folder(args.folder)
+    if why:
+        print(f'etape_storage.py: {why}', file=sys.stderr)
         return 1
     if not (1 <= args.writers <= 256 and 1 <= args.mb <= 65536 and 1 <= args.files <= 100000):
         print('etape_storage.py: --writers is 1-256, --mb 1-65536 and --files 1-100000',
               file=sys.stderr)
         return 1
+    if not 1 <= args.max_mb <= 1048576:
+        print('etape_storage.py: --max-mb is 1-1048576', file=sys.stderr)
+        return 1
     try:
         if args.crash_write:
-            number, error = crash_write(args.folder, args.crash_write)
+            limit = args.max_mb * (1 << 20) // RECORD_SIZE
+            number, error = crash_write(args.folder, args.crash_write, limit)
             print(f'{number} records flushed' + (f'; then: {error}' if error else ''))
+            if number == limit:
+                print(f'It ended at --max-mb {args.max_mb}.  If the file server did not stop '
+                      'meanwhile, nothing was tried: give more')
             print(f'When the folder is back: etape_storage.py {args.folder} --crash-verify '
                   f'{args.crash_write}')
             return 0

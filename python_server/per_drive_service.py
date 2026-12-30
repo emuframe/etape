@@ -33,6 +33,7 @@ from per_drive_ownership import OwnershipError, RecallNeeded, unit_key, unit_lab
 from per_drive_durability import RecoveryRequired
 from per_drive_policy import EligibilityError
 from per_drive_store import StoreUnavailable
+from per_drive_bounded import GIVE_UP, NotNow, bounded
 from per_drive_drain import HandOver
 from per_drive_remount import AUDIT_SLOW_S, Unproven
 from per_drive_times import utc_stamp
@@ -50,6 +51,11 @@ class InTheCloud(RequestError):
     def __init__(self, status, text):
         super().__init__(''.join(c if ' ' <= c <= '~' else '?' for c in str(text))[:256])
         self.status = status
+
+
+class BeingRead(InTheCloud):
+    """D239: a mount not done yet, for the volume is read whole first, after
+    its folder failed: z/OS asks again, as for one that comes from the cloud."""
 
 
 # FD2 (08-10): a compressed WBAS entry the server refuses is kept for
@@ -406,7 +412,9 @@ class DriveService:
             payload = self._dispatch(frame)
             self._log_mount_result(frame, 0)
             return replace(frame, response=True, payload=payload)
-        except (fence.Fenced, HandOver):
+        except (fence.Fenced, HandOver, NotNow):
+            # D208: a folder that does not answer now is no refusal either: the
+            # STC, which loses the session, opens it again and asks again.
             # HA2 (design 103 phase 2, HA2_DESIGN 2.2): no write permit is
             # never answered to z/OS (a status 4 would put a volume on HOLD
             # in RMM): the worker's exception drops the session.  S5 (5): a
@@ -913,6 +921,12 @@ class DriveService:
                 require_image(volume)
             except RecallNeeded as exc:
                 raise self._recall(frame, flags, volume, exc) from exc
+        being_read = getattr(self.store, 'being_read', None)
+        if being_read is not None and len(frame.payload) == 33 and being_read(volume):
+            # As in _recall: a scratch mount takes another candidate, and the
+            # remount of a read recovery (7 bytes) waits in the mount itself.
+            raise BeingRead(1 if flags & MNTS_SCRATCH else STATUS_RECALLING,
+                            f'{volume} IS BEING READ WHOLE: ITS FOLDER HAD FAILED')
         self._refuse_remount_loop(frame, volume)
         catalog = getattr(self.store, 'standalone', None)
         try:
@@ -976,6 +990,8 @@ class DriveService:
         except fence.Fenced:
             raise
         except Exception as error:
+            if isinstance(error, OSError) and getattr(error, 'volume_untouched', False):
+                raise                       # D242: its folder does not say: temporary (D131)
             logging.exception('ETAPE cloud: the recall of %s could not be asked for', volume)
             state, text = cloudstate.REFUSED, f'{exc}: RECALL NOT STARTED ({type(error).__name__})'
         return InTheCloud(STATUS_RECALLING if state == cloudstate.RECALLING else 5, text)
@@ -1336,10 +1352,14 @@ class DriveService:
         reserve = getattr(store, 'reserve_scratch', None)
         if reserve is None:
             result, volume = SCRA_NOT_STANDALONE, None
-        elif self.system is None:
-            result, volume = reserve(device)
         else:
-            result, volume = reserve(device, system=self.system)
+            of = {} if self.system is None else {'system': self.system}
+            try:
+                result, volume = reserve(device, **of)
+            except NotNow as exc:
+                if exc.silent < GIVE_UP:
+                    raise                   # the mount waits (D111)
+                raise RequestError('SCRATCH CANNOT BE READ NOW') from exc
         if result != SCRA_RESERVED:
             logging.info('ETAPE SCRA unit %s: %s', unit_label(unit_key(self.system, device)),
                          'no scratch available' if result != SCRA_NOT_STANDALONE
@@ -1358,12 +1378,16 @@ class DriveService:
         if command == b'RMMQ':
             if payload:
                 raise RequestError('INVALID RMMQ')
-            return per_drive_rmmflow.encode_step(agent.next_step())
+            try:
+                step = bounded(self.store, agent.next_step)
+            except NotNow:
+                step = None
+            return per_drive_rmmflow.encode_step(step)
         try:
             fields = per_drive_rmmflow.decode_result(payload)
         except ValueError as exc:
             raise RequestError('INVALID RMMR') from exc
-        return bytes([agent.result(*fields)])
+        return bytes([bounded(self.store, lambda: agent.result(*fields))])
 
     def _audit(self, payload):
         """M1 (design 42): AUDT, the audit records of the OCE exit, kept
@@ -1399,11 +1423,10 @@ class DriveService:
         for record in records:
             self._remount_opened(epoch, record)
         try:
-            if self.system is None:
-                count = self.store.audit.record(self.device, epoch, records)
-            else:
-                # Design 91a: each record with the system of this session.
-                count = self.store.audit.record(self.device, epoch, records, system=self.system)
+            # Design 91a: each record with the system of this session.
+            of = {} if self.system is None else {'system': self.system}
+            journal = self.store.audit
+            count = bounded(journal, lambda: journal.record(self.device, epoch, records, **of))
         except OSError as exc:
             logging.error('ETP2 AUDT not saved device=%04X: %s', self.device, exc)
             raise RequestError('AUDIT NOT SAVED') from exc
@@ -1439,7 +1462,8 @@ class DriveService:
 
         def retained():
             try:
-                return name in test_refused_volumes() or self.store.retains(name)
+                return (name in test_refused_volumes()
+                        or bounded(self.store, lambda: self.store.retains(name)))
             except OSError as exc:
                 # Not known now (D206): a 4 would take a good volume out of
                 # RMM's scratch; the STC sends the notice again.
@@ -1461,7 +1485,8 @@ class DriveService:
             result = 3
         else:
             try:
-                result = self.store.scratch.released(name, rmm_time=rmm_time)
+                result = bounded(self.store, lambda: self.store.scratch.released(
+                    name, rmm_time=rmm_time))
             except OSError as exc:
                 raise RequestError('SCRATCH STATE NOT SAVED') from exc
         logging.info('ETAPE scratch notice %s%s: %s', name, said,

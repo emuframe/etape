@@ -28,6 +28,7 @@ import json
 import re
 
 import per_drive_fence as fence
+import per_drive_reading as reading
 from per_drive_layout import state_path
 
 AT_END = 'end'
@@ -53,8 +54,7 @@ def record(directory, volume, owner, after=None, first=None, last=False):
                       sort_keys=True) + '\n'
     fence.write_atomic(path(directory, volume), data.encode('ascii'))
     if last:
-        with fence.open_write(path(directory, volume), 'r+b') as stream:
-            stream.fsync()
+        fence.sync_file(path(directory, volume))
 
 
 def forget(directory, volume):
@@ -65,7 +65,7 @@ def read(directory, volume, dirty):
     """Where the writes of the ledger record `dirty` (a DIRTY) began: a
     record, AT_END, or None: not known."""
     try:
-        note = json.loads(path(directory, volume).read_bytes())
+        note = json.loads(reading.read_bytes(path(directory, volume)))
     except (OSError, ValueError):
         return None
     if (not isinstance(note, dict) or note.get('schema') != 1 or not dirty.get('owner')

@@ -60,7 +60,7 @@ English: [`README.md`](README.md).
  +-------------------------------+   por unidad +--------------------------+
 ```
 
-## Beta publica (0.1.4)
+## Beta publica (0.1.6)
 
 ETAPE es una beta: no es para produccion.  El binario de z/OS solo se
 activa, por defecto, en IBM Z Development and Test Environment o en un
@@ -73,7 +73,7 @@ ETAPE no es un producto de IBM; IBM no lo soporta ni lo respalda.
 
 Cada version publicada es una release de GitHub con:
 
-- `etape-zos-0.1.4.xmit`: la parte de z/OS, la biblioteca de carga en
+- `etape-zos-0.1.6.xmit`: la parte de z/OS, la biblioteca de carga en
   formato TSO TRANSMIT (los modulos `ETAPESRV`, `IFG019VM`, `ETAPUX20` y
   `ETAPSCRD`);
 - el servidor de cintas y la web, que son tambien este repositorio;

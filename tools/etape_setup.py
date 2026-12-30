@@ -87,6 +87,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 MIN_PYTHON = (3, 11)
@@ -277,7 +278,9 @@ TEXT = {
                       'administrators and you should read it',
         'acl_kept': 'WARNING: the access of {path} not narrowed: the folder was there with files '
                     'in it.  It holds the tapes, the users and the tools\' key: only the system, '
-                    'the administrators and the service account should read it',
+                    'the administrators and the service account should read it.  The step of the '
+                    'service narrows it when it has only ETAPE\'s files; otherwise, by hand '
+                    '(installation guide, 5.3)',
         'service_skipped': 'not installed (--no-service)',
         'service_off': 'not installed (answer "service": false)',
         'service_cannot': 'not installed: {why}',
@@ -289,6 +292,8 @@ TEXT = {
         'why_platform': 'only Linux with systemd and Windows are prepared',
         'why_spaces': 'a path has blanks, which systemd lines do not take as they are',
         'why_unreadable': 'the account {user} cannot read {path} (put ETAPE in /opt/etape)',
+        'unit_network': ('NOTE: {path} is on network storage: for the service to wait for it when '
+                         'the machine starts, add the lines of ETAPE_ADMIN_GUIDE.en.md, 4.3.2'),
         'service_done': 'installed and started ({how})',
         'ready_ok': '/api/v1/ready: OK, the server serves tapes',
         'ready_not': '/api/v1/ready: NOT READY after {s} s: {detail} (see the log: {log})',
@@ -450,7 +455,8 @@ TEXT = {
         'acl_kept': 'AVISO: no se han restringido los permisos de {path}: la carpeta ya existia y '
                     'tenia ficheros.  Guarda las cintas, los usuarios y la clave de las '
                     'herramientas: solo el sistema, los administradores y la cuenta del servicio '
-                    'deberian leerla',
+                    'deberian leerla.  El paso del servicio los restringe si solo tiene ficheros '
+                    'de ETAPE; si no, a mano (guia de instalacion, 5.3)',
         'service_skipped': 'no instalado (--no-service)',
         'service_off': 'no instalado (respuesta "service": false)',
         'service_cannot': 'no instalado: {why}',
@@ -463,6 +469,9 @@ TEXT = {
         'why_platform': 'solo estan preparados Linux con systemd y Windows',
         'why_spaces': 'una ruta tiene blancos, que las lineas de systemd no toman tal cual',
         'why_unreadable': 'la cuenta {user} no puede leer {path} (poner ETAPE en /opt/etape)',
+        'unit_network': ('AVISO: {path} esta en almacenamiento de red: para que el servicio la '
+                         'espere al arrancar la maquina, anadir las lineas de '
+                         'ETAPE_ADMIN_GUIDE.md, 4.3.2'),
         'service_done': 'instalado y arrancado ({how})',
         'ready_ok': '/api/v1/ready: OK, el servidor sirve cintas',
         'ready_not': '/api/v1/ready: NO LISTO tras {s} s: {detail} (ver el log: {log})',
@@ -1401,8 +1410,10 @@ def restrict_windows_folder(folder, talk):
     if who:
         grants.append(f'{domain}\\{who}:(OI)(CI)F' if domain else f'{who}:(OI)(CI)F')
     try:
+        # /inheritance:r leaves what every user was given on it by name.
         done = subprocess.run(['icacls', str(folder), '/inheritance:r', '/grant:r', *grants,
-                               '/Q'], capture_output=True, text=True, timeout=60)
+                               '/remove:g', '*S-1-1-0', '*S-1-5-11', '*S-1-5-32-545', '/Q'],
+                              capture_output=True, text=True, timeout=60)
         detail = (done.stdout + done.stderr).strip().splitlines()[-1:] if done.returncode else None
     except (OSError, subprocess.SubprocessError) as exc:
         detail = [str(exc)]
@@ -1435,8 +1446,9 @@ def drop_restart(path):
     """The configuration without "service" (its restart command), the rest
     as the API left it (the volumes it added); True when the file has none
     now, False when it could not be rewritten (then it keeps it)."""
+    from per_drive_reading import read_text
     try:
-        data = json.loads(Path(path).read_text(encoding='utf-8'))
+        data = json.loads(read_text(path))
         if data.pop('service', None) is not None:
             write_text(path, json.dumps(data, indent=1) + '\n')
     except (OSError, ValueError):
@@ -1545,7 +1557,8 @@ class TemporaryServer:
         self.stop()
 
     def post(self, path, body):
-        token = self.token_file.read_text(encoding='ascii').strip()
+        from per_drive_reading import read_text
+        token = read_text(self.token_file, 'ascii').strip()
         request = urllib.request.Request(self.url + path, data=json.dumps(body).encode('utf-8'),
                                          method='POST')
         request.add_header('Authorization', f'Bearer {token}')
@@ -1572,7 +1585,8 @@ def add_volumes(server, lib, talk):
     listed = volumes_of(lib['first_volume'], lib['volumes'])
     standalone = lib['mode'] == 'standalone'
     batch = STANDALONE_BATCH if standalone else LIBRARY_BATCH
-    path = f'/api/v1/libraries/{lib["name"]}/volumes'
+    # D229: a name may hold a '#', which would cut the path there.
+    path = f'/api/v1/libraries/{urllib.parse.quote(lib["name"], safe="")}/volumes'
     for start in range(0, len(listed), batch):
         part = listed[start:start + batch]
         body = ({'first': part[0], 'count': len(part)} if standalone
@@ -1654,6 +1668,17 @@ def server_arguments(answers):
             '--api-port', str(answers['api_port'])]
 
 
+def on_network(folder):
+    """Whether that folder is on network storage (Linux)."""
+    if not sys.platform.startswith('linux'):
+        return False
+    import per_drive_storage
+    try:
+        return per_drive_storage.describe(folder).kind == per_drive_storage.NETWORK
+    except OSError:
+        return False
+
+
 def render_unit(answers, python, root=ROOT, template=UNIT_TEMPLATE):
     """deploy/systemd/etape-server.service with this installation's paths
     and ports (its hardening as it is).  SetupError when a path has blanks
@@ -1673,6 +1698,8 @@ def render_unit(answers, python, root=ROOT, template=UNIT_TEMPLATE):
         (r'^WorkingDirectory=.*$', f'WorkingDirectory={root}'),
         (r'^Environment=ETAPE_CONFIG=.*$', f'Environment=ETAPE_CONFIG={configuration}'),
         (r'^ExecStart=(?:.*\\\n)*.*$', exec_start),
+        (r'^RequiresMountsFor=.*$', f'# RequiresMountsFor= is not here: {data} is one.'
+         if on_network(data) else f'RequiresMountsFor={data}'),
         (r'^ReadWritePaths=.*$', f'ReadWritePaths={data}'),
         (r'^ProtectHome=.*$', f'ProtectHome={"read-only" if home else "yes"}'),
     ]
@@ -1714,6 +1741,8 @@ def install_systemd(answers, talk):
         unit = render_unit(answers, python)
     except PathBlanks as exc:
         raise SetupError(f'{talk.t("why_spaces")}: {exc}') from None
+    if on_network(data):
+        talk.say(talk.t('unit_network', path=data))
     try:
         pwd.getpwnam(SERVICE_USER)
     except KeyError:
@@ -1749,10 +1778,33 @@ def windows_command(answers, python, installer=WINDOWS_INSTALLER):
 
 
 def install_windows(answers, talk):
-    command = windows_command(answers, service_python())
-    _run(['powershell.exe', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
-          '-Command', command], timeout=600)
+    # Only the text of its error, not where in the script it was.
+    command = (f'try {{ {windows_command(answers, service_python())} }} '
+               'catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }')
+    try:
+        done = subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-ExecutionPolicy',
+                               'Bypass', '-Command', command], capture_output=True, timeout=600)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise SetupError(f'powershell.exe: {exc}') from None
+    # What it says is for who installs: which folder it narrowed, which it
+    # did not, and the orders to do it.
+    for line in console_text(done.stdout).splitlines():
+        if line.strip():
+            talk.say(f'  {line.rstrip()}')
+    if done.returncode != 0:
+        raise SetupError(' '.join(console_text(done.stderr).split())
+                         or f'{WINDOWS_INSTALLER.name}: exit status {done.returncode}')
     return f'scheduled task "{TASK}"'
+
+
+def console_text(raw):
+    """What a Windows program wrote to a pipe: in the console's code page."""
+    import ctypes
+    page = ctypes.windll.kernel32.GetConsoleOutputCP() if os.name == 'nt' else 65001
+    try:
+        return raw.decode(f'cp{page}' if page else 'oem', 'replace')
+    except LookupError:
+        return raw.decode('utf-8', 'replace')
 
 
 def remote_addresses(answers, talk=None):
@@ -2079,6 +2131,8 @@ def install(answers, passwords, talk, way, why):
             unit_path = data / f'{SERVICE}.service'
             try:
                 write_text(unit_path, render_unit(answers, service_python()))
+                if on_network(data):
+                    talk.say(talk.t('unit_network', path=data))
             except SetupError:
                 unit_path = None
         manual = manual_lines(answers, talk, unit_path)

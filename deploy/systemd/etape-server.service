@@ -36,6 +36,11 @@
 Description=ETAPE tape server (Emuframe Tape Server)
 After=network-online.target
 Wants=network-online.target
+# The folders of ReadWritePaths= below: the disks they are on are mounted
+# before the start, and unmounted after the stop.  Not a network folder: if
+# it is not there when the machine starts, its mount fails and nothing starts
+# this service again.  The lines that wait for it: ETAPE_ADMIN_GUIDE.md, 4.3.2.
+RequiresMountsFor=/srv/etape
 StartLimitIntervalSec=600
 StartLimitBurst=5
 
@@ -65,7 +70,8 @@ LogsDirectoryMode=0750
 NoNewPrivileges=yes
 ProtectSystem=strict
 # The configuration's folder and every library's folder (the server writes
-# the configuration too, from the API): a library elsewhere goes here too.
+# the configuration too, from the API): a library elsewhere goes here too, and
+# in RequiresMountsFor= above if it is on a disk of this machine.
 ReadWritePaths=/srv/etape
 ProtectHome=yes
 PrivateTmp=yes

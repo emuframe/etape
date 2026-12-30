@@ -24,6 +24,7 @@ import threading
 import time
 
 import per_drive_cloudstate as cloudstate
+import per_drive_reading as reading
 import tape_init
 from per_drive_cloudstate import BOTH, CLOUD, DISK, MISSING
 from per_drive_durability import Ledger, RecoveryRequired
@@ -48,19 +49,14 @@ _STATE = re.compile(r'\.([A-Z0-9]{6})\.etape-(ledger|cloud|index)', _FOLD)
 
 
 def _names(directory):
-    try:
-        with os.scandir(directory) as entries:
-            yield from entries
-    except FileNotFoundError:
-        return
+    """D242: a file server that is not reached is an OSError, not a library
+    without tapes."""
+    return reading.entries(directory)
 
 
 def _key(path):
-    try:
-        found = os.stat(path)
-    except FileNotFoundError:
-        return None
-    return found.st_mtime_ns, found.st_size
+    found = reading.stat(path)
+    return None if found is None else (found.st_mtime_ns, found.st_size)
 
 
 def _seconds(key):
@@ -105,6 +101,16 @@ class Inventory:
         self._blank = {}            # volume: (key, bool)
         self._signs = 0             # of life of who has the lock
         self._unseen = set()        # the files that gave an error to the last scan
+        self._stated = False        # etape-state has been there
+
+    def _is_there(self):
+        """OSError when etape-state has been there and is not: a mount point
+        without its disk is a folder too, and an empty one."""
+        state = state_dir(self.directory)
+        if self._stated:
+            reading.absent(state, state)
+        else:
+            self._stated = reading.present(state)
 
     def _alive(self):
         """The one that has the lock goes on."""
@@ -138,6 +144,7 @@ class Inventory:
         a file), looked at now.  A file that gives an error is its volume's;
         OSError when the folder does, or every one of them."""
         with self._turn(patience):
+            self._is_there()
             present, orders, leaving = set(), set(), {}
             found, unseen = {'ledger': {}, 'cloud': {}, 'index': {}}, {}
             for entry in _names(self.directory):
@@ -149,15 +156,17 @@ class Inventory:
                 elif ((match := cloudstate._LEFTOVER.fullmatch(entry.name))
                       and match.group(2) == 'evict'):
                     leaving[match.group(1)] = entry.name
-            for entry in _names(state_dir(self.directory)):
+            state = state_dir(self.directory)
+            for entry in _names(state):
                 self._alive()
                 if match := _STATE.fullmatch(entry.name):
                     volume, kind = match.group(1).upper(), match.group(2).lower()
                     try:
                         at = entry.stat()
-                    except FileNotFoundError:
-                        continue
                     except OSError as exc:
+                        if isinstance(exc, FileNotFoundError) and reading.absent(
+                                state / entry.name):
+                            continue                # it was removed after it was listed
                         unseen[entry.name] = volume, exc
                         found[kind][volume] = self._last_seen(volume, kind)
                         continue
@@ -201,10 +210,11 @@ class Inventory:
         return self._rows.get(volume)
 
     def look(self, volume):
-        """One volume's Row, looked at now."""
+        """One volume's Row, looked at now; OSError when that is not known."""
         with self._turn():
+            self._is_there()
             indexed = _key(state_path(self.directory, f'.{volume}.etape-index'))
-            row = Row(volume, (self.directory / f'{volume}.aws').exists(),
+            row = Row(volume, not reading.absent(self.directory / f'{volume}.aws'),
                       cloudstate.pending_order(self.directory, volume),
                       _key(ledger_path(self.directory, volume)),
                       _key(cloudstate.path(self.directory, volume)),
@@ -302,7 +312,8 @@ def quarantine_of(root, volume, image):
         return None
     for folder in reversed(by_age(folders)):
         try:
-            last = (folder / f'.{volume}.etape-ledger').read_bytes().rstrip(b'\n').rpartition(b'\n')
+            data = reading.read_bytes(folder / f'.{volume}.etape-ledger')
+            last = data.rstrip(b'\n').rpartition(b'\n')
             kept = json.loads(last[2])['record']['image']
             if all(kept[name] == image[name] for name in cloudstate.IMAGE):
                 return folder.name

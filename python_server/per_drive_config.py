@@ -2,8 +2,10 @@
 from dataclasses import dataclass, replace
 import ipaddress
 import json
+import os
 from pathlib import Path
 import re
+import stat
 
 from aws_format import MAX_BLOCK, MAX_BLOCK_3590
 from per_drive_cloudconfig import (CloudConfiguration, LibraryCloud, cloud_configuration,
@@ -13,6 +15,7 @@ from per_drive_diskspace import DiskSpacePolicy, disk_space_policy
 from per_drive_policy import (DRIVE_MEDIA, IBM_CAPACITY, MAX_UNITS, LibraryPolicy,
                               valid_capacity)
 from per_drive_protocol import CONTROL_DEVICE, SYSTEM_NAME, VERSION
+import per_drive_reading as reading
 from per_drive_remount import RemountPolicy, remount_policy
 import per_drive_storage
 
@@ -368,7 +371,7 @@ LIBRARY_REQUIRED = LIBRARY_KEYS - {'capacity_bytes'}
 
 
 def _read(path):
-    return json.loads(Path(path).read_text(encoding='utf-8-sig'), object_pairs_hook=_unique_object)
+    return json.loads(reading.read_text(path, 'utf-8-sig'), object_pairs_hook=_unique_object)
 
 
 def key_problems(found, required, allowed):
@@ -417,7 +420,12 @@ def _globals(data):
                 remount_loop=remount_policy(data.get('remount_loop')))
 
 
-def _directory(path, value, name=None):
+class FolderUnreached(ValueError):
+    """The folder of a library cannot be looked at now.  Nothing is wrong in
+    the file, and the folder is not to be created: it is tried again."""
+
+
+def _directory(path, value, name=None, storage=None):
     owner = f'Library {name}: ' if name else ''
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f'{owner}Invalid tape_directory')
@@ -425,14 +433,24 @@ def _directory(path, value, name=None):
     if not directory.is_absolute():
         directory = path.parent / directory
     try:
-        directory = directory.resolve(strict=True)
-    except FileNotFoundError:
+        found = directory.resolve(strict=True)
+        is_folder = stat.S_ISDIR(os.stat(found).st_mode)
+    except OSError as exc:
+        missing = isinstance(exc, FileNotFoundError)
+        if reading.passing(exc, directory) or missing and reading.present(directory):
+            raise FolderUnreached(f'{owner}tape_directory "{value}" ({directory}) cannot be looked '
+                                  f'at now ({exc.strerror or exc}): does its file server answer?'
+                                  ) from exc
+        if not missing:
+            raise
         # P2-4: the folder named, never a traceback.
-        raise ValueError(f'{owner}tape_directory "{value}" ({directory}) does not exist: create '
-                         'it (the server does not)') from None
-    if not directory.is_dir():
+        raise ValueError(f'{owner}tape_directory "{value}" ({directory}) does not exist: '
+                         + ('is its network folder mounted?  If it is, create it'
+                            if storage == per_drive_storage.NETWORK else 'create it')
+                         + ' (the server does not)') from None
+    if not is_folder:
         raise ValueError(f'{owner}tape_directory "{value}" must be a directory')
-    return directory
+    return found
 
 
 def expand_volumes(entries, allow_empty=False):
@@ -702,8 +720,8 @@ def _library(path, data, shared, known=None, cloud=None):
                      ehpct_capacity_bytes=ehpct_capacity,
                      base_media='HPCT' if drive_type == '3590' else 'CST',
                      max_block=max_block)
-    return LibraryConfiguration(_directory(path, data['tape_directory'], name), policy, name=name,
-                                library_id=library_id, drive_type=drive_type,
+    return LibraryConfiguration(_directory(path, data['tape_directory'], name, storage), policy,
+                                name=name, library_id=library_id, drive_type=drive_type,
                                 eccst_volumes=lists['ECCST'], ehpct_volumes=lists['EHPCT'],
                                 standalone=standalone, systems=systems,
                                 scratch_threshold=threshold, storage=storage, cloud=copies,
@@ -817,7 +835,7 @@ def save_server_configuration(path, data, before_replace=None):
         config = load_server_configuration(temporary)
         if before_replace is not None:
             before_replace(config)
-        fence.write_atomic(path.with_name(path.name + '.prev'), path.read_bytes())
+        fence.write_atomic(path.with_name(path.name + '.prev'), reading.read_bytes(path))
 
     fence.write_atomic(path, (json.dumps(data, indent=1) + '\n').encode('utf-8'),
                        verify=verify, attempts=1)

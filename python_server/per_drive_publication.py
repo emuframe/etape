@@ -9,6 +9,7 @@ import json
 import logging
 
 import per_drive_fence as fence
+import per_drive_reading as reading
 from per_drive_listing import prefix_names
 from per_drive_durability import (RecoveryRequired, _file_identity, carry_evidence, present,
                                   image_evidence, leftover, replace_file, sync_directory)
@@ -89,7 +90,7 @@ evidence is exactly the committed one (Ledger.adopt_renamed_publication).
         # Only an evidenced predecessor can be an interrupted publication.
         # Unknown external writes must not be overwritten as recovery.
         # D131 (#405): a torn last append (no newline) is no evidence.
-        with ledger.path.open('rb') as stream:
+        with reading.open_read(ledger.path) as stream:
             known = any(dict(json.loads(line)['record']['image'], name=stable.name) == previous
                         for line in stream if line.endswith(b'\n'))
         if not known:
@@ -99,8 +100,7 @@ evidence is exactly the committed one (Ledger.adopt_renamed_publication).
     source = directory / committed['name']
     identity = _file_identity(source)
     replace_file(source, stable)
-    with fence.open_write(stable, 'r+b') as stream:
-        stream.fsync()
+    fence.sync_file(stable)
     sync_directory(directory)
     if (not carry_evidence(identity, stable, expected)
             and image_evidence(directory, volume, stable.name) != expected):

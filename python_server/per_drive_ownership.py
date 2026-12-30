@@ -1,15 +1,18 @@
 """Staged M1 ownership primitives. No implicit persistence or recovery claims."""
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 import errno
 import os
 import math
 from pathlib import Path
 import re
+import struct
+import sys
 import threading
 import time
 import uuid
 
+import per_drive_reading as reading
 from per_drive_protocol import CONTROL_DEVICE
 
 
@@ -34,43 +37,110 @@ def _posix_try_lock(fd):
     description, so closing another descriptor of the same file in this
     process (folder_lock_held does) does not let it go, and the system
     lets it go when the process ends, as msvcrt.locking does on Windows.
-    A lock held elsewhere is PermissionError on both systems."""
+    A lock held elsewhere is PermissionError on both systems (D214: an SMB
+    folder answers EACCES, the others EAGAIN)."""
     import fcntl
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError as exc:
+    except (BlockingIOError, PermissionError) as exc:
         raise PermissionError(errno.EACCES, 'Folder lock held by another process') from exc
+
+
+def _try_lock(fd):
+    """The folder lock taken now on this open file; PermissionError: it is
+    held elsewhere."""
+    if os.name == 'nt':
+        import msvcrt
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+    else:
+        _posix_try_lock(fd)
+
+
+def _nobody_has(fd, directory):
+    """D212: whether the file server says that nobody has the folder lock
+    that this open file holds; False when it cannot be asked.  Linux: with
+    F_GETLK, whose owner is the process and not the open file, so that our own
+    flock is another's (NFS and SMB; a local disk does not know of a flock and
+    says that nobody has it).  Windows: with another open file."""
+    if os.name == 'nt':
+        return not folder_lock_held(directory)
+    if sys.platform != 'linux':
+        return False
+    import fcntl
+    # struct flock: type, whence, start, length (0: to the end), pid
+    ask = struct.pack('hhqqi4x', fcntl.F_WRLCK, os.SEEK_SET, 0, 0, 0)
+    try:
+        answer = fcntl.fcntl(fd, fcntl.F_GETLK, ask)
+    except OSError as exc:
+        if exc.errno in (errno.EINVAL, errno.ENOLCK, errno.ENOSYS, errno.ENOTSUP, errno.EACCES):
+            return False
+        raise
+    return struct.unpack_from('h', answer)[0] == fcntl.F_UNLCK
 
 
 class FolderLock:
     """Descriptor-held lock of a tape store (msvcrt on Windows, flock
-    elsewhere). Never writes/truncates/deletes its file."""
+    elsewhere). Never writes/truncates/deletes its file.  D212: on network
+    storage it goes with the connection to the file server: per_drive_owner
+    looks at it (held) and takes it again (retake), in one thread."""
     def __init__(self, directory):
         self.directory = Path(directory).resolve(strict=True)
         self.fd = None
 
+    def _open(self):
+        fd = os.open(self.directory / '.etape-server.lock', os.O_CREAT | os.O_RDWR, 0o600)
+        os.set_inheritable(fd, False)
+        return fd
+
     def acquire(self):
         if self.fd is not None:
             raise OwnershipError('Folder lock already acquired')
-        fd = os.open(self.directory / '.etape-server.lock', os.O_CREAT | os.O_RDWR, 0o600)
+        # D212: the SMB client of Linux gives two open files of one kind one
+        # handle, and closing either lets the lock of both go at the file
+        # server: a start that is refused never opens the file that way.
+        if os.name != 'nt' and folder_lock_held(self.directory):
+            raise PermissionError(errno.EACCES, 'Folder lock held by another process')
+        self._lock(self._open())
+        return self
+
+    def _lock(self, fd):
         try:
-            os.set_inheritable(fd, False)
-            if os.name == 'nt':
-                import msvcrt
-                os.lseek(fd, 0, os.SEEK_SET)
-                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-            else:
-                _posix_try_lock(fd)
+            _try_lock(fd)
         except BaseException:
             os.close(fd)
             raise
         self.fd = fd
-        return self
+
+    def held(self):
+        """D212: True: it is held, as far as this system can tell.  False: it
+        had gone, and this same open file has it again.  OSError: it is lost
+        with the connection (or it cannot be told now): retake()."""
+        if self.fd is None:
+            raise OSError(errno.EBADF, 'The folder lock is lost')
+        os.fsync(self.fd)           # SMB: the handle of a lost connection is not valid
+        if not _nobody_has(self.fd, self.directory):
+            return True
+        _try_lock(self.fd)          # harmless when it is held: it stays
+        return _nobody_has(self.fd, self.directory)     # still: a system that cannot tell
+
+    def retake(self):
+        """D212: the lock with the file opened again.  The lost one is closed
+        only when the folder answers: to this system it is still held.
+        PermissionError: it is held elsewhere (at the file server, maybe by the
+        lost connection); any other OSError: not now."""
+        fd = self._open()
+        lost, self.fd = self.fd, None
+        if lost is not None:
+            with suppress(OSError):
+                os.close(lost)
+        self._lock(fd)
 
     def close(self):
-        if self.fd is not None:
-            os.close(self.fd)
-            self.fd = None
+        fd, self.fd = self.fd, None
+        if fd is not None:
+            with suppress(OSError):         # one of a lost connection may say so
+                os.close(fd)
 
     def __enter__(self):
         return self.acquire()
@@ -82,42 +152,73 @@ class FolderLock:
 def folder_lock_held(directory):
     """Design 103 (review of S3, F1): whether another process holds the
     FolderLock of `directory` (a server without "ha").  Its lock file is
-    never made (no file: nobody holds it) nor written; its byte is tried
-    and let go at once.  D203: opened for reading and writing, for NFSv4
-    refuses an exclusive lock of a file opened to read (EBADF).  D128 (#401): the same off Windows, with
-    flock (a lock of another open file description, this process's own
-    included, is held)."""
+    never made (no file, by the word of the folder: nobody holds it) nor
+    written; its byte is tried and let go at once.  D203: opened for reading
+    and writing, for NFSv4 refuses an exclusive lock of a file opened to read
+    (EBADF).  D128 (#401): the same off Windows, with flock (a lock of another
+    open file description, this process's own included, is held)."""
     # O_BINARY exists only on Windows.
     path = Path(directory) / '.etape-server.lock'
     try:
         if os.name == 'nt':
             fd = os.open(path, os.O_RDWR | os.O_BINARY)
         else:
-            fd = os.open(path, os.O_RDWR)
+            fd = os.open(path, os.O_RDWR | os.O_SYNC)   # D212: a handle of its own (acquire)
     except FileNotFoundError:
-        return False
-    if os.name != 'nt':
-        import fcntl
-        try:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                return True
-            fcntl.flock(fd, fcntl.LOCK_UN)
+        if reading.absent(path):
             return False
-        finally:
-            os.close(fd)
-    import msvcrt
+        raise reading.unreached(path) from None
     try:
-        os.lseek(fd, 0, os.SEEK_SET)
         try:
-            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-        except OSError:
-            return True
-        os.lseek(fd, 0, os.SEEK_SET)
-        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            _try_lock(fd)
+        except OSError as exc:
+            if os.name == 'nt' or isinstance(exc, PermissionError):
+                return True
+            raise
+        if os.name == 'nt':
+            import msvcrt
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_UN)
         return False
     finally:
+        os.close(fd)
+
+
+class Turn:
+    """D211: who works on a file that several processes of this machine
+    share, one at a time: `with turn:`, a lock of the file `path`, which has
+    nothing in it.  TimeoutError after WAIT seconds.  It is opened each time:
+    one kept open is lost with the connection to its folder."""
+    WAIT = 5.0
+    EVERY = 0.02
+
+    def __init__(self, path):
+        self.path, self._fd = path, None
+
+    def __enter__(self):
+        fd = os.open(self.path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            end = time.monotonic() + self.WAIT
+            while True:
+                try:
+                    _try_lock(fd)
+                    break
+                except PermissionError:
+                    if time.monotonic() >= end:
+                        raise TimeoutError(errno.ETIMEDOUT, 'Another process has it',
+                                           str(self.path)) from None
+                time.sleep(self.EVERY)
+        except BaseException:
+            os.close(fd)
+            raise
+        self._fd = fd
+        return self
+
+    def __exit__(self, *_):
+        fd, self._fd = self._fd, None
         os.close(fd)
 
 

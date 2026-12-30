@@ -47,9 +47,9 @@ import per_drive_diskspace as diskspace
 import per_drive_fence as fence
 from per_drive_cloudstate import RECALLING, REFUSED
 from per_drive_diskspace import size_text
-from per_drive_durability import (Ledger, RecoveryRequired, confirm_written, record_evidence, replace_file,
-                                  sync_directory)
-from per_drive_s3 import CloudError, CloudRefused, CloudStopped, CloudUnavailable
+from per_drive_durability import (Ledger, RecoveryRequired, absent, confirm_written,
+                                  record_evidence, replace_file, sync_directory)
+from per_drive_s3 import CloudError, CloudRefused, CloudStopped, CloudUnavailable, NOT_THERE
 from per_drive_tiercopy import go_on, last_record
 from per_drive_tierscan import closed
 from per_drive_times import utc_stamp
@@ -62,6 +62,7 @@ STILL = 30 * 60
 REMEMBERED = 30
 AGAIN, AGAIN_MAX = 2, 30            # seconds: the first wait after a failure, doubled each time
 BUSY = 0.25                         # seconds between two tries to hold the volume
+ENOUGH = 20 << 30                   # the most that a recall for a waiting mount leaves free (D222)
 MOUNT, ORDER, QUEUE = 'mount', 'order', 'queue'
 
 
@@ -107,7 +108,9 @@ class Recalls:
     # -- who asks
 
     def ask(self, library, volume, why):
-        """(RECALLING, how far it is) or (REFUSED, why it will not come)."""
+        """(RECALLING, how far it is) or (REFUSED, why it will not come).
+        OSError (volume_untouched, as the store's): its folder does not say
+        now where the tape is, which is no reason that it will not."""
         tier, key = self.tier, (library.name, volume)
         with tier.cond:
             now = tier.monotonic()
@@ -126,6 +129,9 @@ class Recalls:
             self._room(library, copy['image']['size'], waited=why != QUEUE)
         except NoRecall as exc:
             return REFUSED, str(exc)
+        except OSError as exc:
+            exc.volume_untouched = True
+            raise
         with tier.cond:
             now = tier.monotonic()
             if tier.closing.is_set():
@@ -158,15 +164,16 @@ class Recalls:
                       key=lambda job: (not job.waited(now), job.number))
 
     def _wanted(self, library, volume):
-        """The copy to bring, read now; None: its image is on the disk."""
+        """The copy to bring, read now; None: its image is on the disk.
+        OSError: its folder does not say."""
         directory = library.directory
         try:
             ledger = Ledger(directory, volume)
             state = cloudstate.in_cloud(directory, volume, ledger)
-        except (RecoveryRequired, OSError):
+        except RecoveryRequired:
             state = None
         if state is None:
-            if (directory / f'{volume}.aws').exists():
+            if not absent(directory / f'{volume}.aws'):
                 return None
             raise NoRecall(self._why_not(directory, volume))
         copy, where = state['copy'], self.tier.where
@@ -178,13 +185,10 @@ class Recalls:
     @staticmethod
     def _why_not(directory, volume):
         """Of a volume that is neither on the disk nor in the cloud."""
-        try:
-            latest = last_record(directory, volume)
-            if (cloudstate.pending_order(directory, volume) and closed(latest, volume)
-                    and cloudstate.is_current(cloudstate.read(directory, volume), latest['image'])):
-                return cloudstate.half_way_text(volume)
-        except OSError:
-            pass
+        latest = last_record(directory, volume)
+        if (cloudstate.pending_order(directory, volume) and closed(latest, volume)
+                and cloudstate.is_current(cloudstate.read(directory, volume), latest['image'])):
+            return cloudstate.half_way_text(volume)
         return f'{volume} HAS NO CURRENT COPY IN THE CLOUD'
 
     # -- the room
@@ -197,6 +201,13 @@ class Recalls:
             return policy.critical_percent
         evict = library.cloud.evict
         return min(policy.warn_percent, 100 if evict is None else evict.start_percent)
+
+    def _reserve(self, library, total, waited):
+        """The bytes that a recall leaves free.  D222: for one that somebody
+        waits for, at most ENOUGH: 5 % of a disk of 8 TB is 400 GB, and a
+        mount was refused with room for hundreds of tapes."""
+        left = total * (100 - self._most(library, waited)) / 100
+        return min(left, ENOUGH) if waited else left
 
     def _short(self, library, size, job=None, waited=True):
         """(the bytes that are missing to bring `size`: 0 or less, none; the
@@ -222,7 +233,7 @@ class Recalls:
                          if (other.waited(now) and (job is None or other.running) if waited
                              else job is None or other.running or other.waited(now)))
             free += sum(other.bytes for other in quiet)
-        return size + coming + total * (100 - self._most(library, waited)) / 100 - free, quiet
+        return size + coming + self._reserve(library, total, waited) - free, quiet
 
     @staticmethod
     def _device(library):
@@ -452,14 +463,15 @@ class Recalls:
 
     def _download(self, job, temporary):
         """The SHA-256 of the object, which is in the temporary file, synced."""
-        tier, copy = self.tier, job.copy
+        tier = self.tier
         digest, stop = hashlib.sha256(), tier.stopper()
         with tier.cond:
             job.bytes = 0
-        with fence.open_write(temporary, 'wb') as out:
+        # own_name: no lock, which a long silence of a NAS takes away, and the
+        # rest of the download with it.
+        with fence.open_write(temporary, 'wb', own_name=True) as out:
             def rest():
-                for piece in tier.client.get(copy['key'], job.bytes, job.size - job.bytes,
-                                             copy['version_id'], stop):
+                for piece in self._pieces(job, stop):
                     self._give_way(job)
                     out.write(piece)
                     digest.update(piece)
@@ -470,6 +482,20 @@ class Recalls:
             tier.worked(job.library, 'recall')
             out.fsync()
         return digest.hexdigest()
+
+    def _pieces(self, job, stop):
+        """What is left of the object.  In a bucket copied from another store
+        its version is another one (D216): the one that is there, and the sum
+        says whether it is the tape."""
+        copy = job.copy
+        for version_id in dict.fromkeys((copy['version_id'], None)):
+            try:
+                yield from self.tier.client.get(copy['key'], job.bytes, job.size - job.bytes,
+                                                version_id, stop)
+                return
+            except CloudRefused as exc:
+                if version_id is None or exc.code not in NOT_THERE:
+                    raise
 
     def _publish(self, job, temporary):
         """The image in its place; NoRecall when the volume is no longer the

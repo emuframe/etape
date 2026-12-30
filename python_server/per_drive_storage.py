@@ -23,10 +23,12 @@ import uuid
 import per_drive_durability as durability
 import per_drive_fence as fence
 import per_drive_rawio as rawio
+import per_drive_reading as reading
 from per_drive_layout import state_dir
 
 LOCAL, NETWORK, UNKNOWN = 'local', 'network', 'unknown'
 KINDS = (LOCAL, NETWORK)                        # what a configuration may say
+AUTOMOUNT = 'autofs'            # what a folder is on until somebody enters it
 
 # kind; fstype and source as the system names them; options: the mount
 # options (Linux), () elsewhere; mounted: the mount point or drive.
@@ -83,13 +85,25 @@ def kind_of(fstype):
     return LOCAL if fstype in LOCAL_TYPES else UNKNOWN
 
 
+def _mountinfo():
+    try:
+        with open('/proc/self/mountinfo', encoding='utf-8', errors='surrogateescape') as stream:
+            return stream.read()
+    except OSError:
+        return ''
+
+
 def _describe_posix(path, mountinfo):
     if mountinfo is None:
+        found = _describe_posix(path, _mountinfo())
+        if found.fstype != AUTOMOUNT:
+            return found
+        # D219: a stat does not mount what an automount has; opening it does.
         try:
-            with open('/proc/self/mountinfo', encoding='utf-8', errors='surrogateescape') as stream:
-                mountinfo = stream.read()
+            os.scandir(path).close()
         except OSError:
-            return Storage(UNKNOWN, '', '', (), '')
+            pass                        # it stays an automount: settle() says it
+        mountinfo = _mountinfo()
     found = None
     for mounted, fstype, source, options in parse_mountinfo(mountinfo):
         inside = path == mounted or path.startswith(mounted.rstrip('/') + '/')
@@ -139,6 +153,10 @@ def settle(name, directory, declared=None, storage=None):
     likely a mount point with nothing mounted: served, it would be an empty
     library, and then a second one."""
     storage = describe(directory) if storage is None else storage
+    if storage.fstype == AUTOMOUNT:
+        raise StorageRefused(
+            f'LIBRARY {name}: NOTHING IS MOUNTED ON {directory} (AN AUTOMOUNT THAT COULD NOT MOUNT '
+            'IT): DOES THE FILE SERVER ANSWER?')
     if declared == NETWORK and storage.kind == LOCAL:
         raise StorageRefused(
             f'LIBRARY {name}: "storage" IS "network" BUT {directory} IS ON A LOCAL FILE SYSTEM '
@@ -165,6 +183,21 @@ def takes_groups(storage):
     return FAMILY.get(storage.fstype) != 'nfs'
 
 
+def drops_unlocked(storage):
+    """D223: whether the system throws away what was written under a lock that
+    was lost, with an error for who wrote it.  NFS 4 (measured, kernel 6.18):
+    each write carries its lock.  NFS 3 has the locks apart, and SMB sends all
+    of it when the connection is back."""
+    return storage.fstype == 'nfs4'
+
+
+def own_shared_lock_refuses(storage):
+    """D211: whether a process cannot make exclusive the shared lock of a
+    range that it has, as SQLite does to write: the SMB client of Linux takes
+    the shared one for another's."""
+    return FAMILY.get(storage.fstype) == 'cifs'
+
+
 # -- what the store needs of it ----------------------------------------------------
 
 CHECK_PREFIX = '.etape-storage-check-'
@@ -181,13 +214,29 @@ def _write(path, data, mode='xb'):
         stream.fsync()
 
 
+def _read_while_locked(path):
+    """Whether a file that is locked and written is read by another open file,
+    as the store reads an image that it is writing."""
+    with fence.open_write(path, 'r+b', own_name=True) as stream:
+        if not fence.lock(stream):
+            return False
+        stream.write(b'4')
+        stream.fsync()
+        try:
+            return b''.join(rawio.read_back(path, 0, 1)) == b'4'
+        except OSError:
+            return False
+
+
 def check(directory):
     """Try in `directory`/etape-state, with small files of its own, what the
     store does with an image and a ledger: create exclusively, append and
     flush, rename over a file, and the identity after a rename.  Returns the
     milliseconds it took and whether a file can be read past this system's
     cache (design 150; not every file system has it, and the store then
-    flushes each write); StorageRefused with the first thing that fails."""
+    flushes each write); StorageRefused with the first thing that fails.  Where
+    a lock keeps a late write out (drops_unlocked), the files of the folder
+    are locked from here on while they are written."""
     folder = state_dir(directory)
     started = time.monotonic()
     step = 'CREATE A FOLDER'
@@ -227,12 +276,14 @@ def check(directory):
         durability.replace_file(first, second)
         durability.sync_directory(folder)
         _expect(not first.exists(), 'the old name is still there')
-        with open(second, 'rb') as stream:
-            _expect(stream.read() == b'1' * 4096 + b'2' * 4096, 'its bytes are wrong')
+        _expect(reading.read_bytes(second) == b'1' * 4096 + b'2' * 4096, 'its bytes are wrong')
         step = 'KEEP A FILE\'S SIZE AND TIME IN A RENAME'
         after = os.stat(second)
         _expect((before.st_size, before.st_mtime_ns) == (after.st_size, after.st_mtime_ns),
                 'they changed')
+        step = 'WRITE A FILE THAT IS LOCKED'
+        if drops_unlocked(describe(directory)) and _read_while_locked(second):
+            fence.lock_files(directory)
     except fence.Fenced:
         raise
     except OSError as exc:

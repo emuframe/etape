@@ -16,9 +16,11 @@ anywhere, for everyone for 5 (D84, below).
 A role is a set of permissions; every route of the API names one (76.5).
 While the file has no user the API keeps the single token of 53b (76.6).
 """
+import contextlib
 from dataclasses import dataclass
 import hashlib
 import hmac
+import logging
 import os
 import re
 import secrets
@@ -26,7 +28,11 @@ import sqlite3
 import threading
 import time
 
+from per_drive_bounded import NotNow
 import per_drive_fence as fence
+import per_drive_storage
+from per_drive_ownership import Turn
+import per_drive_reading as reading
 
 PERMISSIONS = frozenset({
     'read', 'audit.read', 'adminlog.read', 'volume.scratch', 'volume.replace', 'volume.add',
@@ -118,6 +124,16 @@ class AuthError(Exception):
         self.lock = lock
 
 
+class DatabaseAway(AuthError):
+    """D245: the users database does not answer, or gives an error, now.  It is
+    never a reason to let anybody in, nor a refusal of who asks: 503."""
+
+    def __init__(self):
+        super().__init__(503, 'The users cannot be looked at now: the folder of the first '
+                              'library, where they are, does not answer.  Try later (a change '
+                              'asked for now may still be made when it answers)')
+
+
 @dataclass(frozen=True)
 class Principal:
     """Who is asking: a user (by a session or a service key), or the single
@@ -204,7 +220,7 @@ def _owner_only(path):
     """D132 (#406): the users database and its journal files 0600 on POSIX
     (SQLite makes -wal and -shm with the database's own mode), whatever
     the umask of the process that made them."""
-    if os.name == 'nt':
+    if not fence.POSIX:
         return
     for name in (str(path), *(str(path) + suffix for suffix in ('-wal', '-shm', '-journal'))):
         try:
@@ -212,6 +228,41 @@ def _owner_only(path):
                 fence.restrict(name)
         except FileNotFoundError:
             continue
+
+
+class _OneAtATime(Turn):
+    """D211: the lock of a database that SQLite opens with none (nolock=1).
+    It reads the file's change counter as each transaction begins, with a lock
+    or without, so what another process wrote is seen."""
+    def __enter__(self):
+        try:
+            return super().__enter__()
+        except TimeoutError as exc:             # as SQLite says it, after as long
+            raise sqlite3.OperationalError('database is locked') from exc
+
+
+def _leave_wal(path):
+    """D211: a database that a server on a local disk left in WAL mode, which
+    SQLite does not open without its locks: its two version bytes (18 and 19
+    of the file, 2 for WAL) are made 1, which is all there is to it when its
+    -wal file is empty or gone."""
+    try:
+        with reading.open_read(path) as stream:
+            if 2 not in stream.read(20)[18:]:
+                return
+    except FileNotFoundError:
+        return
+    wal = path.with_name(path.name + '-wal')
+    found = reading.stat(wal)
+    if found is not None and found.st_size:
+        raise sqlite3.OperationalError(
+            f'{path.name} has changes that are only in {wal.name}, of a server that did not end '
+            'well: open it once where that server had it (etape_users.py list), and bring it again')
+    with fence.open_write(path, 'r+b') as stream:
+        stream.seek(18)
+        stream.write(b'\1\1')
+        stream.fsync()
+    fence.remove(wal, missing_ok=True)
 
 
 class UserStore:
@@ -223,6 +274,10 @@ class UserStore:
             raise ValueError(f'journal_mode is one of {", ".join(JOURNAL_MODES)}')
         self.clock = clock
         self.path = path
+        # D245: in the API, who bounds the wait for the database
+        # (per_drive_bounded.Bounded); a tool waits for it as long as it takes.
+        self.orders = None
+        self.some = None                # has_users(), as it was last seen; None, never
         # D84: failed logins by (user, address) and by address, in memory.
         self._throttle = threading.Lock()
         self._pairs = {}                # (name, address): [failures, locked_until]
@@ -230,14 +285,29 @@ class UserStore:
         fence.make_dir(path.parent, parents=True, exist_ok=True)
         self._lock = threading.Lock()
         self._keys_lock = threading.Lock()  # REV7 P3-2: count and insert of an own key together
+        # D211: in an SMB folder mounted on Linux SQLite cannot use its own
+        # locks: it takes none, and each read and each transaction has ours.
+        self._turn = contextlib.nullcontext()
+        database, uri = str(path), {}
+        if per_drive_storage.own_shared_lock_refuses(
+                per_drive_storage.describe(path.parent.resolve())):
+            self._turn = _OneAtATime(path.with_name(path.name + '.lock'))
+            journal_mode = 'DELETE'
+            database, uri = path.absolute().as_uri() + '?nolock=1', {'uri': True}
+        with self._turn:
+            if uri:
+                _leave_wal(path)
+            self._open(database, uri, path, journal_mode)
+
+    def _open(self, database, uri, path, journal_mode):
         # HA2 (design 103 phase 2): the database is opened and changed under
         # the write permit (per_drive_fence: sqlite_connect, sqlite_write).
-        self._db = fence.sqlite_connect(str(path), timeout=5, isolation_level=None,
-                                        check_same_thread=False)
+        self._db = fence.sqlite_connect(database, path, timeout=5, isolation_level=None,
+                                        check_same_thread=False, **uri)
         _owner_only(path)               # D132: before its journal files are made
         # A journal mode cannot change inside a transaction: these three
         # run as before, after one check.
-        with fence.sqlite_write(self._db, transaction=False):
+        with fence.sqlite_write(self._db, transaction=False, path=path):
             mode = self._db.execute(f'PRAGMA journal_mode={journal_mode}').fetchone()[0]
             if journal_mode == 'DELETE' and str(mode).upper() != 'DELETE':
                 # Still WAL (another connection holds it): never WAL on a share.
@@ -254,22 +324,46 @@ class UserStore:
         with self._lock:
             self._db.close()
 
+    def _asked(self, work):
+        """work(), alone in the database; with `orders`, DatabaseAway when it
+        does not end in time or its folder gives an error."""
+        def alone():
+            with self._lock, self._turn:
+                return work()
+        if self.orders is None:
+            return alone()
+        try:
+            return self.orders.run(alone)
+        except fence.Fenced:
+            raise
+        except (OSError, sqlite3.OperationalError) as exc:
+            if not isinstance(exc, NotNow):             # that one is said once by orders
+                logging.error('ETAPE users database: %s', exc)
+            raise DatabaseAway() from exc
+
     def _rows(self, sql, *args):
-        with self._lock:
-            return self._db.execute(sql, args).fetchall()
+        return self._asked(lambda: self._db.execute(sql, args).fetchall())
 
     def _write(self, *statements):
         """Statements (sql, args) in one transaction (BEGIN IMMEDIATE, any
         error a ROLLBACK, COMMIT), the permit checked before BEGIN and
         before COMMIT."""
-        with self._lock:
-            with fence.sqlite_write(self._db):
+        def write():
+            with fence.sqlite_write(self._db, path=self.path):
                 for sql, args in statements:
                     self._db.execute(sql, args)
+        self._asked(write)
 
     # -- users -----------------------------------------------------------
     def has_users(self):
-        return bool(self._rows('SELECT 1 FROM users LIMIT 1'))
+        """A user is never deleted: once there is one, it is asked no more
+        (D245: every request of the API asks)."""
+        if not self.some:
+            if self._rows('SELECT 1 FROM users LIMIT 1'):
+                self.some = True
+            elif self.some is None:
+                self.some = False
+        return self.some
 
     def _user(self, name):
         rows = self._rows('SELECT name, hash, active, failures, locked_until FROM users '

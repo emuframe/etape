@@ -273,6 +273,12 @@ The "cloud" of the server and of a library is changed only in the
 configuration file (400 for a body that names it): whoever changed the
 endpoint would send the tapes somewhere else.
 
+D245: the users database, the admin journal and the audit journal are in the
+folder of the first library.  While it does not answer, what needs one of them
+is a 503 in FIRST_WAIT (AUDIT_WAIT) seconds: with users, every request but
+/health, /ready and /auth; without them, the changes and the two journals.  The
+API's lines of the admin journal wait and are written when it does.
+
 It reads what the libraries publish (configuration, session catalog,
 scratch state, retained set, audit journal, disk space); it never touches
 the ETP2 path.  A bad request is answered with an error and never stops the
@@ -293,22 +299,29 @@ import stat
 import sys
 import threading
 import time
+from collections import deque
+from contextlib import contextmanager, suppress
 from functools import partial
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import ThreadingHTTPServer
 from pathlib import Path, PurePosixPath
 from urllib.parse import parse_qs, unquote, urlsplit
 
+from per_drive_access import read_by_others
+from per_drive_answer import AnsweringHandler, ClientGone
 from per_drive_audit import _files as audit_files, _parse as audit_parse, volume_or_none
+from per_drive_bounded import Bounded, NotNow
 from per_drive_config import (_read, expand_volumes, load_server_configuration,
                               save_server_configuration)
 import per_drive_cloudconfig as cloudconfig
 import per_drive_durability
 import per_drive_fence as fence
 import per_drive_lab
+import per_drive_reading as reading
 from per_drive_durability import EvidenceAborted, RecoveryRequired
 from per_drive_drain import DrainRefused, drain_fields
 from per_drive_layout import ledger_path, state_dir, state_path
 from per_drive_look import Look
+from per_drive_ownership import Turn
 from per_drive_policy import CARTRIDGE, DRIVE_MEDIA, IBM_CAPACITY, LibraryPolicy, describe_devices
 import per_drive_scratchsupply as scratchsupply
 import per_drive_storage
@@ -324,8 +337,8 @@ import per_drive_rollback
 from per_drive_replacement import approvals
 from per_drive_rmmflow import RmmAgent
 from per_drive_peers import PeerError, Peers
-from per_drive_users import (AuthError, SECURITY_ROLE, UserStore, check_name, check_password,
-                             check_roles, token_principal)
+from per_drive_users import (AuthError, DatabaseAway, SECURITY_ROLE, UserStore, check_name,
+                             check_password, check_roles, token_principal)
 from per_drive_tier import OrderRefused
 from per_drive_webfiles import NOT_BUILT, WebFiles, WebNotServed
 
@@ -342,6 +355,7 @@ UI_TYPES = {'.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charse
 # 74c: who asks for a change, as the web sends it (a name, not a secret).
 OPERATOR = re.compile(r'[A-Za-z0-9 ._@-]{1,32}')
 ADMIN_FILE = re.compile(r'etape-admin-(\d{6})\.jsonl')
+ADMIN_TURN = 'etape-admin.lock'     # D243: who numbers a line of the admin journal
 ADMIN_VOLUMES = 20          # 74c: VOLSERs of a request kept in the journal
 # 74b: the web runs local; nothing comes from anywhere but this server.
 UI_CSP = ("default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
@@ -376,6 +390,12 @@ MAX_CONNECTIONS = 32                        # D85: connections served at once; m
 # Review of S3, F2: at the stop, the seconds the requests already in
 # dispatch (the API's only path to a write) get to end.
 STOP_BOUND = 10.0
+# D245: the seconds that a request waits for the folder of the first library
+# (the users, the admin journal): more than SQLite's and Turn's 5, so that who
+# holds the database is told apart from a folder that does not answer.  And
+# for the audit journal, of which an answer reads up to AUDIT_SCAN lines.
+FIRST_WAIT = 6.0
+AUDIT_WAIT = 12.0
 # Lab tests only: while the file this names exists, every request waits
 # inside dispatch (a request held at the stop).
 TEST_HOLD = 'ETAPE_TEST_API_HOLD'
@@ -438,6 +458,16 @@ REDACTED_DEPTH = 8          # no body this API takes nests more than two
 CLOUD_ORDERS = ('copy', 'recall', 'evict')
 CLOUD_IN_FILE = ('The "cloud" of the server and of a library is not changed by this API: it is '
                  'changed in the server\'s configuration file, and it holds after a restart')
+
+
+def _segments(path):
+    """The segments of a path, each decoded after the split (D229: a client
+    encodes the @, # and $ of a library's name), so an encoded slash makes
+    no segment.  None: one holds a slash or a character no name has."""
+    parts = [unquote(part) for part in path.split('/') if part]
+    if any(not part.isprintable() or '/' in part or '\\' in part for part in parts):
+        return None
+    return parts
 
 
 def route_permission(method, resource):
@@ -546,13 +576,16 @@ def reason_code(source, ledger):
     return 'OTHER'
 
 
+NO_SETUP = {'zos_folder': None, 'files': {}, 'present': []}
+
+
 def setup_files(folder):
     """GET /api/v1/setup: the installer's zos folder beside the
     configuration, ETAPECFG.txt and ETAPTEST.jcl whole (each a regular
     file of at most SETUP_FILE_BYTES of ASCII, its lines ended by LF) and
     the names of the regular files in it.  Never an error: without the
     folder, nothing."""
-    out = {'zos_folder': None, 'files': {}, 'present': []}
+    out = {**NO_SETUP, 'files': {}}
     try:
         if not stat.S_ISDIR(os.lstat(folder).st_mode):
             return out
@@ -571,7 +604,7 @@ def setup_files(folder):
             info = os.lstat(path)
             if not stat.S_ISREG(info.st_mode) or info.st_size > SETUP_FILE_BYTES:
                 continue
-            with open(path, 'rb') as stream:
+            with reading.open_read(path) as stream:
                 data = stream.read(SETUP_FILE_BYTES + 1)
         except OSError:
             continue
@@ -582,7 +615,7 @@ def setup_files(folder):
 
 
 def _digest(path):
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    return hashlib.sha256(reading.read_bytes(path)).hexdigest()
 
 
 def _utc(seconds):
@@ -607,7 +640,7 @@ def _lines_from_the_end(paths, block=65536):
     write): it comes too, and fails its parse."""
     for path in reversed(paths):
         try:
-            stream = path.open('rb')
+            stream = reading.open_read(path)
         except OSError:
             continue
         with stream:
@@ -645,11 +678,13 @@ def load_token(directory):
     """The API token kept in the primary library's state folder; a new one
     the first time (written whole: a temporary file, then a rename)."""
     path = state_path(directory, TOKEN_FILE)
-    if path.exists():
-        token = path.read_text(encoding='ascii').strip()
-        if len(token) >= 32:
-            restrict_secret(path)               # D132: one an older server left 0644
-            return token
+    try:
+        token = reading.read_text(path, 'ascii').strip()
+    except FileNotFoundError:
+        token = ''
+    if len(token) >= 32:
+        restrict_secret(path)                   # D132: one an older server left 0644
+        return token
     token = secrets.token_urlsafe(32)
     fence.make_dir(path.parent, parents=True, exist_ok=True)
     # D86 (#342): as the configuration (D65): the bytes on the disk before
@@ -658,23 +693,31 @@ def load_token(directory):
     # write_atomic does exactly that (its temporary named its own, no .new).
     # D132 (#406): 0600 on POSIX, whatever the umask.
     fence.write_atomic(path, (token + '\n').encode('ascii'), mode=0o600)
+    restrict_secret(path)
     return token
 
 
 def restrict_secret(path):
     """D132 (#406): a secret file (the token, the users database) readable
     by others than its owner is narrowed to 0600 on POSIX; a failure is
-    said, never fatal (the file is read as before)."""
-    if os.name == 'nt':
-        return
+    said, never fatal (the file is read as before).  On Windows (D244) it is
+    only said: its access is the one of its folder."""
     try:
-        if os.stat(path).st_mode & 0o077:
-            fence.restrict(path)
+        if not fence.POSIX:
+            others = read_by_others(path)
+            if others:
+                logging.warning('ETAPE: %s can be read by other users of this machine (%s), and '
+                                'with it the users, the journals and the tapes: narrow the access '
+                                'of its library folder (installation guide, 5.3)', path,
+                                ', '.join(others))
+            return
+        if os.stat(path).st_mode & 0o077 and fence.restrict(path):
             logging.warning('ETAPE: %s was readable by others than its owner: now 0600', path)
     except FileNotFoundError:
         pass
     except OSError as exc:
-        logging.warning('ETAPE: %s not narrowed to 0600: %s', path, exc)
+        logging.warning('ETAPE: %s not narrowed to 0600: %s' if fence.POSIX else
+                        'ETAPE: who can read %s is not known: %s', path, exc)
 
 
 class _TlsRefused(Exception):
@@ -760,25 +803,44 @@ class AdminJournal:
     """74c: the changes asked of the API, one JSON line each (n, time,
     operator, client, method, path, request, status, result), appended and
     fsynced in etape-state/admin/etape-admin-YYYYMM.jsonl of the primary
-    library.  The token is never recorded."""
+    library.  The token is never recorded.
+
+    D243: etape_users.py and the setup write in it beside the running server,
+    so n is looked for in the file at each line, by one process at a time.
+    A journal that has a number twice keeps both lines."""
 
     def __init__(self, directory, clock=time.time):
         self.folder = state_dir(directory) / 'admin'
         self.clock = clock
         self.lock = threading.Lock()
-        self.count = 0
+        self._alone = True
+        self.count = None                 # its folder did not say: the next record() asks
+        try:
+            self.count = self._highest()
+        except OSError as exc:
+            logging.warning('ETAPE: the admin journal cannot be read now: %s', exc)
+
+    def _highest(self):
+        # Before D243 the last line could have a lower number than others.
+        return max(self._numbers(MAX_PAGE), default=0)
+
+    def _numbers(self, lines):
+        """The n of the last `lines` lines that have one (a torn one has not)."""
+        found = []
         for line in _lines_from_the_end(self.files()):
             try:
-                self.count = int(json.loads(line)['n'])
-                break
+                found.append(int(json.loads(line)['n']))
             except (ValueError, KeyError, TypeError):
-                continue                  # a torn last line: the one before
+                continue
+            if len(found) >= lines:
+                break
+        return found
 
     def files(self):
-        if not self.folder.is_dir():
-            return []
-        found = [(match.group(1), path) for path in self.folder.iterdir()
-                 if (match := ADMIN_FILE.fullmatch(path.name))]
+        """The oldest first; OSError when its folder does not say."""
+        found = [(match.group(1), self.folder / entry.name)
+                 for entry in reading.entries(self.folder)
+                 if (match := ADMIN_FILE.fullmatch(entry.name))]
         return [path for _, path in sorted(found)]
 
     def _path(self, now):
@@ -791,15 +853,41 @@ class AdminJournal:
         with fence.open_write(self._path(self.clock()), 'ab'):
             pass
 
-    def record(self, entry):
+    def record(self, entry, now=None):
+        """The entry as it is written.  now: when it happened (else, now)."""
         with self.lock:
-            now = self.clock()
-            entry = dict(entry, n=self.count + 1, time=_utc(now))
-            line = (json.dumps(entry, sort_keys=True, separators=(',', ':')) + '\n').encode('utf-8')
+            now = self.clock() if now is None else now
+            if self.count is None:
+                self.count = self._highest()
             fence.make_dir(self.folder, parents=True, exist_ok=True)
-            fence.append_record(self._path(now), line, short='Short admin journal write')
-            self.count += 1
+            with self._turn():
+                n = max([self.count, *self._numbers(1)]) + 1
+                entry = dict(entry, n=n, time=_utc(now))
+                line = (json.dumps(entry, sort_keys=True, separators=(',', ':'))
+                        + '\n').encode('utf-8')
+                fence.append_line(self._path(now), line, short='Short admin journal write')
+            self.count = n
             return entry
+
+    @contextmanager
+    def _turn(self):
+        """Alone in the journal, or without it when it cannot be had (a folder
+        without locks, a process that keeps it): a line is worth more than
+        its number."""
+        turn = Turn(self.folder / ADMIN_TURN)
+        try:
+            turn.__enter__()
+            self._alone = True
+        except OSError as exc:
+            if self._alone:                     # said once while it lasts
+                logging.warning('ETAPE admin journal: its lines are numbered with no lock, and a '
+                                'tool beside the server may repeat one: %s', exc)
+            turn, self._alone = None, False
+        try:
+            yield
+        finally:
+            if turn is not None:
+                turn.__exit__()
 
     def beside(self, directory):
         """The journal of another library's folder, for a line that this one
@@ -816,6 +904,91 @@ class AdminJournal:
             if len(out) >= limit:
                 break
         return out
+
+
+class JournalLines:
+    """D245: the API's lines of the admin journal, which is in the folder of
+    the first library.  One thread writes them, in order, each with the time
+    when it happened.  Who gives one waits for it, but no longer than
+    FIRST_WAIT since that thread began with the line it is at: a folder that
+    does not answer keeps no request, and the lines are written when it does.
+    One that is not written is in the server's log."""
+    KEPT = 1000                             # lines that wait, at most
+
+    def __init__(self, journal):
+        self.journal = journal
+        self._cond = threading.Condition()
+        self._lines = deque()               # [entry, when, it has ended]
+        self._began = None                  # when the line being written did
+        self._said = False
+
+    def put(self, entry, wait=True):
+        """One more line (never raises).  wait False: it is not waited for."""
+        with self._cond:
+            if len(self._lines) >= self.KEPT:
+                self._lost(entry, f'{self.KEPT} lines wait for its folder')
+                return
+            line = [entry, self.journal.clock(), False]
+            self._lines.append(line)
+            idle, self._began = self._began is None, self._began or time.monotonic()
+        if idle:
+            try:
+                threading.Thread(target=self._write, name='etape-api-journal', daemon=True).start()
+            except RuntimeError:            # the system gives no more: here
+                self._write()
+        if wait:
+            self._wait(lambda: line[2])
+
+    def settle(self):
+        """At the stop: the lines that wait are written, or are in the log."""
+        if not self._wait(lambda: not self._lines):
+            with self._cond:
+                for entry, _, _ in self._lines:
+                    self._lost(entry, 'the server stops and its folder does not answer')
+
+    def at_work(self):
+        with self._cond:
+            return self._began is not None
+
+    def _wait(self, done):
+        end = time.monotonic() + FIRST_WAIT
+        with self._cond:
+            while not done():
+                now = time.monotonic()
+                left = min(end, self._began + FIRST_WAIT) - now
+                if left <= 0:
+                    if not self._said:
+                        self._said = True
+                        logging.error('ETAPE admin journal: its folder has not answered in %.0f s: '
+                                      'its lines wait until it does', now - self._began)
+                    return False
+                self._cond.wait(left)
+        return True
+
+    def _write(self):
+        while True:
+            with self._cond:
+                if not self._lines:
+                    self._began = None
+                    self._cond.notify_all()
+                    return
+                line, self._began = self._lines[0], time.monotonic()
+            try:
+                self.journal.record(line[0], line[1])
+            except Exception as exc:
+                self._lost(line[0], exc)
+            with self._cond:
+                self._lines.popleft()
+                line[2], said, self._said = True, self._said, False
+                self._cond.notify_all()
+            if said:
+                logging.warning('ETAPE admin journal: its folder answers again')
+
+    @staticmethod
+    def _lost(entry, why):
+        logging.error('ETAPE admin journal: %s %s (operator %s) not recorded: %s',
+                      entry.get('method'), entry.get('path'), entry.get('operator'), why,
+                      exc_info=why if isinstance(why, Exception) else None)
 
 
 # The ends of a refusal (of the release, of the rollback) that leaves the
@@ -853,8 +1026,9 @@ class RefusalLimiter:
     TRACKED = 1024          # clients counted at once; more go to '*'
     USERS = 8               # user names of failed logins kept a window
 
-    def __init__(self, record, clock=time.monotonic, window=None, lines=None):
+    def __init__(self, record, clock=time.monotonic, window=None, lines=None, later=None):
         self.record = record                # writes one journal entry (never raises)
+        self.later = later or record        # and one that nobody waits for (D245)
         self.clock = clock
         self.window = self.WINDOW if window is None else window
         self.lines = self.LINES if lines is None else lines
@@ -922,7 +1096,7 @@ class RefusalLimiter:
         with self.lock:
             summary = self._ended(self.clock())
         if summary is not None:
-            self.record(summary)
+            self.later(summary)
 
     def flush(self):
         """At the stop: the summary of the window running, if any."""
@@ -970,7 +1144,15 @@ class ManagementApi:
         self.web = WebFiles(ui_dir) if ui_dir else None               # 74b, DEF-7
         self.token = load_token(server_config.primary.tape_directory)
         self.admin = AdminJournal(server_config.primary.tape_directory)   # 74c
-        self.refusals = RefusalLimiter(self._journal)                      # D133
+        # D245: what is in the folder of the first library, for a bounded time.
+        self._lines = JournalLines(self.admin)
+        first = f'first library {server_config.primary.name}'
+        self._first = Bounded(f'{first} (users, admin journal)', wait=FIRST_WAIT,
+                              lost='nobody signs in and nothing is changed in the management API')
+        self._audits = Bounded(f'{first} (audit journal)', wait=AUDIT_WAIT,
+                               lost='the management API shows none of it')
+        self.refusals = RefusalLimiter(self._journal,                      # D133
+                                       later=partial(self._lines.put, wait=False))
         self.peers = Peers(state_dir(server_config.primary.tape_directory) / 'admin')  # 76.12
         # 76.3: the users; a file that cannot be opened leaves the API at 503
         # (but /health): never the single token in its place.
@@ -980,12 +1162,16 @@ class ManagementApi:
         except Exception:
             logging.exception('ETAPE management API: the users file cannot be opened')
             self.users = None
+        else:
+            self.users.orders = self._first
+            with suppress(Exception):       # the mode, seen now; if not, each request says it
+                self.users.has_users()
         # 76.7: another address than the loopback only with TLS and users.
         if host != '127.0.0.1':
             if tls_cert is None:
                 raise ValueError('The management API listens on another address than the '
                                  'loopback only with TLS')
-            if self.users is None or not self.users.has_users():
+            if self.users is None or not self.users.some:
                 raise ValueError('The management API listens on another address than the '
                                  'loopback only with users')
         self.config_path = server_config.path
@@ -1041,12 +1227,23 @@ class ManagementApi:
         with self._gate:
             idle = self._gate.wait_for(lambda: self._busy == 0, timeout=bound)
         self.refusals.flush()                   # D133: the count of the last window
+        self._lines.settle()
         if self.users is not None and idle:
-            self.users.close()
+            try:
+                self._first.run(self.users.close)
+            except NotNow:                      # said, and named by waiting()
+                pass
+
+    def waiting(self):
+        """D245: what of the API is still inside the folder of the first
+        library, which does not answer."""
+        return [f'etape-api {name}' for name, orders in (
+            ('users', self._first), ('admin journal', self._lines)) if orders.at_work()]
 
     def still_running(self):
         """Review of S3, F2: what of the API could still write after
-        close(): its listener thread, the requests still in dispatch."""
+        close(): its listener thread, the requests still in dispatch, and
+        what waits for the first library's folder."""
         names = []
         if self._thread is not None and self._thread.is_alive():
             names.append('etape-api')
@@ -1054,7 +1251,7 @@ class ManagementApi:
             busy = self._busy
         if busy:
             names.append(f'etape-api requests ({busy})')
-        return names
+        return names + self.waiting()
 
     def _test_wait(self):
         if not os.path.exists(self._test_hold):
@@ -1368,7 +1565,7 @@ class ManagementApi:
                 'session_limit': session_bound([units], controls),
                 'sessions': sum(len(store.catalog.devices()) for _, store in libraries),
                 'mounted': sum(len(store.catalog.snapshot()) for _, store in libraries),
-                'pending_restart': _digest(self.config_path) != self._started,
+                'pending_restart': self._pending_restart(),
                 # 74a: the server and z/OS (the STC's control session, design 44,
                 # lives in the primary library's catalog).
                 'started': _utc(self.started),
@@ -1397,8 +1594,15 @@ class ManagementApi:
         refused, rows = saved.seen
         if refused is not None:
             raise ApiError(409, f'The configuration file does not load: {refused}')
-        return {'pending_restart': _digest(self.config_path) != self._started,
+        return {'pending_restart': self._pending_restart(),
                 'age': saved.age, 'libraries': rows}
+
+    def _pending_restart(self):
+        """The file is not the one the server runs with.  D245: as it was last
+        seen, when its folder (often the one of the tapes) does not answer."""
+        now = self._look('configuration file', lambda: _digest(self.config_path),
+                         ('whether the configuration file has changed is', 'it'))()
+        return now.seen is not None and now.seen != self._started
 
     def _saved_config(self):
         """(why it does not load, None) or (None, its rows)."""
@@ -1481,7 +1685,9 @@ class ManagementApi:
     def setup_files(self):
         """GET /api/v1/setup: what the installer wrote in the zos folder
         beside the configuration (setup_files)."""
-        return setup_files(self.config_path.parent / SETUP_FOLDER)
+        folder = self.config_path.parent / SETUP_FOLDER
+        return self._look('setup', lambda: setup_files(folder),
+                          ('what the installer left is', 'it'))().seen or dict(NO_SETUP)
 
     # -- reads for the web (74a) ---------------------------------------------
     def _retained(self):
@@ -1732,6 +1938,21 @@ class ManagementApi:
             raise ApiError(400, 'since is an ISO time, e.g. 2026-10-29T10:00:00Z')
         want = {key: (query.get(key) or [''])[0].upper() for key in ('device', 'volume', 'job',
                                                                       'event', 'system')}
+        return self._in_first(self._audits, lambda: self._audit(limit, since, want))
+
+    def _in_first(self, orders, work):
+        """D245: work() in the folder of the first library; 503 when it does
+        not answer."""
+        try:
+            return orders.run(work)
+        except NotNow as exc:
+            raise ApiError(503, 'The folder of the first library, where this is, does not answer '
+                                'now: try later') from exc
+        except OSError as exc:
+            raise ApiError(503, f'The folder of the first library, where this is, cannot be read '
+                                f'now: {exc}') from exc
+
+    def _audit(self, limit, since, want):
         folder = state_dir(self.config.primary.tape_directory) / 'audit'
         records, scanned, truncated = [], 0, False
         for line in _lines_from_the_end(audit_files(folder)):
@@ -1892,9 +2113,12 @@ class ManagementApi:
             raise ApiError(400, 'A VOLSER is six of A-Z 0-9')
         if volume not in (store.policy.volumes or ()):
             raise ApiError(404, f'No volume {volume} in library {name}')
-        if not ledger_path(config.tape_directory, volume).exists():
-            return {'volume': volume, 'result': 'skipped', 'bytes': 0,
-                    'detail': 'never mounted: no ledger'}
+        try:
+            if reading.absent(ledger_path(config.tape_directory, volume)):
+                return {'volume': volume, 'result': 'skipped', 'bytes': 0,
+                        'detail': 'never mounted: no ledger'}
+        except OSError as exc:
+            return {'volume': volume, 'result': 'skipped', 'bytes': 0, 'detail': f'ledger: {exc}'}
         scrub = LibraryScrub(config.tape_directory, store.catalog, store.policy.volumes,
                              buffered=store.buffered)
         result, read, detail = scrub.scrub(volume)
@@ -2619,6 +2843,8 @@ class ManagementApi:
             try:
                 return self._dispatch(method, path, authorization, body, operator, client,
                                       background)
+            except DatabaseAway as exc:         # D245
+                raise ApiError(exc.status, exc.message) from exc
             except Exception as exc:
                 if fence.fenced_in(exc) is not None:
                     raise ApiError(503, 'NOT THE HOLDER') from exc
@@ -2631,8 +2857,8 @@ class ManagementApi:
     def _dispatch(self, method, path, authorization, body, operator, client, background=False):
         self.refusals.tick()                    # D133: a window that has ended
         url = urlsplit(path)
-        parts = [p for p in url.path.split('/') if p]
-        if parts[:2] != ['api', 'v1'] or len(parts) < 3:
+        parts = _segments(url.path)
+        if parts is None or parts[:2] != ['api', 'v1'] or len(parts) < 3:
             raise ApiError(404, 'Unknown path')
         resource = parts[2:]
         query = parse_qs(url.query)
@@ -2685,7 +2911,7 @@ class ManagementApi:
             limit = _number(query, 'limit', AUDIT_DEFAULT)
             if not 1 <= limit <= MAX_PAGE:
                 raise ApiError(400, f'limit is 1 to {MAX_PAGE}')
-            entries = self.admin.entries(limit)
+            entries = self._in_first(self._first, lambda: self.admin.entries(limit))
             return {'count': len(entries), 'entries': entries}
         if resource == ['status']:
             return self.status()
@@ -2741,10 +2967,7 @@ class ManagementApi:
         name is not one."""
         if operator is not None and not OPERATOR.fullmatch(operator):
             raise ApiError(400, 'X-ETAPE-Operator is 1 to 32 of letters, digits, space, . _ @ -')
-        try:
-            self.admin.writable()
-        except OSError as exc:
-            raise ApiError(503, f'The admin journal cannot be written: {exc}') from exc
+        self._journal_first()
         entry = dict(operator=operator or '-', client=client or '-', method=method, path=path,
                      request=_shorten(_redacted(body)))
         try:
@@ -2761,10 +2984,19 @@ class ManagementApi:
 
     # -- users and their credentials (design 76) ---------------------------
     def auth_mode(self):
-        """76.6: 'token' while there is no user, then 'users'."""
+        """76.6: 'token' while there is no user, then 'users'.  D245: while the
+        database does not answer, a server that had no user goes on with its
+        token, which is still asked for; one that never saw it lets nobody
+        in."""
         if self.users is None:
             raise ApiError(503, 'The users file cannot be read: see the server log')
-        return 'users' if self.users.has_users() else 'token'
+        try:
+            some = self.users.has_users()
+        except DatabaseAway:
+            some = self.users.some
+            if some is None:
+                raise
+        return 'users' if some else 'token'
 
     def _principal(self, authorization, operator, method, path, client, touch=True):
         """(Principal, credential) of the request, or 401.  touch False (a
@@ -2780,6 +3012,8 @@ class ManagementApi:
                       else None)
         try:
             return self.users.authenticate(credential, touch=touch), credential
+        except DatabaseAway:                    # D245: nobody was refused
+            raise
         except AuthError as exc:
             # D133 (#407): bounded (RefusalLimiter), never one line each.
             self.refusals.refused(dict(operator='-', client=client or '-', method=method,
@@ -2799,6 +3033,8 @@ class ManagementApi:
                      client=client or '-', method='POST', path='/api/v1/login', request=None)
         try:
             session, principal = self.users.login(name, body.get('password'), client)
+        except DatabaseAway:
+            raise
         except AuthError as exc:
             # D133 (#407): a failed login, bounded as the other refusals.
             self.refusals.refused(dict(entry, status=exc.status, result={'error': exc.message}),
@@ -2828,10 +3064,7 @@ class ManagementApi:
             raise ApiError(400, 'The body is a JSON object')
         entry = dict(operator=principal.name, client=client or '-', method='POST',
                      path='/api/v1/me/password', request=None)
-        try:
-            self.admin.writable()               # the journal first, as every change
-        except OSError as exc:
-            raise ApiError(503, f'The admin journal cannot be written: {exc}') from exc
+        self._journal_first()
         try:
             session, _ = self.users.login(principal.name, body.get('current'), client)
             self.users.logout(session)
@@ -2854,10 +3087,7 @@ class ManagementApi:
         path = '/api/v1/me/keys' + ''.join(f'/{part}' for part in rest)
         entry = dict(operator=principal.name, client=client or '-', method=method, path=path)
         if method in ('POST', 'DELETE'):
-            try:
-                self.admin.writable()           # REV7 P3-2: the journal first, as every change
-            except OSError as exc:
-                raise ApiError(503, f'The admin journal cannot be written: {exc}') from exc
+            self._journal_first()               # REV7 P3-2
         try:
             if method == 'POST' and not rest:
                 if principal.kind != 'session':
@@ -2940,12 +3170,16 @@ class ManagementApi:
 
     def _journal(self, entry):
         """After the change: a failure here is logged, never undone (the
-        change is made; writable() said the file could be written)."""
+        change is made; _journal_first() said the file could be written)."""
+        self._lines.put(entry)
+
+    def _journal_first(self):
+        """Before a change: 503, and nothing changes, when its line could not
+        be written."""
         try:
-            self.admin.record(entry)
-        except Exception:
-            logging.exception('ETAPE admin journal: %s %s (operator %s) not recorded',
-                              entry['method'], entry['path'], entry['operator'])
+            self._first.run(self.admin.writable)
+        except OSError as exc:
+            raise ApiError(503, f'The admin journal cannot be written: {exc}') from exc
 
     def _ha_write(self, resource, body):
         """Design 103 S5 (HA2_DESIGN 5): a drain, or a release, of this
@@ -3029,7 +3263,8 @@ class ManagementApi:
     def _handler(self):
         api = self
 
-        class Handler(BaseHTTPRequestHandler):
+        class Handler(AnsweringHandler):
+            api_name = 'ETAPE management API'
             server_version = 'ETAPE-API/1'
             timeout = CONNECTION_TIMEOUT        # 76.7
 
@@ -3047,19 +3282,13 @@ class ManagementApi:
                 return sent if sent and sent in api.peers.origins() else None
 
             def _answer(self, status, body, retry_after=None):
-                data = json.dumps(body).encode('utf-8')
-                self.send_response(status)
-                self.send_header('Content-Type', 'application/json')
-                self.send_header('Content-Length', str(len(data)))
-                self.send_header('Cache-Control', 'no-store')
+                headers = [('Content-Type', 'application/json'), ('Cache-Control', 'no-store')]
                 if retry_after:
-                    self.send_header('Retry-After', str(int(retry_after)))
+                    headers.append(('Retry-After', str(int(retry_after))))
                 peer = self._peer()
                 if peer:
-                    self.send_header('Access-Control-Allow-Origin', peer)
-                    self.send_header('Vary', 'Origin')
-                self.end_headers()
-                self.wfile.write(data)
+                    headers += [('Access-Control-Allow-Origin', peer), ('Vary', 'Origin')]
+                self.answer_with(status, headers, json.dumps(body).encode('utf-8'))
 
             def do_OPTIONS(self):
                 """76.12: the browser's question before a call from a peer's
@@ -3068,14 +3297,10 @@ class ManagementApi:
                 if not peer:
                     self._answer(403, {'error': 'Not a registered server'})
                     return
-                self.send_response(204)
-                self.send_header('Access-Control-Allow-Origin', peer)
-                self.send_header('Access-Control-Allow-Methods', CORS_METHODS)
-                self.send_header('Access-Control-Allow-Headers', CORS_HEADERS)
-                self.send_header('Access-Control-Max-Age', '600')
-                self.send_header('Vary', 'Origin')
-                self.send_header('Content-Length', '0')
-                self.end_headers()
+                self.answer_with(204, [('Access-Control-Allow-Origin', peer),
+                                       ('Access-Control-Allow-Methods', CORS_METHODS),
+                                       ('Access-Control-Allow-Headers', CORS_HEADERS),
+                                       ('Access-Control-Max-Age', '600'), ('Vary', 'Origin')])
 
             def _body(self):
                 # D85 (#341): Content-Length is decimal digits only, as HTTP
@@ -3090,7 +3315,7 @@ class ManagementApi:
                 if not length:
                     return None
                 try:
-                    return json.loads(self.rfile.read(length))
+                    return json.loads(self.read_body(length))
                 except ValueError as exc:
                     raise ApiError(400, 'The body is not JSON') from exc
 
@@ -3108,6 +3333,8 @@ class ManagementApi:
                     if exc.lock:
                         body['lock'] = exc.lock
                     self._answer(exc.status, body, exc.retry_after)
+                except ClientGone:
+                    pass
                 except Exception:
                     logging.exception('ETAPE management API: %s %s failed', method, self.path)
                     self._answer(500, {'error': 'Internal error'})
@@ -3116,10 +3343,7 @@ class ManagementApi:
                 """74b: the web's files; / and /ui go to /ui/."""
                 path = urlsplit(self.path).path
                 if path in ('/', '/ui'):
-                    self.send_response(302)
-                    self.send_header('Location', '/ui/')
-                    self.send_header('Content-Length', '0')
-                    self.end_headers()
+                    self.answer_with(302, [('Location', '/ui/')])
                     return
                 try:
                     status, kind, data, cache = api.ui_file(self.path)
@@ -3130,16 +3354,11 @@ class ManagementApi:
                     logging.exception('ETAPE web: GET %s failed', self.path)
                     self._answer(500, {'error': 'Internal error'})
                     return
-                self.send_response(status)
-                self.send_header('Content-Type', kind)
-                self.send_header('Content-Length', str(len(data)))
-                self.send_header('Cache-Control', cache)
-                self.send_header('Content-Security-Policy', ui_csp(api.peers.origins()))
-                self.send_header('X-Content-Type-Options', 'nosniff')
-                self.send_header('Referrer-Policy', 'no-referrer')
-                self.send_header('X-Frame-Options', 'DENY')
-                self.end_headers()
-                self.wfile.write(data)
+                self.answer_with(status, [
+                    ('Content-Type', kind), ('Cache-Control', cache),
+                    ('Content-Security-Policy', ui_csp(api.peers.origins())),
+                    ('X-Content-Type-Options', 'nosniff'), ('Referrer-Policy', 'no-referrer'),
+                    ('X-Frame-Options', 'DENY')], data)
 
             def do_GET(self):
                 path = urlsplit(self.path).path

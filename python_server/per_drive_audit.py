@@ -38,6 +38,8 @@ import threading
 import time
 
 import per_drive_fence as fence
+import per_drive_reading as reading
+from per_drive_bounded import Bounded
 from per_drive_durability import canonical
 from per_drive_layout import state_dir
 from per_drive_protocol import CONTROL_DEVICE
@@ -194,12 +196,13 @@ def _parse(line):
 
 
 def _files(folder):
+    """The files of the journal, in order; OSError when its folder does not
+    say: a chain is never begun again beside the one that is there."""
     found = []
-    if folder.is_dir():
-        for path in folder.iterdir():
-            match = NAME.fullmatch(path.name)
-            if match:
-                found.append(((match.group(1), int(match.group(2) or 0)), path))
+    for entry in reading.entries(folder):
+        match = NAME.fullmatch(entry.name)
+        if match:
+            found.append(((match.group(1), int(match.group(2) or 0)), folder / entry.name))
     return [path for _, path in sorted(found)]
 
 
@@ -209,7 +212,7 @@ def verify(directory):
     never acknowledged)."""
     previous, count = '0' * 64, 0
     for path in _files(state_dir(directory) / 'audit'):
-        data = path.read_bytes()
+        data = reading.read_bytes(path)
         lines = data.split(b'\n')
         for line in lines[:-1]:
             record, digest = _parse(line + b'\n')
@@ -284,17 +287,35 @@ class AuditJournal:
         self.folder = state_dir(directory) / 'audit'
         self.clock = clock
         self.lock = threading.Lock()
+        self.orders = Bounded(f'audit journal {self.folder}')      # D208
         self.previous, self.count = '0' * 64, 0
         self.high = {}              # (epoch, unit) -> last sequence number stored
         self.note = None            # why the next write starts a new segment
         self.mounts = MountLog()    # the MNTS the server saw, for ETP2 MOUNT
         self.failed = None
-        self._recover()
+        self.again = False          # the failure may have passed: _ready() looks
+        try:
+            self._recover()
+        except OSError as exc:
+            if not reading.passing(exc, self.folder):
+                raise
+            self.failed, self.again = f'it could not be read at the start: {exc}', True
+            logging.error('ETP2 audit journal %s: %s', self.folder, self.failed)
+
+    def _ready(self):
+        """Before a write, under self.lock: OSError after one that failed.
+        But an append on NFS 4 also fails, once, when a silence of the NAS
+        took its lock (D223): what the file has now says how to go on."""
+        if self.again:
+            self._recover()
+            self.failed, self.again = None, False
+        if self.failed:
+            raise OSError(f'Audit journal write failed earlier: {self.failed}')
 
     def _recover(self):
         files = _files(self.folder)
         for index, path in enumerate(reversed(files)):
-            with path.open('rb') as stream:
+            with reading.open_read(path) as stream:
                 size = stream.seek(0, os.SEEK_END)
                 stream.seek(max(0, size - TAIL))
                 data = stream.read()
@@ -334,6 +355,7 @@ class AuditJournal:
             fence.append_record(path, wire, short='Short audit write')
         except OSError as exc:
             self.failed = f'{path.name}: {exc}'
+            self.again = not isinstance(exc, fence.Fenced) and fence.locks_files(self.folder)
             raise
         self.previous, self.count, self.high, self.note = previous, count, high, None
 
@@ -345,8 +367,7 @@ class AuditJournal:
         depend on it (a failure is logged)."""
         try:
             with self.lock:
-                if self.failed:
-                    raise OSError(f'Audit journal write failed earlier: {self.failed}')
+                self._ready()
                 now = self.clock()
                 received = datetime.datetime.fromtimestamp(now, datetime.timezone.utc).strftime(
                     '%Y-%m-%dT%H:%M:%S.%fZ')
@@ -387,8 +408,7 @@ class AuditJournal:
         system, the system of the session that sent them (None: a server
         that names no systems)."""
         with self.lock:
-            if self.failed:
-                raise OSError(f'Audit journal write failed earlier: {self.failed}')
+            self._ready()
             now = self.clock()
             received = datetime.datetime.fromtimestamp(now, datetime.timezone.utc).strftime(
                 '%Y-%m-%dT%H:%M:%S.%fZ')
@@ -436,7 +456,7 @@ class AuditJournal:
 def entries(directory):
     """Every journal record in order (no check: verify() does that)."""
     for path in _files(state_dir(directory) / 'audit'):
-        for line in path.read_bytes().split(b'\n')[:-1]:
+        for line in reading.read_bytes(path).split(b'\n')[:-1]:
             try:
                 yield _parse(line + b'\n')[0]
             except ValueError:

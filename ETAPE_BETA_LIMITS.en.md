@@ -1,6 +1,6 @@
 # Emuframe Tape Server (ETAPE): known limits of the beta
 
-What ETAPE 0.1.4 does not do yet, what is not measured, and what to know
+What ETAPE 0.1.6 does not do yet, what is not measured, and what to know
 before putting it in front of real work.  Each point says what happens,
 what to do and where the detail is.  ETAPE is not an IBM product: IBM
 neither supports nor endorses it (`ETAPE_ZOS_INTERFACES.en.md`, 4).
@@ -32,16 +32,23 @@ Espanol: `ETAPE_BETA_LIMITS.md`.
 - **The tape server on Windows** watches at most 510 sessions at a time:
   with more units it says so when it starts and one unit too many waits
   for another session to end.  For more, Linux (tested with 512 units).
+- **With `SERVERIP2`, a mount that the server does not end in some 45 s fails**
+  and the job is run again: for example, the first time it mounts an image of
+  many GB copied to the folder, which it reads whole (administration guide,
+  3.2).
 - **The images, on a local disk** (NTFS, ext4, xfs) **or in a network
-  folder.**  SMB is tested with the tape server on Windows and a file server
-  on another machine; from Linux or a container, NFS and other makers'
-  devices are not.  Adding to a tape of many GB (`DISP=MOD`) in
-  a slow folder can take longer than z/OS waits.  Before using it:
-  administration guide, 4.3.2.
-- **The cloud level (S3)** is tested with the tape server on Windows and a
-  test store of its own, not from Linux or a container, nor with a
-  provider's store: begin with `etape_cloud.py probe` and with copies, without
-  `evict` (guide, 4.3.3).  The archive classes are not accepted.
+  folder.**  With a file server on another machine, SMB is tested with the tape
+  server on Windows, on Linux and in a container, and NFS 4.2 on Linux and in a
+  container.  NFS 3 and other makers' devices are not.  Adding to a tape of many GB (`DISP=MOD`) in
+  a slow folder can take longer than z/OS waits.  On Linux, if the folder stops
+  answering while a tape is being written, the server does not end its stop
+  until the folder answers.  By SMB, Linux needs kernel 6.17 or later, or one with
+  the fix of September 2025: without it a state file of the server can be lost.
+  Before using it: administration guide, 4.3.2.
+- **The cloud level (S3)** is tested with the tape server on Windows, on Linux and
+  in a container, with two test stores on the same machine and with a provider's
+  store, with tapes of 200 MB.  With another provider, begin with
+  `etape_cloud.py probe` and with copies, without `evict` (guide, 4.3.3).  The archive classes are not accepted.
 - **Container:** the image is built from the repository
   (`docker/Dockerfile`, `INSTALL.en.md` 5.2); there is no published image
   and no deployment for orchestrators.
@@ -142,13 +149,20 @@ Espanol: `ETAPE_BETA_LIMITS.md`.
   not ask, or IBM's, READ access to the `IEC.TAPERING` profile of the RACF
   class FACILITY (not tested with ETAPE).  ETAPE's 3590 does not announce
   that protection either (not tested: expect the same as on the 3480).
+- **Security erase (DATA SECURITY ERASE, the one of RMM's `EDGINERS
+  ERASE`):** it takes out of the tape's image everything from the position
+  to the end, and the order ends once that is on the server's disk.  The
+  volume label stays.  **It does not write over the disk blocks that become
+  free, nor does it reach the copies that already exist:** the quarantine,
+  those in the cloud and the backups.  What to do with them, in
+  `ETAPE_ADMIN_GUIDE.en.md` 6.3.
 
 ## 4. Operation
 
 - **A CANCEL inside the OPEN, the CLOSE or the EOV** (most often, a job
   waiting for its mount): the job ends and the unit is reused, but a small
-  remnant stays in the SQA and the ESQA until the initiator ends
-  (`ETAP628W ... R=1`).  No IPL: stop and start the initiator at a time
+  remnant (about 1.2 KB) stays in the SQA and the ESQA, owned by the
+  initiator's address space (`ETAP628W ... R=1`).  No IPL: stop and start the initiator at a time
   without jobs (`ETAPE_ADMIN_GUIDE.en.md`, 9.5).
 - **The demount messages pile up** in the AMRF with stand-alone units or
   units of an MTL (`IEF234E`, `IEC502E`), as with real units: delete them

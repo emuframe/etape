@@ -14,6 +14,177 @@ The steps to update from the previous published version are in
 `RELEASE_NOTES.md`.  When versions are skipped, read the last line of "z/OS
 part" in each entry in between: it says which exits have to be reloaded.
 
+### 0.1.6 (30 December 2026, published)
+
+Defects found in a review of the whole product and in its tests, and corrected.  Only
+the one of a FORCE right after a CANCEL was seen with a job, in a test.  Normal work
+does not change.
+
+**z/OS part**
+
+- **The I/O path runs in fixed storage.**  Part of the code that a STARTIO enters
+  with the interrupts off was in pageable common storage: on a system short of real
+  storage it could end in ABEND 0C4.  It takes about 12 KB of fixed ECSA, once for
+  each different `IFG019VM`, until the IPL.
+- **A unit no longer stops after 16.7 million waits** in one IPL.  Before, it then
+  refused every I/O until an IPL.
+- **A DEACTIVATE or a stop is refused when z/OS does not let a unit go offline**, for
+  example with an `IEF238D` that nobody answered (`ETAP749W`, new).  Before, ETAPE
+  went away and left the unit online with nothing behind it.
+  `F ETAPESRV,RECOVER,UNIT=dddd` also brings back a unit that stayed offline
+  (`ETAP752I`, new).
+- **A FORCE right after a CANCEL** no longer makes the next DEACTIVATE be refused
+  (`ETAP299W`).
+- **An output CLOSE at the moment when the started task dies** ends with an error
+  (`ETAP070E`, U0326) if its last blocks did not reach the server.  Before, it could end
+  well, or wait until a CANCEL.
+- **A security erase erases.**  DATA SECURITY ERASE, the order of RMM's `EDGINERS
+  ERASE`, takes out of the tape's image everything after the position; the volume label
+  stays.  Before, it ended well and the data stayed.  An erase that does not follow an
+  ERASE GAP is rejected, as on the real units.
+- **An I/O that lost its owner** is not forgotten when another address space uses the
+  unit, and if the first forced end fails it is tried again each minute (`ETAP750W`, new).
+- **A block written with more than 16 data-chained CCWs** is no longer rejected.
+- **ETAPECFG in a data set that is not `RECFM=FB LRECL=80`** is refused with its reason
+  (`ETAP751E`, new).  Before, the messages named parameters that were there.
+- The unit table no longer takes 36 KB of CSA below 16 MB.
+- A server port above 32767 is shown as it is.
+- `ETAP633I` says "FROM THE SERVER": a tape that waits is not always one of the cloud.
+- **The first ACTIVATE takes about 3.1 MB of fixed ECSA** for its new channel core,
+  once, and 8 KB for its new pass-through block; the previous ones stay until the IPL.
+  Without it, the ACTIVATE is refused (`ETAP333E`).
+- **The OCE exit `IFG019VM` changes: reload its three exits.**  `ETAPUX20`, `ETAPSCRD`,
+  `SCRDELTA` and `SCRFULL` do not change.
+
+**Tape server and web**
+
+- **After a silent cut of the network, every unit comes back at once**, also with as
+  many sessions as the server admits.  Before, with all of them open, none came back
+  until the TCP keepalive ended the first of the old ones.
+- **A NAS that does not answer is no longer taken for an empty folder.**  The server
+  writes nothing until it knows that the folder is still its own, tapes in the cloud are
+  not given for lost, and a start without the NAS is tried again instead of asking for
+  the folder to be created.
+- **A tape that could not be read for a moment while the server started** is read again
+  by itself.  Before, it stayed retained until the next start, and RMM was told of a
+  write error that did not exist.
+- **RMM is told of a write error only when a write was cut**, not for a tape that was
+  only read.
+- **A tape that has to be read whole before its mount** no longer ends in S413 with
+  `SERVERIP2`: the mount waits, and the console says so (`ETAP633I`).
+- **A library whose name has `@`, `#` or `$`** can be managed from the web and the tools.
+- **When the folder of the first library does not answer**, `/health`, `/ready` and what
+  does not need the users go on; the rest answers 503 in seconds.  Before, the whole
+  API stopped for every library.
+- **The administration journal** no longer repeats a number when a tool writes beside the
+  running server, and the web shows every line.
+- **On Windows, the data folder is no longer left open to every user of the machine**:
+  the service script leaves it to the system, the administrators, who installs and the
+  account of the service, or says how to do it when it holds other files.  The server
+  warns when others can read its API token.
+- **On Windows, not every user of the machine can change the server's programs any more.**
+  Under the root of a disk the installation folder let them, and the service runs those
+  programs with its account: `install-etape-service.ps1 -Install` leaves them only the
+  right to read, or says how when the folder holds other files.
+- **On Windows, the service starts with the account that the script makes.**  With the
+  default account, `etape`, the task was registered and Windows never ran it, because the
+  account had no right to log on as a batch job; the script said that it was started.  Now
+  `-Install` gives it that right, and `-Install` and `-Start` say so when Windows does not
+  run the task.
+- **The service is installed on a Windows of any language with `LOCAL SERVICE`**, and
+  when Windows refuses the task the script says so and stops.  Before, it said that the
+  task was registered.
+
+**Documentation**
+
+- Administration guide: a security erase and the copies it does not reach (6.3), a unit
+  that does not go offline (2.2 and 9.4) and the first library's folder (4.3.3).
+- Installation: do not keep a library under a folder named `etape-state` or
+  `quarantine`.
+
+**Known limits**
+
+- With `SERVERIP2`, a mount that the server does not end in some 45 seconds for another
+  cause fails, and the job is run again: for example, the first mount of an image of
+  many GB that was copied to the folder.
+- A security erase does not write over the disk blocks that become free, nor does it
+  reach the quarantine, the copies in the cloud or the backups.
+- A job that is cancelled inside the OPEN of a tape leaves about 1.2 KB of common storage
+  until its initiator ends (administration guide, 9.5).
+
+### 0.1.5 (29 December 2026, not published)
+
+The tapes on a NAS and in the cloud with the tape server on Linux and in a
+container: tested, and what the tests found, mended.  With the tapes on a local
+disk normal work does not change.
+
+**z/OS part**
+
+- The same code as 0.1.4, with the new number: driver and server always go
+  together.
+- The OCE exits do not change: they are not reloaded.  The channel core is
+  the one that 0.1.4 left in the system.
+
+**Tape server and web**
+
+- **The tape server on Linux and in a container, with the tapes on a NAS (SMB or
+  NFS 4.2) and copies in the cloud, is now tested**, and so are the copies in the
+  store of a cloud provider.
+- **A read that the network cuts** is made again for up to 30 seconds, and a read
+  that fails is never taken as a damaged tape.  Before, on Linux with an SMB folder,
+  a cut during a read could be taken as the end of the file, and a good tape could
+  be retained as damaged.
+- **The lock of a network folder** that is lost with the connection is noticed and
+  taken again, and two servers on two machines no longer write the same tapes: the
+  one that lost the folder stops.  A start that is refused says who holds it.
+- **The server writes nothing late in a folder that another one took**: after a silence
+  of the NAS it asks whose the folder is before it writes.  On NFS 4 the system also
+  drops what was waiting to be sent; in SMB that can still arrive
+  (`ETAPE_ADMIN_GUIDE.en.md`, 4.3.2).
+- **A cut of seconds on NFS 4** can take the lock of the file that is being written.
+  The server writes it again, and the job goes on.
+- **`"ha"` with the folder on NFS 4** is now tested; up to 0.1.3 no server started there.
+- **The users database** works in an SMB folder mounted on Linux.
+- **A stop with a folder that does not answer** lets go the libraries of the other
+  folders, so that another server can serve them.
+- **A scratch mount of a library on a local disk** no longer waits for a NAS that does
+  not answer.
+- **A tape that is only in the cloud** comes back to a large disk that is nearly
+  full: 20 GiB free are enough.
+- **A bucket copied to another store**, with other versions of its objects, can be
+  used: `rebuild` takes them after comparing each image.
+- **A new authority of the store (`ca_file`)** needs no restart.
+- **`rebuild` and `prune` run as root** leave their files to the owner of the folder.
+- **`tools/etape_cloud.py` and `tools/etape_standalone.py`** take `--cafile` and
+  `--insecure-loopback`, and no longer use the proxy of the environment.
+- **A start that fails by something that may pass** (the file server does not answer)
+  ends with exit status 1, and the service is tried again; 2 is left for what somebody
+  has to mend.
+- A mount that does not let the server narrow the permissions of its secrets is a
+  warning that says how to mount it.
+- **A tool that root runs on a NAS where root has no rights** says that it has to be
+  run as the account of the server.
+- **A change noted in the administration journal after a cut** is no longer lost with
+  the line that the cut left half done.
+
+**Documentation**
+
+- On Linux the service starts after its disks are mounted (`RequiresMountsFor=`), and
+  the guide gives the lines that make it wait for a NAS.  An installation that
+  already exists does not change by itself: add those lines to its unit.
+- The `docker run` commands of the guide have `--restart unless-stopped` and
+  `--stop-timeout 120`.  A container made before needs to be made again with them.
+- Administration guide: what NFS 4 needs (4.3.2), and the rule for a bucket that
+  keeps versions (4.3.3).
+
+**Known limits**
+
+- The NAS was tested with a file server of another machine, by SMB and NFS 4.2; NFS
+  3 and other makers' devices, not yet.  The cloud level, with one provider and
+  tapes of 200 MB.
+- After a CANCEL and a FORCE together of a job that waits for its tape, DEACTIVATE
+  can be refused (`ETAP299W`) until `F ETAPESRV,RECOVER,READERS`.
+
 ### 0.1.4 (28 December 2026, published)
 
 Where the tapes are kept can be chosen: the server's own disk, a network
@@ -493,6 +664,179 @@ que se acabo.
 Los pasos para actualizar desde la version publicada anterior estan en
 `RELEASE_NOTES.md`.  Si se saltan versiones, leer la ultima linea de "Parte
 de z/OS" de cada entrada intermedia: dice que salidas hay que recargar.
+
+### 0.1.6 (30 de diciembre de 2026, publicada)
+
+Defectos encontrados en una revision de todo el producto y en sus pruebas, y
+corregidos.  Solo el del FORCE justo despues de un CANCEL se vio con un trabajo, en una
+prueba.  El trabajo normal no cambia.
+
+**Parte de z/OS**
+
+- **El camino de la E/S corre en memoria fija.**  Parte del codigo en el que entra un
+  STARTIO con las interrupciones cerradas estaba en memoria comun paginable: en un
+  sistema con poca memoria real podia acabar en ABEND 0C4.  Toma unos 12 KB de ECSA
+  fija, una vez por cada `IFG019VM` distinto, hasta el IPL.
+- **Una unidad ya no se para tras 16,7 millones de esperas** en un mismo IPL.  Antes
+  rechazaba desde ahi toda E/S hasta un IPL.
+- **Un DEACTIVATE o una parada se rechaza si z/OS no deja una unidad fuera de linea**,
+  por ejemplo con un `IEF238D` que nadie contesto (`ETAP749W`, nuevo).  Antes ETAPE se
+  iba y dejaba la unidad en linea sin nada detras.  `F ETAPESRV,RECOVER,UNIT=dddd`
+  tambien devuelve una unidad que se quedo fuera de linea (`ETAP752I`, nuevo).
+- **Un FORCE justo despues de un CANCEL** ya no hace que se rechace el DEACTIVATE
+  siguiente (`ETAP299W`).
+- **Un CLOSE de salida que coincide con la muerte de la tarea iniciada** acaba con error
+  (`ETAP070E`, U0326) si sus ultimos bloques no llegaron al servidor.  Antes podia acabar
+  bien, o esperar hasta un CANCEL.
+- **El borrado por seguridad borra.**  DATA SECURITY ERASE, la orden de `EDGINERS ERASE`
+  de RMM, quita de la imagen de la cinta todo lo que hay tras la posicion; la etiqueta
+  del volumen se queda.  Antes acababa bien y los datos seguian.  Un borrado que no
+  viene de un ERASE GAP se rechaza, como en las unidades reales.
+- **Una E/S que perdio a su dueno** no se olvida cuando otro espacio de direcciones usa la
+  unidad, y si el primer final forzado falla se intenta otra vez cada minuto (`ETAP750W`,
+  nuevo).
+- **Un bloque escrito con mas de 16 CCW encadenadas de datos** ya no se rechaza.
+- **Una ETAPECFG en un data set que no es `RECFM=FB LRECL=80`** se rechaza con su motivo
+  (`ETAP751E`, nuevo).  Antes los mensajes nombraban parametros que si estaban.
+- La tabla de unidades ya no toma 36 KB de CSA por debajo de los 16 MB.
+- Un puerto del servidor mayor que 32767 sale como es.
+- `ETAP633I` dice "FROM THE SERVER": una cinta que espera no siempre viene de la nube.
+- **El primer ACTIVATE toma unos 3,1 MB de ECSA fija** para su nucleo de canal nuevo, una
+  vez, y 8 KB para su bloque de paso nuevo; los anteriores quedan hasta el IPL.  Sin
+  ella, el ACTIVATE se rechaza (`ETAP333E`).
+- **Cambia la salida OCE `IFG019VM`: recargar sus tres salidas.**  `ETAPUX20`, `ETAPSCRD`,
+  `SCRDELTA` y `SCRFULL` no cambian.
+
+**Servidor de cintas y web**
+
+- **Tras un corte de red sin aviso, todas las unidades vuelven enseguida**, tambien con
+  tantas sesiones como admite el servidor.  Antes, con todas abiertas, no volvia ninguna
+  hasta que el keepalive de TCP acababa con la primera de las viejas.
+- **Un NAS que no contesta ya no se toma por una carpeta vacia.**  El servidor no escribe
+  hasta saber que la carpeta sigue siendo suya, las cintas que estan en la nube no se dan
+  por perdidas y un arranque sin el NAS se reintenta en lugar de pedir que se cree la
+  carpeta.
+- **Una cinta que no se pudo leer un momento mientras arrancaba el servidor** se lee otra
+  vez sola.  Antes quedaba retenida hasta el arranque siguiente, y RMM recibia un error
+  de escritura que no existia.
+- **RMM recibe un error de escritura solo cuando se corto una escritura**, no por una
+  cinta que solo se leia.
+- **Una cinta que hay que leer entera antes de montarla** ya no acaba en S413 con
+  `SERVERIP2`: el montaje espera y la consola lo dice (`ETAP633I`).
+- **Una libreria con `@`, `#` o `$` en el nombre** se puede administrar desde la web y las
+  herramientas.
+- **Cuando la carpeta de la primera libreria no contesta**, `/health`, `/ready` y lo que no
+  necesita a los usuarios siguen; lo demas contesta 503 en segundos.  Antes se paraba la
+  API entera para todas las librerias.
+- **El diario de administracion** ya no repite un numero cuando una herramienta escribe
+  junto al servidor en marcha, y la web ensena todas las lineas.
+- **En Windows, la carpeta de datos ya no queda abierta a todos los usuarios de la
+  maquina**: el script del servicio la deja para el sistema, los administradores, quien
+  instala y la cuenta del servicio, o dice como hacerlo si tiene otros ficheros.  El
+  servidor avisa si otros pueden leer su token de la API.
+- **En Windows, los programas del servidor ya no los puede cambiar cualquier usuario de la
+  maquina.**  En la raiz de un disco la carpeta de la instalacion lo permitia, y el servicio
+  los ejecuta con su cuenta: `install-etape-service.ps1 -Install` les deja solo el derecho a
+  leerlos, o dice como hacerlo si la carpeta tiene otros ficheros.
+- **En Windows, el servicio arranca con la cuenta que crea el script.**  Con la cuenta por
+  defecto, `etape`, la tarea se registraba y Windows no la ejecutaba nunca, porque la cuenta
+  no tenia el derecho de iniciar sesion como proceso por lotes; el script decia que habia
+  arrancado.  Ahora `-Install` le da ese derecho, y `-Install` y `-Start` lo dicen si Windows
+  no ejecuta la tarea.
+- **El servicio se instala con `LOCAL SERVICE` en un Windows de cualquier idioma**, y si
+  Windows rechaza la tarea el script lo dice y para.  Antes decia que estaba registrada.
+
+**Documentacion**
+
+- Guia de administracion: el borrado por seguridad y las copias a las que no llega (6.3),
+  una unidad que no sale de linea (2.2 y 9.4) y la carpeta de la primera libreria (4.3.3).
+- Instalacion: no tener una libreria debajo de una carpeta que se llame `etape-state` o
+  `quarantine`.
+
+**Limites conocidos**
+
+- Con `SERVERIP2`, un montaje que el servidor no acaba en unos 45 segundos por otra causa
+  falla, y el trabajo se repite: por ejemplo, el primer montaje de una imagen de muchos
+  GB copiada a la carpeta.
+- Un borrado por seguridad no escribe encima de los bloques del disco que quedan libres,
+  ni llega a la cuarentena, a las copias de la nube ni a las copias de seguridad.
+- Un trabajo cancelado dentro del OPEN de una cinta deja 1,2 KB de memoria comun hasta que
+  acaba su iniciador (guia de administracion, 9.5).
+
+### 0.1.5 (29 de diciembre de 2026, no publicada)
+
+Las cintas en un NAS y en la nube con el servidor de cintas en Linux y en un
+contenedor: probado, y arreglado lo que encontraron las pruebas.  Con las cintas en
+un disco local el trabajo normal no cambia.
+
+**Parte de z/OS**
+
+- El mismo codigo que la 0.1.4, con el numero nuevo: el driver y el servidor van
+  siempre juntos.
+- Las salidas OCE no cambian: no se recargan.  El nucleo de canal es el que la
+  0.1.4 dejo en el sistema.
+
+**Servidor de cintas y web**
+
+- **El servidor de cintas en Linux y en un contenedor, con las cintas en un NAS (SMB o
+  NFS 4.2) y copias en la nube, ya esta probado**, y tambien las copias en el almacen
+  de un proveedor de nube.
+- **Una lectura que corta la red** se repite hasta 30 segundos, y una que falla nunca
+  se toma por una cinta danada.  Antes, en Linux con una carpeta SMB, un corte
+  durante una lectura podia parecer el final del fichero, y una cinta buena podia
+  quedar retenida como danada.
+- **El candado de una carpeta de red** que se pierde con la conexion se nota y se toma
+  otra vez, y dos servidores en dos maquinas ya no escriben las mismas cintas: el que
+  perdio la carpeta para.  Un arranque rechazado dice quien la tiene.
+- **El servidor no escribe nada tarde en una carpeta que ya tomo otro**: tras un silencio
+  del NAS pregunta de quien es la carpeta antes de escribir.  En NFS 4 el sistema
+  descarta ademas lo que esperaba a mandarse; en SMB eso puede llegar todavia
+  (`ETAPE_ADMIN_GUIDE.md`, 4.3.2).
+- **Un corte de segundos en NFS 4** puede quitar el candado del fichero que se esta
+  escribiendo.  El servidor lo escribe otra vez y el trabajo sigue.
+- **`"ha"` con la carpeta en NFS 4** ya esta probado; hasta la 0.1.3 no arrancaba ningun
+  servidor.
+- **La base de usuarios** funciona en una carpeta SMB montada en Linux.
+- **Una parada con una carpeta que no contesta** suelta las librerias de las demas
+  carpetas, para que otro servidor las pueda servir.
+- **Un montaje scratch de una libreria en disco local** ya no espera a un NAS que no
+  contesta.
+- **Una cinta que solo esta en la nube** vuelve a un disco grande casi lleno: bastan
+  20 GiB libres.
+- **Un bucket copiado a otro almacen**, con otras versiones de sus objetos, se puede
+  usar: `rebuild` las acepta tras comparar cada imagen.
+- **Una autoridad nueva del almacen (`ca_file`)** no pide reiniciar.
+- **`rebuild` y `prune` ejecutados como root** dejan sus ficheros al dueno de la
+  carpeta.
+- **`tools/etape_cloud.py` y `tools/etape_standalone.py`** admiten `--cafile` e
+  `--insecure-loopback`, y ya no usan el proxy del entorno.
+- **Un arranque que falla por algo que puede pasar solo** (el servidor de ficheros no
+  contesta) acaba con codigo 1 y el servicio se reintenta; 2 queda para lo que alguien
+  tiene que arreglar.
+- Un montaje que no deja al servidor cerrar los permisos de sus secretos es un aviso
+  que dice como montarlo.
+- **Una herramienta ejecutada como root en un NAS donde root no tiene permisos** dice
+  que hay que ejecutarla con la cuenta del servidor.
+- **Un cambio anotado en el diario de administracion tras un corte** ya no se pierde
+  con la linea que el corte dejo a medias.
+
+**Documentacion**
+
+- En Linux el servicio arranca despues de que se monten sus discos
+  (`RequiresMountsFor=`), y la guia da las lineas para que espere a un NAS.  Una
+  instalacion de antes no cambia sola: anadirlas a su unidad.
+- Los `docker run` de la guia llevan `--restart unless-stopped` y `--stop-timeout
+  120`.  Un contenedor de antes hay que hacerlo otra vez con ellos.
+- Guia de administracion: lo que pide NFS 4 (4.3.2) y la regla para un bucket que
+  guarda versiones (4.3.3).
+
+**Limites conocidos**
+
+- El NAS se ha probado con un servidor de ficheros de otra maquina, por SMB y NFS
+  4.2; NFS 3 y los equipos de otros fabricantes, aun no.  El nivel de nube, con un
+  proveedor y cintas de 200 MB.
+- Tras un CANCEL y un FORCE seguidos de un trabajo que espera su cinta, el
+  DEACTIVATE se puede rechazar (`ETAP299W`) hasta `F ETAPESRV,RECOVER,READERS`.
 
 ### 0.1.4 (28 de diciembre de 2026, publicada)
 

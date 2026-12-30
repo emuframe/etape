@@ -14,24 +14,28 @@ lease read and write bypasses the client caches:
 
 The record is always exactly RECORD_SIZE bytes: one sector, one request.
 read_back() is the exception: the bytes of a range of any file, read the
-same way (design 150: what a flush left on another machine).
+same way (design 150: what a flush left on another machine).  It alone makes
+a read that its folder cut again (D210): who holds the lease has seconds to
+renew it, and looks again at the next beat.
 `direct_io=False` gives plain buffered I/O with fsync, only for a local-disk
 test (the "ha" key `direct_io`, HA2_DESIGN 1.3).
 
     create_exclusive(path, record) -> RecordHandle   CREATE_NEW / O_EXCL
     open_record(path, create=False) -> RecordHandle  rewrites offset 0
     read_record(path) -> bytes                       open, read, close
-    read_back(path, start, end) -> chunks            a file's bytes [start, end)
+    read_back(path, start, end, each) -> chunks      a file's bytes [start, end)
     check_directory(directory) -> dict               does DIR take it?
 """
 import ctypes
 import errno
+import functools
 import os
 import secrets
 import sys
 import threading
 from pathlib import Path
 
+import per_drive_reading as reading
 from per_drive_clock import clock
 
 RECORD_SIZE = 4096
@@ -356,21 +360,24 @@ def read_record(path, direct_io=True):
 READ_BACK_SIZE = 1 << 20
 
 
-def read_back(path, start, end):
+def read_back(path, start, end, each=None):
     """Design 150: the bytes [start, end) of a file, in chunks, as the
     storage gives them now and never from this system's cache.  A file that
     ends before `end` gives fewer; UnbufferedIOError where there is no such
     read (nothing was given then).  A request may be answered in part in the
-    middle of a file (Linux): only one that brings nothing new is its end."""
+    middle of a file (Linux): only one that brings nothing new is its end.
+    each: as in per_drive_reading."""
     if start >= end:
         return
-    handle = _open(path, True, write=False, disposition='existing')
+    handle = reading.again(lambda: _open(path, True, write=False, disposition='existing'),
+                           path, each)
     try:
         first = start & ~(ALIGN - 1)             # both ends of a request are aligned
         buffer = _new_buffer(True, min(READ_BACK_SIZE, (end - first + ALIGN - 1) & ~(ALIGN - 1)))
         while start < end:
             offset = start & ~(ALIGN - 1)
-            data = _read_open(handle, buffer, path, True, offset)[start - offset:end - offset]
+            data = reading.again(functools.partial(_read_open, handle, buffer, path, True, offset),
+                                 path, each)[start - offset:end - offset]
             if not data:
                 return
             yield data

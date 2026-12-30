@@ -41,6 +41,7 @@ from pathlib import Path
 from typing import Optional, Tuple, List
 
 import aws_format
+import per_drive_reading as reading
 from per_drive_durability import absent
 from per_drive_listing import prefix_names
 
@@ -198,39 +199,38 @@ class AWSTape:
 
             load_clean = True
             previous_flags = None
-            with open(self.filepath, 'rb') as stream:
-                f = aws_format.ImageReader(stream.read())
-                while True:
-                    record_offset = f.tell()
-                    try:
-                        # Design 78: one record, its segments joined (a
-                        # single segment is the memoryview it always was).
-                        record = aws_format.read_block(f)
-                    except EOFError:
-                        break  # Clean end of tape file
-                    except ValueError as e:
-                        if aws_format.consume_scratch_trailer(
-                                f, record_offset, previous_flags):
-                            break
-                        # Truncated header or data — stop cleanly, log, don't crash
-                        logger.warning(f"Corrupt/truncated block in {self.volser}: {e}")
-                        load_clean = False
+            f = aws_format.ImageReader(reading.read_bytes(self.filepath))
+            while True:
+                record_offset = f.tell()
+                try:
+                    # Design 78: one record, its segments joined (a
+                    # single segment is the memoryview it always was).
+                    record = aws_format.read_block(f)
+                except EOFError:
+                    break  # Clean end of tape file
+                except ValueError as e:
+                    if aws_format.consume_scratch_trailer(
+                            f, record_offset, previous_flags):
                         break
-                    curr_len, flags, data = record.length, record.flags, record.data
+                    # Truncated header or data — stop cleanly, log, don't crash
+                    logger.warning(f"Corrupt/truncated block in {self.volser}: {e}")
+                    load_clean = False
+                    break
+                curr_len, flags, data = record.length, record.flags, record.data
 
-                    if aws_format.is_tape_mark(flags):
-                        self.blocks.append(TapeBlock(is_tapemark=True))
-                    elif curr_len > 0 and aws_format.is_compressed(flags):
-                        # A damaged stream raises ValueError: the load
-                        # fails (RECOVERY), never other data.  P17a: each
-                        # stream is expanded to check it and to learn its
-                        # length, then dropped; the block keeps the stream.
-                        logical = len(aws_format.expand(data))
-                        self.blocks.append(TapeBlock(data=None, stored=data, length=logical))
-                    elif curr_len > 0:
-                        self.blocks.append(TapeBlock(data=data))
-                    previous_flags = flags
-                    # else: zero-length non-TM record — ignore
+                if aws_format.is_tape_mark(flags):
+                    self.blocks.append(TapeBlock(is_tapemark=True))
+                elif curr_len > 0 and aws_format.is_compressed(flags):
+                    # A damaged stream raises ValueError: the load
+                    # fails (RECOVERY), never other data.  P17a: each
+                    # stream is expanded to check it and to learn its
+                    # length, then dropped; the block keeps the stream.
+                    logical = len(aws_format.expand(data))
+                    self.blocks.append(TapeBlock(data=None, stored=data, length=logical))
+                elif curr_len > 0:
+                    self.blocks.append(TapeBlock(data=data))
+                previous_flags = flags
+                # else: zero-length non-TM record — ignore
             stats = self.get_stats()
             self.persisted_blocks = len(self.blocks)
             self.persisted_prev_len = self._last_prev_len()

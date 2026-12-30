@@ -53,6 +53,7 @@ import uuid
 
 import per_drive_fence as fence
 import per_drive_lab
+import per_drive_reading as reading
 from per_drive_drain import FRESH_STANDBY
 from per_drive_lease import (EpochTaken, HeldElsewhere, Lease, LeaseError, Times,
                              lease_directory, look_newest, watch_counter)
@@ -211,7 +212,7 @@ def node_identity(node_dir):
             with stream:
                 stream.write((uuid.uuid4().hex + '\n').encode('ascii'))
                 stream.fsync()
-    text = path.read_text(encoding='ascii').strip()
+    text = reading.read_text(path, 'ascii').strip()
     if not re.fullmatch(r'[0-9a-f]{32}', text):
         raise HaRefused(f'{path}: NOT A NODE ID (32 HEX DIGITS)')
     return text
@@ -258,7 +259,7 @@ def check_unleased(libraries, emit=None):
     emit = emit or emit_json
     for library in libraries:
         directory = lease_directory(library.tape_directory)
-        if not directory.is_dir():
+        if reading.absent(directory):           # an OSError: its folder does not say
             continue
         direct_io = True
         seen = look_newest(directory, direct_io=True)
@@ -301,7 +302,7 @@ def _lease_warning(emit, library, epoch, node, verdict, watch):
 
 
 def _digest(path):
-    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    return hashlib.sha256(reading.read_bytes(path)).hexdigest()
 
 
 def emit_json(event):

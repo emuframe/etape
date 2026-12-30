@@ -22,7 +22,13 @@ UMASK = 0o077
 
 
 class StartRefused(Exception):
-    """The server does not start; the text is the operator's (one line)."""
+    """The server does not start; the text is the operator's (one line).
+    passing: it may be well by itself in a moment (a folder of the network
+    that does not answer): the service manager is to try again."""
+
+    def __init__(self, text, passing=False):
+        super().__init__(text)
+        self.passing = passing
 
 
 def parse_umask(text):

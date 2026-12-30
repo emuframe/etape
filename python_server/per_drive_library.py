@@ -35,6 +35,7 @@ from collections.abc import Mapping
 import threading
 import time
 
+from per_drive_bounded import NotNow, bounded
 from per_drive_protocol import CONTROL_DEVICE, SCRA_NOT_STANDALONE
 
 
@@ -309,7 +310,7 @@ class ControlView:
 
     def retains(self, volume):
         store = self._router.store_for_volume(volume, self.system) or self.primary
-        return store.retains(volume)
+        return bounded(store, lambda: store.retains(volume))
 
     def mounted(self, volume):
         """D98 (#360): the library of volume has it mounted now."""
@@ -347,19 +348,20 @@ class CompositeScratch:
             names |= set(state.volumes)
         return names
 
-    def _state_for(self, volume):
-        return next((state for _, state in self._states if volume in state.volumes), None)
+    def _of(self, volume):
+        return next((of for of in self._states if volume in of[1].volumes), None)
 
     def released(self, name, rmm_time=None):
         if not self._states:
             return 2
-        state = self._state_for(name) or self._states[0][1]
-        return state.released(name, rmm_time=rmm_time)
+        store, state = self._of(name) or self._states[0]
+        return bounded(store, lambda: state.released(name, rmm_time=rmm_time))
 
 
 class CompositeRmm:
     """Design 91a: system, the system whose libraries' agents these are (a
-    result is taken only by an agent of its libraries)."""
+    result is taken only by an agent of its libraries).  D208: a library
+    whose folder does not answer has no step now; the others go on."""
 
     def __init__(self, router, agents, system=None):
         self._router = router
@@ -369,20 +371,32 @@ class CompositeRmm:
         self._owner = None
         self._turn = 0
 
+    def _store_of(self, agent):
+        return next((store for store, one in self.agents if one is agent), None)
+
+    def _step(self, agent):
+        return bounded(self._store_of(agent), agent.next_step)
+
     def next_step(self):
         """(step id, volume, verb) or None: one step outstanding across
         all the libraries."""
         with self._lock:
             if self._owner is not None:
                 if getattr(self._owner, 'outstanding', None) is not None:
-                    step = self._owner.next_step()
+                    try:
+                        step = self._step(self._owner)
+                    except NotNow:
+                        return None         # its answer is still to come
                     if step is not None or getattr(self._owner, 'outstanding', None) is not None:
                         return step
                 self._owner = None
             count = len(self.agents)
             for k in range(count):
                 agent = self.agents[(self._turn + k) % count][1]
-                step = agent.next_step()
+                try:
+                    step = self._step(agent)
+                except NotNow:
+                    continue
                 if step is not None:
                     self._owner = agent
                     self._turn = (self._turn + k + 1) % count
@@ -398,7 +412,8 @@ class CompositeRmm:
             agent = getattr(store, 'rmm', None) if store is not None else None
             if agent is None:
                 agent = self._owner or self.agents[0][1]
-            answer = agent.result(step, volume, verb, *rest)
+            answer = bounded(self._store_of(agent),
+                             lambda: agent.result(step, volume, verb, *rest))
             if agent is self._owner and getattr(agent, 'outstanding', None) is None:
                 self._owner = None
             return answer

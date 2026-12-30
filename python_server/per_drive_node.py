@@ -162,7 +162,7 @@ from dataclasses import dataclass, field
 import getpass
 import hashlib
 import hmac
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import ThreadingHTTPServer
 import json
 import logging
 import math
@@ -179,11 +179,13 @@ import urllib.error
 import urllib.request
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from per_drive_answer import AnsweringHandler, ClientGone  # noqa: E402
 import per_drive_door as doors  # noqa: E402
 import per_drive_fence as fence  # noqa: E402
 import per_drive_lab  # noqa: E402
 from per_drive_process import apply_umask, parse_umask  # noqa: E402
 import per_drive_rawio as rawio  # noqa: E402
+import per_drive_reading as reading  # noqa: E402
 from per_drive_clock import clock  # noqa: E402
 from per_drive_config import load_server_configuration  # noqa: E402
 from per_drive_drain import NO_STANDBY, WAITING_STANDBY, drain_fields  # noqa: E402
@@ -287,7 +289,7 @@ def pace_from_environment():
 
 def config_digest(path):
     """The sha256 of the configuration file, as the epoch record has it."""
-    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    return hashlib.sha256(reading.read_bytes(path)).hexdigest()
 
 
 def _not_listed(exc):
@@ -1702,15 +1704,13 @@ class HaApi:
         self.node = node
         outer = self
 
-        class Handler(BaseHTTPRequestHandler):
+        class Handler(AnsweringHandler):
+            api_name = 'ETAPE HA API'
+
             def _answer(self, status, body):
-                data = json.dumps(body, indent=1).encode('utf-8')
-                self.send_response(status)
-                self.send_header('Content-Type', 'application/json')
-                self.send_header('Content-Length', str(len(data)))
-                self.send_header('Cache-Control', 'no-store')
-                self.end_headers()
-                self.wfile.write(data)
+                self.answer_with(status, [('Content-Type', 'application/json'),
+                                          ('Cache-Control', 'no-store')],
+                                 json.dumps(body, indent=1).encode('utf-8'))
 
             def do_GET(self):
                 status, body = outer.answer('GET', self.path, self.headers.get('Authorization'))
@@ -1724,7 +1724,10 @@ class HaApi:
                 if not 0 <= length <= MAX_BODY:
                     self._answer(400, {'error': f'A body of 0 to {MAX_BODY} bytes'})
                     return
-                raw = self.rfile.read(length) if length else b''
+                try:
+                    raw = self.read_body(length) if length else b''
+                except ClientGone:
+                    return
                 try:
                     body = json.loads(raw.decode('utf-8')) if raw.strip() else None
                 except (UnicodeDecodeError, ValueError):
@@ -1746,7 +1749,7 @@ class HaApi:
 
     def token(self):
         try:
-            text = self.node.token_path.read_text(encoding='ascii').strip()
+            text = reading.read_text(self.node.token_path, 'ascii').strip()
         except (OSError, UnicodeDecodeError):
             return None
         return text if len(text) >= 32 else None
@@ -1830,9 +1833,7 @@ def _run(args, server_options):
 
 
 def _status(args):
-    config = load_server_configuration(Path(args.configuration))
-    token = state_path(config.primary.tape_directory, TOKEN_FILE).read_text(
-        encoding='ascii').strip()
+    token = _token(args.configuration)
     request = urllib.request.Request(f'http://{args.host}:{args.ha_port}/api/v1/ha',
                                      headers={'Authorization': f'Bearer {token}'})
     try:
@@ -1949,8 +1950,7 @@ def _takeover_command(args):
 
 def _token(configuration):
     config = load_server_configuration(Path(configuration))
-    return state_path(config.primary.tape_directory, TOKEN_FILE).read_text(
-        encoding='ascii').strip()
+    return reading.read_text(state_path(config.primary.tape_directory, TOKEN_FILE), 'ascii').strip()
 
 
 def _call(url, token, body=None, timeout=30):

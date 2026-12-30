@@ -1,6 +1,6 @@
 # Emuframe Tape Server (ETAPE): limites conocidos de la beta
 
-Lo que ETAPE 0.1.4 no hace todavia, lo que no esta medido y lo que hay que
+Lo que ETAPE 0.1.6 no hace todavia, lo que no esta medido y lo que hay que
 saber antes de ponerlo delante de trabajo real.  Cada punto dice que pasa,
 que hacer y donde esta el detalle.  ETAPE no es un producto de IBM: IBM no
 lo soporta ni lo respalda (`ETAPE_ZOS_INTERFACES.md`, 4).
@@ -31,16 +31,23 @@ English: `ETAPE_BETA_LIMITS.en.md`.
 - **El servidor de cintas en Windows** vigila como mucho 510 sesiones a la
   vez: con mas unidades lo avisa al arrancar y una unidad de mas espera a
   que acabe otra sesion.  Para mas, Linux (probado con 512 unidades).
+- **Con `SERVERIP2`, un montaje que el servidor no acaba en unos 45 s falla**
+  y el trabajo se repite: por ejemplo, la primera vez que monta una imagen de
+  muchos GB copiada a la carpeta, que lee entera (guia de administracion, 3.2).
 - **Las imagenes, en un disco local** (NTFS, ext4, xfs) **o en una carpeta de
-  red.**  SMB esta probado con el servidor de cintas en Windows y un servidor
-  de ficheros de otra maquina; desde Linux o un contenedor, NFS y los equipos
-  de otros fabricantes, no.  Ampliar una cinta de muchos GB
+  red.**  Con un servidor de ficheros de otra maquina estan probados SMB, con el
+  servidor de cintas en Windows, en Linux y en un contenedor, y NFS 4.2, en Linux y
+  en un contenedor.  NFS 3 y los equipos de otros fabricantes, no.  Ampliar una cinta de muchos GB
   (`DISP=MOD`) en una carpeta lenta puede tardar mas de lo que z/OS espera.
-  Antes de usarla: guia de administracion, 4.3.2.
-- **El nivel de nube (S3)** esta probado con el servidor de cintas en Windows y
-  un almacen de pruebas propio, no desde Linux o un contenedor ni con el
-  almacen de un proveedor: empezar por `etape_cloud.py probe` y por copias, sin
-  `evict` (guia, 4.3.3).  Las clases de archivo no se admiten.
+  En Linux, si la carpeta deja de contestar mientras se escribe una cinta, el
+  servidor no acaba su parada hasta que contesta.  Por SMB, Linux pide un nucleo
+  6.17 o posterior, o uno con el arreglo de septiembre de 2025: sin el se puede
+  perder un fichero de estado del servidor.  Antes de usarla: guia de
+  administracion, 4.3.2.
+- **El nivel de nube (S3)** esta probado con el servidor de cintas en Windows, en
+  Linux y en un contenedor, con dos almacenes de pruebas en la misma maquina y con el
+  de un proveedor, con cintas de 200 MB.  Con otro proveedor, empezar por
+  `etape_cloud.py probe` y por copias, sin `evict` (guia, 4.3.3).  Las clases de archivo no se admiten.
 - **Contenedor:** la imagen se construye desde el repositorio
   (`docker/Dockerfile`, `INSTALL.md` 5.2); no hay imagen publicada ni
   despliegue para orquestadores.
@@ -140,13 +147,20 @@ English: `ETAPE_BETA_LIMITS.en.md`.
   `IEC.TAPERING` de la clase FACILITY de RACF (sin probar con ETAPE).  La
   3590 de ETAPE tampoco anuncia esa proteccion (sin probar: contar con lo
   mismo que en la 3480).
+- **Borrado por seguridad (DATA SECURITY ERASE, el de `EDGINERS ERASE` de
+  RMM):** quita de la imagen de la cinta todo lo que hay desde la posicion
+  hasta el final, y la orden acaba cuando ya esta en el disco del servidor.
+  La etiqueta del volumen se queda.  **No escribe encima de los bloques del
+  disco que quedan libres ni llega a las copias que ya existen:** la
+  cuarentena, las de la nube y las copias de seguridad.  Que hacer con
+  ellas, en `ETAPE_ADMIN_GUIDE.md` 6.3.
 
 ## 4. Operacion
 
 - **Un CANCEL dentro del OPEN, el CLOSE o el EOV** (lo mas frecuente, un
   trabajo que espera su montaje): el trabajo acaba y la unidad se
-  reutiliza, pero queda un resto pequeno en la SQA y la ESQA hasta que
-  acaba el iniciador (`ETAP628W ... R=1`).  Sin IPL: parar y arrancar el
+  reutiliza, pero queda un resto pequeno (alrededor de 1,2 KB) en la SQA y
+  la ESQA, que es del address space del iniciador (`ETAP628W ... R=1`).  Sin IPL: parar y arrancar el
   iniciador en un momento sin trabajos (`ETAPE_ADMIN_GUIDE.md`, 9.5).
 - **Los mensajes de desmontaje se acumulan** en la AMRF con unidades
   stand-alone o de una MTL (`IEF234E`, `IEC502E`), como con unidades

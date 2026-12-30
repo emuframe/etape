@@ -38,6 +38,7 @@ import uuid
 import per_drive_cloudstate as cloudstate
 import per_drive_diskspace as diskspace
 import per_drive_fence as fence
+import per_drive_reading as reading
 from per_drive_cloudconfig import STORAGE_CLASSES
 from per_drive_durability import (EvidenceAborted, RecoveryRequired, _file_identity,
                                   carry_evidence, forget_evidence, image_evidence, replace_file,
@@ -284,6 +285,8 @@ class Evictions:
         except RecoveryRequired:
             actual = None
         except FileNotFoundError:
+            if not reading.absent(path):        # an OSError: its folder does not say
+                raise NotEvicted(f'{volume} CHANGED MEANWHILE', busy=True) from None
             raise NotEvicted(f'{volume} IS NOT ON THE DISK') from None
         if actual != image:
             raise NotEvicted(f'THE IMAGE OF {volume} ON THE DISK IS NOT THE ONE ITS LEDGER NAMES')
@@ -368,7 +371,7 @@ class Evictions:
         """Steps 4 and 5, with the volume held."""
         tier, directory, image = self.tier, library.directory, found.latest['image']
         stable = directory / image['name']
-        fence.check()
+        fence.check(directory)
         leaving = directory / f'.{volume}.{uuid.uuid4().hex}.etape-evict.aws'
         try:
             replace_file(stable, leaving)

@@ -62,6 +62,7 @@ from pathlib import Path
 import aws_index
 import per_drive_cloudstate as cloudstate
 import per_drive_fence as fence
+import per_drive_reading as reading
 import per_drive_tapefiles as tapefiles
 import per_drive_writepoint as writepoint
 from per_drive_durability import (Ledger, RecoveryRequired, _compute_evidence, absent, canonical,
@@ -563,7 +564,7 @@ def release(directory, volume, digest, discard_uncommitted=False, operator=None,
     committed = dict(ledger.latest['image'])
     stable = directory / f'{volume}.aws'
     candidate = directory / committed['name']
-    if committed['name'] != stable.name and candidate.is_file() and not candidate.is_symlink():
+    if committed['name'] != stable.name and reading.plain(candidate):
         path, expected = candidate, committed
     else:
         path, expected = stable, dict(committed, name=stable.name)
@@ -572,7 +573,7 @@ def release(directory, volume, digest, discard_uncommitted=False, operator=None,
                  without_image(directory, volume, found['state'], committed, instead))
     if cloudstate.in_cloud(directory, volume, ledger) is not None:
         raise ReleaseRefused(409, cloudstate.recall_text(volume))
-    if not path.is_file() or path.is_symlink():
+    if not reading.plain(path):
         raise ReleaseRefused(409, f'{volume}: its image {path.name} is missing: {otherwise}')
     # The whole image read now: never the evidence kept for its identity.
     forget_evidence(directory, {path.name})
@@ -626,7 +627,7 @@ def release(directory, volume, digest, discard_uncommitted=False, operator=None,
     fence.make_dir(target, parents=True, exist_ok=True)
     moved = {}
     if not absent(ledger.path, directory):
-        old = ledger.path.read_bytes()
+        old = reading.read_bytes(ledger.path)
         fence.write_atomic(target / ledger.path.name, old)
         moved[ledger.path.name] = {'size': len(old), 'sha256': hashlib.sha256(old).hexdigest(),
                                    'copied': True}
@@ -639,8 +640,7 @@ def release(directory, volume, digest, discard_uncommitted=False, operator=None,
         # The committed candidate becomes VOLSER.aws (an older commit goes),
         # as a publication does; the new ledger then names VOLSER.aws.
         replace_file(path, stable)
-        with fence.open_write(stable, 'r+b') as stream:
-            stream.fsync()
+        fence.sync_file(stable)
         sync_directory(directory)
     record_evidence(stable, image)
     fence.make_dir(ledger.path.parent, exist_ok=True)

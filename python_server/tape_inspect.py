@@ -17,6 +17,7 @@ import argparse
 from pathlib import Path
 
 import aws_format
+import per_drive_reading as reading
 
 # EBCDIC to ASCII
 EBCDIC_TO_ASCII = bytes([
@@ -108,7 +109,7 @@ def inspect_tape(filepath: str, block_range=None, labels_only=False,
         start = int(parts[0])
         end = int(parts[1]) if len(parts) > 1 else start
 
-    with open(path, 'rb') as f:
+    with reading.open_read(path) as f:
         while True:
             try:
                 # Design 78: one block, of one segment or several.

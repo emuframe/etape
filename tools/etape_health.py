@@ -162,10 +162,28 @@ def loopback(host):
         return False
 
 
+def add_tls_options(parser):
+    """D218: how a tool that sends a token looks at the API's certificate."""
+    parser.add_argument('--cafile', help='CA certificates (PEM) to verify an https API')
+    parser.add_argument('--insecure-loopback', action='store_true',
+                        help='over https to a loopback address only, do not verify the '
+                             'certificate (a self-signed one); never elsewhere')
+
+
+def verified(url, insecure_loopback):
+    """(whether the certificate of `url` is verified, what to say of it or
+    None) of a tool with add_tls_options."""
+    host = urlsplit(url).hostname
+    if insecure_loopback and not loopback(host):
+        return True, (f'--insecure-loopback not used: {host} is not a loopback address '
+                      '(its certificate is verified)')
+    return not insecure_loopback, None
+
+
 def opener(url, local=False, cafile=None, verify=None):
     """A urllib opener for `url`: no proxy; https verified unless loopback
     or local (see the module's text).  verify True or False decides alone
-    (tools/etape_diag.py, which may send a token)."""
+    (the tools that may send a token)."""
     handlers = [urllib.request.ProxyHandler({})]
     if urlsplit(url).scheme == 'https':
         if verify is None:

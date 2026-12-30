@@ -116,7 +116,7 @@ it does, and how to do it by hand, is in sections 2 to 6.
    with the new IODF** (on IBM Z Development and Test Environment, also a
    restart of the environment with the new device map): it is the longest
    step of the installation, start it on the first day.
-4. Upload `etape-zos-0.1.4.xmit` in binary to `SYS2.ETAPE.XMIT` (section 3)
+4. Upload `etape-zos-0.1.6.xmit` in binary to `SYS2.ETAPE.XMIT` (section 3)
    and submit `ETAPEINS.jcl`, from the `zos` folder of the data: it
    receives the library and writes ETAPECFG, the ETAPESRV procedure and
    the PROGET member (APF and the exits).  Every step, RC 0.  It is for a
@@ -193,7 +193,7 @@ missing or not valid.
 
 | Piece | Where it is published | Destination |
 |---|---|---|
-| z/OS load library (the four modules below) | `etape-zos-0.1.4.xmit`, in the version's GitHub release | `hlq.ETAPE.LOADLIB`, APF-authorized |
+| z/OS load library (the four modules below) | `etape-zos-0.1.6.xmit`, in the version's GitHub release | `hlq.ETAPE.LOADLIB`, APF-authorized |
 | STC procedure | `ETAPESRV_PROC.jcl` | a PROCLIB, member `ETAPESRV` |
 | Configuration (commented sample) | `ETAPECFG.cfg` | `hlq.ETAPE.CONFIG(ETAPECFG)` |
 | Scratch jobs | `EXPROC.jcl`, `SCRDELTA.jcl`, `SCRDALOC.jcl`, `SCRFULL.jcl` | `hlq.ETAPE.JCL` |
@@ -244,8 +244,10 @@ part is only the XMIT of each release.
   a pass-through block of 8 KB (two pages) of CSA that stays until the IPL
   (`ETAP569I` when it is created); one block serves 128 ACTIVATEs and is
   reused while neither the build nor the unit ranges change.  With more
-  than 128 blocks (1 MB) ETAPE issues `ETAP573W`: plan an IPL.  Why this
-  point, what ETAPE uses from z/OS and with which safeguards:
+  than 128 blocks (1 MB) ETAPE issues `ETAP573W`: plan an IPL.  The code of
+  `IFG019VM` that this I/O uses runs in a 12 KB copy in fixed CSA, which the
+  ACTIVATE makes and which also stays until the IPL: the one z/OS loads for
+  the exits is pageable.  Why this point, what ETAPE uses from z/OS and with which safeguards:
   `ETAPE_ZOS_INTERFACES.en.md` (in Spanish, `ETAPE_ZOS_INTERFACES.md`).
 - **No CVTUSER.**  ETAPE neither reads nor writes CVTUSER: its tables are
   anchored in the system-level name/token pairs `ZETECT` and `ZETAPEGN`,
@@ -303,7 +305,11 @@ part is only the XMIT of each release.
 - **Stand-alone units**: no SMS library and no OAM, but two changes on
   z/OS.  The SMS ACS routines: the STORCLAS one leaves the ETAPE esoteric
   and every VOL=REF to a non-SMS data set without a class (translate,
-  validate and activate the SMS configuration).  DFSMSrmm, when it is
+  validate and activate the SMS configuration).  Without the first, the new
+  file ends with IGD17045I or goes to disk; without the second, the second
+  file of a tape ends with IGD305I.  For example, the first `WHEN` of the
+  routine: `WHEN (&UNIT = 'ETAPESA' OR &ANYVOL = 'REF=NS')`, with
+  `SET &STORCLAS = ''` and `EXIT`.  DFSMSrmm, when it is
   there: it must ignore their volumes (for example `OPENRULE VOLUME(SA*)
   TYPE(NORMM) OUTPUT(IGNORE)` in EDGRMMxx for their prefix; it takes
   effect with `F DFRMM,M=xx`).  Jobs always name that esoteric in
@@ -447,7 +453,7 @@ it is what is known and what is not.
 
 From the version's GitHub release, on the PC:
 
-- `etape-zos-0.1.4.xmit`: the z/OS load library (section 1).
+- `etape-zos-0.1.6.xmit`: the z/OS load library (section 1).
 - `SHA256SUMS`: the SHA-256 sum of each file of the release.
 
 **Before uploading anything to z/OS**, check the sum.  On Linux (with
@@ -461,14 +467,14 @@ On Windows (PowerShell), and compare the `Hash` with the file's line in
 `SHA256SUMS` (case does not matter):
 
 ```
-Get-FileHash -Algorithm SHA256 etape-zos-0.1.4.xmit
+Get-FileHash -Algorithm SHA256 etape-zos-0.1.6.xmit
 ```
 
 And its provenance, with the GitHub CLI (`OWNER/REPO` is the ETAPE
 repository on GitHub):
 
 ```
-gh attestation verify etape-zos-0.1.4.xmit --repo OWNER/REPO
+gh attestation verify etape-zos-0.1.6.xmit --repo OWNER/REPO
 ```
 
 Each file of the release carries a Sigstore attestation made by the
@@ -497,12 +503,12 @@ owner's z/OS, not on GitHub.  If a check fails, do not upload the file.
    ftp <z/OS address>
    binary
    quote site recfm=fb lrecl=80 blksize=3120
-   put etape-zos-0.1.4.xmit 'hlq.ETAPE.XMIT'
+   put etape-zos-0.1.6.xmit 'hlq.ETAPE.XMIT'
    quit
    ```
 
    Or with the z/OSMF or Zowe file upload in binary mode (for example
-   `zowe zos-files upload file-to-data-set etape-zos-0.1.4.xmit
+   `zowe zos-files upload file-to-data-set etape-zos-0.1.6.xmit
    "hlq.ETAPE.XMIT" --binary`).
 
 3. Receive it into a library that does not exist yet: RECEIVE creates it
@@ -631,9 +637,12 @@ https://www.ibm.com/docs/en/zos/3.1.0?topic=pr-lla-parmlib-data-sets-lla-managed
    version from it) to the server machine with the repository's layout: the server serves the web from `web/dist`, next to
    `python_server/` (elsewhere, `--ui-dir`).
 2. One folder per library for its images (the server does not create
-   them), and the configuration file (`ETAPE_ADMIN_GUIDE.en.md`, section
+   them; none under a folder named `etape-state` or `quarantine`, which are
+   ETAPE's own names), and the configuration file (`ETAPE_ADMIN_GUIDE.en.md`, section
    4.2): each library with its `devices` (the same units as its `UNITS=`
-   range), its volumes and its capacity.
+   range), its volumes and its capacity.  On Windows every user of the
+   machine can read a folder made under the root of a disk, and these hold
+   the tapes, the users and the API token: 5.3 narrows them.
 3. Start the server as a service, which does not depend on a user
    session and starts again when it fails (5.1 on Linux, 5.3 on Windows,
    5.2 in Docker).  By hand, for a test:
@@ -671,7 +680,9 @@ example `deploy/systemd/etape-server.service`: its own unprivileged user,
 start refused, nor 75, another server's lease), a large enough
 `LimitNOFILE=` (section 2.2), the log rotated in `/var/log/etape` and the
 rest of the system read only for it (`ProtectSystem=strict`;
-`ReadWritePaths=`, the configuration's folder and each library's).  Adjust
+`ReadWritePaths=`, the configuration's folder and each library's).  With
+`RequiresMountsFor=`, the same folders, the service starts after the disks
+they are on are mounted and stops before they are unmounted.  Adjust
 the paths and options of the file and:
 
 ```
@@ -682,6 +693,15 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now etape-server
 python3 tools/etape_health.py --ready
 ```
+
+A library on another disk of the machine goes in both lines,
+`ReadWritePaths=` and `RequiresMountsFor=`, with a blank between folders.  One
+in a network folder goes in neither: it has its own line in `/etc/fstab` and
+its own lines for the service, which wait for the NAS if it is back later than
+the machine (`ETAPE_ADMIN_GUIDE.en.md`, 4.3.2).  If a folder is missing from
+`ReadWritePaths=`, the start says so (`CANNOT WRITE IN folder: Read-only file
+system`) and ends with exit status 2: the service is not tried again by itself.  Add
+it, `systemctl daemon-reload` and start again.
 
 `systemctl stop etape-server` is the orderly stop (SIGTERM: the server
 closes its sessions and its volumes).  The JSON events and the start
@@ -734,20 +754,21 @@ errors, in the journal: `journalctl -u etape-server`; the log, in
      PCs no ETP2 port).
   5. The web: `https://<server>:3495/ui/`.  It does not answer over plain
      HTTP.
-  6. The operator tools, over https too: `etape_standalone.py` with
-     `--url https://<server>:3495` (the name of its certificate, signed by
-     an authority the machine trusts) and `etape_diag.py` with `--cafile`
-     or `--insecure-loopback` (5.4).  On the server machine,
-     `etape_health.py` and `etape_diag.py` need the API's address too:
-     `--url https://127.0.0.1:3495` (or the variable `ETAPE_API_URL`; with
-     another address than `0.0.0.0` in `--api-host`, that one, and
-     `--cafile`).  They read it from the server's command line only on
+  6. The operator tools, over https too: `etape_standalone.py`,
+     `etape_cloud.py` and `etape_diag.py` with `--url https://<server>:3495` (the
+     name of its certificate, signed by an authority the machine trusts or by the
+     one of `--cafile FILE`).  None of them uses a proxy.  On the server machine,
+     all of them, and `etape_health.py`, need the API's address too:
+     `--url https://127.0.0.1:3495` (with another address than `0.0.0.0` in
+     `--api-host`, that one, and `--cafile`).  `etape_standalone.py` and
+     `etape_cloud.py` take it only from `--url`.  `etape_health.py` and
+     `etape_diag.py` take it also from the variable `ETAPE_API_URL` or, only on
      Linux and only from a server of the same user (the service runs as
-     `etape`);
-     otherwise they ask `http://127.0.0.1:3495`, which no longer answers.
+     `etape`), from the server's command line.  Without it, all of them ask
+     `http://127.0.0.1:3495`, which no longer answers.
      `etape_health.py` does not check the certificate on the loopback;
-     `etape_diag.py` also needs `--insecure-loopback` there (or
-     `--cafile`).  From then on, wherever this guide says
+     the other three also need `--insecure-loopback` there (or `--cafile`),
+     which is only for this machine.  From then on, wherever this guide says
      `etape_health.py --ready` (sections 6, 7 and 8):
      `python tools/etape_health.py --url https://127.0.0.1:3495 --ready`.
 
@@ -765,20 +786,45 @@ unprivileged user (uid 1000) and its data goes in a volume mounted at
    built in `web/dist`):
 
    ```
-   docker build -f docker/Dockerfile -t etape-server:0.1.4 .
+   docker build -f docker/Dockerfile -t etape-server:0.1.6 .
    ```
 
 2. The volume with the configuration (`ETAPE_CONFIG=/data/etape.json`) and
    one folder per library (`tape_directory` is relative to `/data`).  The
-   format and a library example: `ETAPE_ADMIN_GUIDE.en.md`, 4.2.
+   format and a library example: `ETAPE_ADMIN_GUIDE.en.md`, 4.2.  With the
+   files ready in the present folder of the machine:
+
+   ```
+   docker run --rm -v etape-data:/data --entrypoint mkdir etape-server:0.1.6 -p /data/LIB3490
+   docker run --rm -i -v etape-data:/data --entrypoint sh etape-server:0.1.6 \
+     -c 'umask 077; cat > /data/etape.json' < etape.json
+   docker run --rm -i -v etape-data:/data --entrypoint sh etape-server:0.1.6 \
+     -c 'umask 077; cat > /data/cloud.json' < cloud.json
+   ```
+
+   The first makes a library's folder; the last is only for the cloud
+   (`"credentials_file": "cloud.json"`; `ETAPE_ADMIN_GUIDE.en.md`, 4.3.3).  What
+   is made this way belongs to the container's user, and only it can read the
+   files.  `docker cp` would leave them to root, and the server could not read
+   the credentials.
 
 3. Start it.  ETP2 on port 3490 (the `SERVERPORT` of ETAPECFG); the API
    and the web only on the container's loopback:
 
    ```
    docker run -d --name etape-server --hostname "etape-$(hostname)" \
-     -v etape-data:/data -p 3490:3490 etape-server:0.1.4
+     --restart unless-stopped --stop-timeout 120 \
+     -v etape-data:/data -p 3490:3490 etape-server:0.1.6
    ```
+
+   With `--restart unless-stopped`, Docker starts it again if it fails and
+   when the machine or Docker starts, unless somebody stopped it.  Without it,
+   it stays stopped.  With `--stop-timeout 120` it has time for the orderly
+   stop, which can take 105 s: without it, Docker ends the process 10 s after
+   it asks it to stop.  With a configuration that the server refuses, the
+   container ends at once, and Docker may start it again and again:
+   `docker logs etape-server` says why, and `docker stop etape-server` keeps it
+   stopped while it is corrected.
 
    The `--hostname` is the name of this installation, and no other one may
    have it: the copies in the cloud say which machine made them.  With
@@ -796,6 +842,35 @@ unprivileged user (uid 1000) and its data goes in a volume mounted at
    it.  If the container already had `TZ`, leave it: the times without a `Z`
    of 0.1.1 are read with it (`ETAPE_ADMIN_GUIDE.en.md`, 4.3).
 
+   **A library in a network folder.**  The folder is mounted on the machine,
+   not in the container, with the line of `ETAPE_ADMIN_GUIDE.en.md`, 4.3.2, and
+   `uid=1000,gid=1000` in SMB; in NFS it has to belong to 1000 on the NAS.  The
+   container takes it with one more option, `-v /mnt/tapes:/data/tapes`, and the
+   library has `"tape_directory": "tapes/LIB3490"` and `"storage": "network"`.
+
+   - The folder has to be mounted before Docker starts the container: one that is
+     mounted later is not seen inside until the container starts again
+     (`docker restart etape-server`).  With `"storage": "network"` the server does
+     not start on the empty folder.
+   - For Docker to wait for the NAS when the machine starts,
+     `sudo systemctl edit docker` with the lines of that section, without
+     `ReadWritePaths=`.  All the containers of the machine wait with it.
+   - The library's folder, if it is not made yet:
+     `docker run --rm -v etape-data:/data -v /mnt/tapes:/data/tapes --entrypoint mkdir
+     etape-server:0.1.6 -p /data/tapes/LIB3490`.
+   - To try the folder, as in that section, with the journal in the volume:
+
+     ```
+     docker exec -it -w /data etape-server python /app/tools/etape_storage.py /data/tapes/LIB3490
+     docker exec -it -w /data etape-server python /app/tools/etape_storage.py /data/tapes/LIB3490 --crash-write journal.txt
+     docker exec -it -w /data etape-server python /app/tools/etape_storage.py /data/tapes/LIB3490 --crash-verify journal.txt
+     ```
+
+     Before the first start of the server, the same with
+     `docker run --rm -it -v etape-data:/data -v /mnt/tapes:/data/tapes -w /data
+     --entrypoint python etape-server:0.1.6` instead of `docker exec -it -w /data
+     etape-server python`.
+
    The tools are used from inside:
    `docker exec etape-server python /app/tools/etape_standalone.py ...` and
    `docker exec -it etape-server python /app/tools/etape_users.py list`
@@ -808,12 +883,15 @@ unprivileged user (uid 1000) and its data goes in a volume mounted at
    (`ETAPE_ADMIN_GUIDE.en.md`, 4.3.2 and 4.3.3), the same way:
    `docker exec etape-server python /app/tools/etape_cloud.py probe`.  What
    needs the server stopped (`rebuild`), in a container of its own with the
-   same volume:
+   same `-v` as the server's, also that of the network folder:
 
    ```
-   docker run --rm -v etape-data:/data --entrypoint python \
-     etape-server:0.1.4 /app/tools/etape_cloud.py rebuild LIBRARY --into /data/FOLDER
+   docker run --rm -v etape-data:/data -v /mnt/tapes:/data/tapes --entrypoint python \
+     etape-server:0.1.6 /app/tools/etape_cloud.py rebuild LIBRARY --into /data/tapes/FOLDER
    ```
+
+   For a library that is in the volume, without the second `-v` and with
+   `--into /data/FOLDER`.
 
 4. The web and the API from other machines: they need users and TLS;
    without users the server does not open the API outside the loopback
@@ -822,7 +900,7 @@ unprivileged user (uid 1000) and its data goes in a volume mounted at
 
      ```
      docker run --rm -it -v etape-data:/data --entrypoint python \
-       etape-server:0.1.4 /app/tools/etape_users.py add admin --role admin-seguridad
+       etape-server:0.1.6 /app/tools/etape_users.py add admin --role admin-seguridad
      ```
 
    - A certificate and its key in a folder that the container's user
@@ -835,17 +913,31 @@ unprivileged user (uid 1000) and its data goes in a volume mounted at
 
      ```
      docker run -d --name etape-server --hostname "etape-$(hostname)" \
+       --restart unless-stopped --stop-timeout 120 \
        -v etape-data:/data -v "$PWD/certs:/certs:ro" -p 3490:3490 -p 3495:3495 \
-       etape-server:0.1.4 /data/etape.json --host 0.0.0.0 --port 3490 \
+       etape-server:0.1.6 /data/etape.json --host 0.0.0.0 --port 3490 \
        --api-host 0.0.0.0 --api-port 3495 \
        --api-tls-cert /certs/api.pem --api-tls-key /certs/api.key
      ```
 
    - The web: `https://<machine>:3495/ui/`.  It does not answer over plain
      HTTP; without a session, the API gives 401.
-   - The tools, with users, need a service key:
-     `docker exec etape-server python /app/tools/etape_users.py key admin
-     --file <token file>` (`ETAPE_ADMIN_GUIDE.en.md`, 7.4).
+   - The tools, with users, need a service key, of a user of their own
+     (`ETAPE_ADMIN_GUIDE.en.md`, 7.4): `admin`, with only
+     `admin-seguridad`, touches no tape.
+
+     ```
+     docker exec -it etape-server python /app/tools/etape_users.py add etape-tools \
+       --role operador --role admin-librerias
+     docker exec etape-server python /app/tools/etape_users.py key etape-tools \
+       --file /data/etape-tools.token
+     ```
+
+   - `etape_cloud.py` and `etape_standalone.py` are then used with the API's address
+     and without checking the certificate, because the connection does not leave the
+     container; these options go before the order:
+     `docker exec etape-server python /app/tools/etape_cloud.py --url
+     https://127.0.0.1:3495 --insecure-loopback --token-file /data/etape-tools.token status`.
 
 5. With z/OS behind NAT (Docker Desktop, WSL), the `addresses` list of a
    system sees the NAT address, not the z/OS one: protect the network
@@ -868,7 +960,11 @@ accounts) and the server's Python.
 It needs Python 3.11 or later installed for all users (for example in
 `C:\Program Files\Python314`: one installed for a single user cannot be
 run by the task's account).  From PowerShell as an administrator, in the
-server's folder:
+server's folder.  If PowerShell does not load the script (the execution of
+scripts is disabled, or the file is not digitally signed), first, in that same
+window, `Set-ExecutionPolicy -Scope Process Bypass -Force`: it lasts only for
+that window, and each new one needs it again (also in 7.1).  A group policy can
+forbid it.
 
 ```
 .\deploy\windows\install-etape-service.ps1 -Install -Configuration D:\ETAPE\data\etape.json `
@@ -887,9 +983,48 @@ server's folder:
   server does not know them: give with `-Credential` an account that has
   permission on the share (`ETAPE_ADMIN_GUIDE.en.md`, 4.3.2).  The account gets
   Modify on the configuration's folder and each library's folder, and
-  Read on the installation; it needs the right to log on as a batch job,
-  which Task Scheduler grants when it registers the task (a domain policy
-  can remove it).
+  Read on the installation, and the right to log on as a batch job if it has
+  not got it: without it Windows never runs the task.  A policy of the
+  machine or of the domain can deny it, and then `-Install` says so and stops.
+  A domain policy that sets who has that right takes it away again at its next
+  update, and the task no longer starts: put the account in that policy.
+- Who reads the data: the configuration's folder and each library's hold
+  the tapes, the users and the API token.  One that every user of the
+  machine can read (as one made under the root of a disk) is left only to
+  the system, the administrators, whoever installs and the account, with
+  nothing inherited; an account that was given it by name (the backup's, for
+  example) keeps it.  A folder with other files than ETAPE's is not changed: a
+  warning says so and gives the order (on a file server it is done there).  By
+  hand, for a server that this script does not start (`etape` is the account
+  that runs it; in PowerShell as an administrator):
+
+  ```
+  icacls D:\ETAPE\data /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "$(whoami):(OI)(CI)F" "etape:(OI)(CI)M" /remove:g "*S-1-1-0" "*S-1-5-11" "*S-1-5-32-545"
+  ```
+
+  The server's log says at each start when others can read the token:
+  `can be read by other users of this machine`.
+- Who can change the programs: the task runs them with the account's rights.
+  An installation folder that every user of the machine can change (as one
+  made under the root of a disk) leaves them only the right to read it, and so
+  do the folder it is in (`C:\ETAPE`) and the one the data are in: who could
+  rename them would put another in their place.  A folder with other files than ETAPE's, or the one of the
+  Python, is not changed: a warning says so and gives the order (on a file
+  server it is done there).  By hand:
+
+  ```
+  icacls C:\ETAPE\server /inheritance:d
+  icacls C:\ETAPE\server /remove:g "*S-1-1-0" "*S-1-5-11" "*S-1-5-32-545"
+  icacls C:\ETAPE\server /grant "*S-1-5-11:(OI)(CI)RX" "*S-1-5-32-545:(OI)(CI)RX"
+  icacls C:\ETAPE /inheritance:d
+  icacls C:\ETAPE /remove:g "*S-1-1-0" "*S-1-5-11" "*S-1-5-32-545"
+  icacls C:\ETAPE /grant "*S-1-5-11:(OI)(CI)RX" "*S-1-5-32-545:(OI)(CI)RX"
+  ```
+
+  The last three also for the folder that the data are in, if it is another
+  (`D:\ETAPE`), and after the order of the data: with it they take nothing more
+  from the folder above.
+
 - The files, in `C:\ProgramData\ETAPE\logs` (`-LogDirectory`):
   `etape-server.log`, the log, rotated at 50 MB with 10 kept
   (`-LogMaxBytes`, `-LogBackups`), and `etape-console.log`, the JSON events
@@ -921,18 +1056,24 @@ again with the new options, in a planned restart (no tape jobs,
 `F ETAPESRV,DEACTIVATE` before and `F ETAPESRV,ACTIVATE` after).  From
 PowerShell as an administrator, in the server's folder:
 
-1. Note the options it was installed with (`-Configuration`, `-Python`,
-   `-LogDirectory` and the server's):
-   `(Get-ScheduledTask -TaskName 'ETAPE tape server').Actions | Select-Object Execute, Arguments`.
-   `Execute` is `-Python`; in `Arguments`, the folder of `--console-log`
-   is `-LogDirectory`, the file after `--` is `-Configuration`, and what
-   follows it up to `--log-file`, the server's options.
+1. Note the options it was installed with (the account, `-Configuration`,
+   `-Python`, `-LogDirectory` and the server's):
+   `Get-ScheduledTask -TaskName 'ETAPE tape server' | ForEach-Object { $_.Principal.UserId; $_.Actions | Format-List Execute, Arguments }`.
+   The first line is the account: `etape` needs no option, `LOCAL SERVICE`
+   (Windows gives it in its language) is
+   `-Account 'NT AUTHORITY\LOCAL SERVICE'`, one that this script made with
+   another name is `-Account NAME`, and any other is given again with
+   `-Credential`, for which its password is needed.  Without it, `-Install`
+   uses `etape`.  `Execute` is `-Python`; in `Arguments`, the folder of
+   `--console-log` is `-LogDirectory`, the file after `--` is
+   `-Configuration`, and what follows it up to `--log-file`, the server's
+   options.
 2. The certificate and its key in a folder that only the system, the
    administrators and the task's account (`etape` by default) can read,
    for example `C:\ETAPE\certs`:
 
    ```
-   icacls C:\ETAPE\certs /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "etape:(OI)(CI)R"
+   icacls C:\ETAPE\certs /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "etape:(OI)(CI)R" /remove:g "*S-1-1-0" "*S-1-5-11" "*S-1-5-32-545"
    ```
 
 3. `-Uninstall` (stops the server in order and removes the task) and
@@ -1052,7 +1193,7 @@ ranges; `ETAPE_WEB_GUIDE.en.md`, 3).
 | `ETAP013E SERVER NOT CONNECTED - ACTIVATE TO RETRY` | z/OS has no TCP connection with the server. | The server started (`etape_health.py --ready`) and listening on the address and port of `SERVERIP` and `SERVERPORT` of ETAPECFG (`--host`, `--port`; the first step of Getting started shows them), and its machine's firewall letting that port in from z/OS (2.2).  Then another `F ETAPESRV,ACTIVATE`; no DEACTIVATE is needed. |
 | `ETAP592E UNIT dddd HELO REFUSED ST=n text` | The server refused the session; the text says why. | `SYSTEM IDENTITY REQUIRED`, `INVALID SYSTEM IDENTITY` or `UNKNOWN SYSTEM n`: the system's name is not the server's: fix `SYSTEM=` of ETAPECFG or `systems` of `etape.json`.  `ADDRESS NOT OF SYSTEM n`: z/OS connects from an address that is not in that system's `addresses` in `etape.json`: add it, with the server stopped (`ETAPE_ADMIN_GUIDE.en.md`, 4.2.1).  The server log also gives the address it came from.  `CAPABILITY WORD REQUIRED`: the STC is of a level before the server's: put both at the same level (7). |
 | `ETAP716E MACHINE TYPE tttt NOT ALLOWED FOR THIS BUILD - ACTIVATE REJECTED` | The beta activates only on machine type 1090: IBM Z Development and Test Environment or an equivalent environment. | Use it there.  `EMULATOR=NO` is unsupported and at the installation's own risk (2.3). |
-| `ETAP104E OCE INSTALLATION CHECK FAILED` (with `ETAP105I` and `ETAP082E`) | ETAPE's `IFG019VM` is not the single module on OCE_VOLUMEMOUNT, OCE_FILESTART and OCE_FILEEND. | With the STC stopped (`P ETAPESRV`), `SET PROG=xx` or the `SETPROG` commands of section 4; `D PROG,EXIT` of each one must show a single `IFG019VM`.  Then `S ETAPESRV` and `F ETAPESRV,ACTIVATE`.  If the previous STC ended badly (CANCEL, ABEND) since the last IPL and no other has activated after it, only add the exits that are missing (`SETPROG EXIT,ADD`), without deleting any `IFG019VM`; with `ETAP504E`, `ETAP507E` or `ETAP571E`, section 7, "Keep the previous library".  If `ETAP105I` says `S=10`, do not reload anything: the same section. |
+| `ETAP104E OCE INSTALLATION CHECK FAILED` (with `ETAP105I` and `ETAP082E`) | ETAPE's `IFG019VM` is not the single module on OCE_VOLUMEMOUNT, OCE_FILESTART and OCE_FILEEND. | With the STC stopped (`P ETAPESRV`), `SET PROG=xx` or the `SETPROG` commands of section 4; `D PROG,EXIT` of each one must show a single `IFG019VM`.  Then `S ETAPESRV` and `F ETAPESRV,ACTIVATE`.  If the previous STC ended badly (CANCEL, ABEND) since the last IPL and no other has activated after it, only add the exits that are missing (`SETPROG EXIT,ADD`), without deleting any `IFG019VM`; with `ETAP504E`, `ETAP507E` or `ETAP571E`, section 7, "Keep the previous library".  If `ETAP105I` says `S=10`, do not reload anything: the same section.  With `S=11` the exits are right and 12 KB of fixed ECSA are missing for the copy of the module: free ECSA and give the ACTIVATE again; nothing changed. |
 | `ETAP517W UNIT dddd NOT CONNECTED TO A SUBCHANNEL` | The unit is in the IODF but has no subchannel; the others go on. | On IBM Z Development and Test Environment, its line in the device map (`DEVMAP_EXAMPLE.txt`); then restart the environment with that map and IPL (2.1). |
 
 ## 7. Updating to a new version
@@ -1083,26 +1224,33 @@ step) and prepare the new z/OS library (7.2, points 1 and 2).  Then:
    the version in service, and then the DEACTIVATE again.  After `ETAP011I`,
    `P ETAPESRV`.
 3. Stop the tape server: `systemctl stop etape-server` (Linux),
-   `.\deploy\windows\install-etape-service.ps1 -Stop` (Windows) or
+   `.\deploy\windows\install-etape-service.ps1 -Uninstall` (Windows, in
+   PowerShell as an administrator and once the options it was installed with
+   are noted: 5.3, "The web from another machine", point 1; it stops it in
+   order and removes the task) or
    `docker stop -t 120 etape-server` (Docker: 120 s for the orderly
-   stop; without `-t`, Docker ends the process after 10 s).
+   stop; without `-t`, a container made without the `--stop-timeout` of 5.2
+   is ended after 10 s).  If it does not end and there is a network folder,
+   `ETAPE_ADMIN_GUIDE.en.md`, 4.3.2.
 4. The backup of section 8.
 5. Replace with the new version's, in the same folder (the service's
    paths do not change), the `VERSION` file at its root (the server reads
    its version from it: the one of **About** in point 8), `python_server/`,
    `web/dist`, `tools/`, `deploy/` and `docker/` with `.dockerignore`,
    after keeping a copy of the previous installation's folder (for
-   example `/opt/etape` as `/opt/etape-0.1.3`).  The data folder is not
+   example `/opt/etape` as `/opt/etape-0.1.4`).  The data folder is not
    touched.  In Docker, the new image is built from that folder once
    replaced (its `VERSION` goes into the image) with its version (`docker
-   build ... -t etape-server:0.1.4`), and a new container with the same
+   build ... -t etape-server:0.1.6`), and a new container with the same
    volume (`docker rm etape-server` and the same `docker run` with the new
-   image and, if it did not have it, the `--hostname` of 5.2; if it had
-   `-e TZ=`, with it too); the previous image stays.
-6. Start the server (`systemctl start etape-server`, `-Start` or the
-   `docker run`) and `python tools/etape_health.py --ready`: `ETAPE READY:
-   OK` (in Docker, with `docker exec`, 5.2; with the API on TLS, with its
-   `--url`, 5.1, point 6).
+   image and, if it did not have them, the `--hostname`, the `--restart` and
+   the `--stop-timeout` of 5.2; if it had `-e TZ=`, with it too); the previous
+   image stays.
+6. Start the server (`systemctl start etape-server`, the `docker run` or, on
+   Windows, `-Install` with the account and the options noted: it looks again at who can read
+   the data and change the programs) and `python tools/etape_health.py
+   --ready`: `ETAPE READY: OK` (in Docker, with `docker exec`, 5.2; with the
+   API on TLS or on another port, with its `--url`, 5.1, point 6).
 7. On z/OS, with the STC stopped: 7.2, points 3 to 5.
 8. `S ETAPESRV` and `F ETAPESRV,ACTIVATE`.  `ETAP010I` gives the version
    of the z/OS part, and the web's **About** page the server's: both the
@@ -1111,7 +1259,7 @@ step) and prepare the new z/OS library (7.2, points 1 and 2).  Then:
 ### 7.2 The z/OS part
 
 1. Download, verify and receive the new version's XMIT (section 3) into
-   a new library, for example `hlq.ETAPE.V014.LOADLIB` for 0.1.4, and
+   a new library, for example `hlq.ETAPE.V016.LOADLIB` for 0.1.6, and
    APF-authorize it (section 4, point 1).
 2. Read the release notes: they say whether `IFG019VM` or `ETAPUX20`
    change, and any other step.
@@ -1135,8 +1283,9 @@ step) and prepare the new z/OS library (7.2, points 1 and 2).  Then:
   `CSV420I`, and `D PROG,EXIT,EN=OCE_VOLUMEMOUNT,DIAG` (and the same with
   `OCE_FILESTART` and `OCE_FILEEND`) shows a single `IFG019VM`.  The
   ACTIVATE also says `ETAP107I OCE PROVIDER REPLACED - NEW COPY OF IFG019VM`
-  if the new copy is at another address; if z/OS loads it where the previous
-  one was, it does not appear, and that is not an error.  If the reload is
+  if the module is a different one.  It does not appear if it is the same
+  one, nor, in the first update from 0.1.4 or earlier, if z/OS loads it where
+  the previous one was, and that is not an error.  If the reload is
   forgotten, no message says so: this version accepts the copy of an earlier
   one, and what `IFG019VM` fixes is then missing.  That check is the only one.
   Between versions that are not compatible, the ACTIVATE is refused with
@@ -1144,7 +1293,8 @@ step) and prepare the new z/OS library (7.2, points 1 and 2).  Then:
   The STC must have stopped after a normal DEACTIVATE (`ETAP011I`);
   if it ended badly, the order is another one (7.3, "Keep the previous
   library").  A new version may leave a new pass-through block in CSA until
-  the IPL (`ETAP569I`; section 2.1).
+  the IPL (`ETAP569I`; section 2.1), and a different `IFG019VM`, its copy
+  (12 KB).
 
   ```
   SETPROG EXIT,DELETE,EXITNAME=OCE_VOLUMEMOUNT,MODNAME=IFG019VM
@@ -1313,8 +1463,9 @@ Everything of the tape server is in its data folder (the installer's:
 `/srv/etape`, on Windows `%ProgramData%\ETAPE`), except what is listed
 below as outside it.  The backup is made with the server stopped:
 meanwhile it serves no tape.  With no tape jobs, `F ETAPESRV,DEACTIVATE`,
-stop the server (7.1, point 3), copy, start it and `F ETAPESRV,ACTIVATE`
-in the same STC (no `P` nor `S`).
+stop the server (7.1, point 3; on Windows, here with `-Stop`, that keeps the
+task, and not `-Uninstall`), copy, start it (on Windows, `-Start`) and
+`F ETAPESRV,ACTIVATE` in the same STC (no `P` nor `S`).
 
 **What to copy: the whole data folder.**  It holds:
 
@@ -1336,8 +1487,8 @@ Outside that folder, and also to be copied: **the whole folder of each
 library whose `tape_directory` is somewhere else** (a NAS, for example); the
 cloud's `credentials_file` and `ca_file`, if they are elsewhere; the API's
 TLS certificate and key files (5.1), and the service definition (the unit `/etc/systemd/system/etape-server.service`,
-or the options of the Windows task:
-`(Get-ScheduledTask -TaskName 'ETAPE tape server').Actions | Select-Object Execute, Arguments`,
+or the account and the options of the Windows task:
+`Get-ScheduledTask -TaskName 'ETAPE tape server' | ForEach-Object { $_.Principal.UserId; $_.Actions | Format-List Execute, Arguments }`,
 5.3).
 With `cloud`, the tapes that are only in the cloud are not in the backup:
 their image is in the bucket.  Do not delete there the copies that a backup
@@ -1354,7 +1505,9 @@ key: keep it where only those who administer the server can read it.
 2. Its owner and its permissions: on Linux `chown -R etape:etape
    /srv/etape` (the service's user); on Windows, `-Uninstall` and
    `-Install` again with the same options (5.3: it gives the account
-   Modify on the folders), or `icacls`.
+   Modify on the folders and takes them from the other users of the
+   machine), or the `icacls` of 5.3: a folder that is made again has the
+   access of its disk.
 3. Start the server, `python tools/etape_health.py --ready` (with the API
    on TLS, with its `--url`: 5.1, point 6) and `F ETAPESRV,ACTIVATE`.
 4. RMM libraries: run `SCRFULL` (section 4, point 4).  The backup's

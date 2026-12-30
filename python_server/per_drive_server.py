@@ -5,6 +5,7 @@ each library opens its own store and services, a router binds each HELO."""
 import argparse
 from contextlib import ExitStack
 from dataclasses import replace
+import errno
 from functools import partial
 import json
 import os
@@ -15,18 +16,20 @@ import threading
 import time
 import logging
 
-from per_drive_config import load_server_configuration
+from per_drive_config import FolderUnreached, load_server_configuration
 from per_drive_diskspace import DiskSpaceMonitor
 from per_drive_scratchsupply import ScratchSupplyMonitor
 from per_drive_drain import Admission, Drain
 from per_drive_api import AdminJournal, ManagementApi
+from per_drive_bounded import ended_within
 import per_drive_lab
 import per_drive_logging
 import per_drive_cloudstate
 import per_drive_cutorder
 import per_drive_fence
+import per_drive_reading as reading
 from per_drive_cloudconfig import CredentialSource
-from per_drive_ownership import folder_lock_held
+from per_drive_ownership import FolderLock, folder_lock_held
 from per_drive_process import (StartRefused, apply_umask, cap_for_select, check_sessions,
                                parse_umask, raise_open_file_limit)
 from per_drive_ha import (EXIT_NOT_HOLDER, TEST_HOLD_START, Holder, HaRefused, LeaseHeld,
@@ -34,6 +37,7 @@ from per_drive_ha import (EXIT_NOT_HOLDER, TEST_HOLD_START, Holder, HaRefused, L
                           parse_takeover, still_running)
 from per_drive_lease import LeaseError, MAX_EPOCH, check_node
 from per_drive_library import LibraryRouter
+from per_drive_owner import Claim, Taken, left, who_holds
 from per_drive_loopback import DriveSocketServer, session_bound
 from per_drive_policy import describe_devices
 from per_drive_store import PerDriveStore
@@ -94,6 +98,53 @@ def close_services(services):
     return True
 
 
+# Seconds for what a stop that leaves work behind does with the libraries that
+# have none (let_go): their last writes, and then their locks.
+LAST_WAIT, LOCK_WAIT = 4.0, 2.0
+# And for the last record of a folder in a stop with nothing else waiting: its
+# disks may have to wake up.
+IDLE_WAIT = 20.0
+
+
+def let_go(libraries, stuck):
+    """D213: a thread that writes in a folder that does not answer may keep
+    the process, and with it every open file, long after its end (Linux: until
+    the file server answers).  So the folder locks of the others are let go
+    before it: libraries, {name: (its services, its Claim or None, its
+    store)}; stuck, the names of those whose sessions did not end.  The names
+    let go: one whose folder does not answer to its last writes, or with a call
+    in course, is not."""
+    ready = []
+
+    def last(name):
+        services, claim, _ = libraries[name]
+        for service in services:                # those behind the one that waits
+            if still_running([service]):
+                service.close()
+        if not still_running(services) and (claim is None or claim.release()):
+            ready.append(name)
+    ended_within(LAST_WAIT, {name: partial(last, name) for name in libraries
+                             if name not in stuck})
+    # Whoever takes them now is alone: what still runs here writes no more.
+    per_drive_fence.trip('THE SERVER ENDED AND LET GO ITS FOLDERS')
+    return ended_within(LOCK_WAIT, {name: libraries[name][2].close for name in list(ready)})
+
+
+def held_text(gone, held, linux=sys.platform == 'linux'):
+    """The operator's line for let_go; held: [(name, folder, Storage)]."""
+    def until(storage):
+        if not linux:
+            return ''
+        return (' UNTIL ITS FILE SERVER ANSWERS' if storage.kind == per_drive_storage.NETWORK
+                else ' UNTIL IT ANSWERS')
+    return ('ETAPE SERVER ENDS WITH WORK IN A FOLDER THAT DOES NOT ANSWER.  LET GO: '
+            f'{" ".join(gone) or "NONE"}.  STILL HELD: '
+            + ('; '.join(f'{name} ({folder}){until(storage)}' for name, folder, storage in held)
+               or 'NONE')
+            + ('.  A SERVER WHOSE CONFIGURATION LEAVES THESE OUT CAN SERVE THE OTHERS NOW'
+               if gone and held else ''))
+
+
 def open_diagnostic_events(path):
     if not path:
         return None
@@ -136,7 +187,8 @@ def main():
     parser.add_argument('--keepalive', default='30,10,6',
                         help=('TCP keepalive of each accepted connection, '
                               'IDLE,INTERVAL,COUNT in seconds/probes, or off '
-                              '(default 30,10,6: a dead peer in ~90 s)'))
+                              '(default 30,10,6: a dead peer in ~90 s; on Linux '
+                              '--retransmit, unless it is off, counts instead of COUNT)'))
     parser.add_argument('--retransmit', default=str(tcp_keepalive.RETRANSMIT_DEFAULT),
                         help=('seconds unacknowledged data is retransmitted '
                               'before a connection fails (TCP_USER_TIMEOUT or '
@@ -223,7 +275,12 @@ def main():
     try:
         configuration_path = Path(args.configuration).resolve(strict=True)
         server_config = load_server_configuration(configuration_path)
+    except FolderUnreached as exc:
+        return start_error(str(exc), EXIT_PASSING)
     except (ValueError, OSError) as exc:
+        if isinstance(exc, OSError) and reading.passing(exc, args.configuration):
+            return start_error(f'THE CONFIGURATION {args.configuration} CANNOT BE READ NOW: '
+                               f'{exc.strerror or exc}', EXIT_PASSING)
         return configuration_error(args.configuration, exc)
     # B2: the command line's log options over the configuration's.
     try:
@@ -303,12 +360,15 @@ def main():
                               'node': exc.node, 'reason': str(exc)}), flush=True)
             logging.error('%s', exc)
             return EXIT_NOT_HOLDER
+        except OSError as exc:              # whether a node holds it is not known
+            return start_error(f'WHETHER A NODE HOLDS THE LEASE OF THIS STORE IS NOT KNOWN: '
+                               f'{exc.strerror or exc}', EXIT_PASSING)
     try:
         result = _serve(args, configuration_path, server_config, holder, libraries)
     except StartRefused as exc:
         # P2-4: a folder another server holds, a port in use, a layout
         # conflict: one line, exit status 2 (nothing was served).
-        return start_error(str(exc))
+        return start_error(str(exc), EXIT_PASSING if exc.passing else EXIT_CONFIGURATION)
     if holder is not None:
         # After the orderly shutdown: RELEASED, the last write (exit 0), or
         # 76 when the permit had lapsed or a thread that could write still
@@ -319,7 +379,8 @@ def main():
     return result
 
 
-EXIT_CONFIGURATION = 2
+EXIT_CONFIGURATION = 2         # the service manager does not try again: a person has to look
+EXIT_PASSING = 1                # it does
 
 
 def configuration_error(path, exc):
@@ -345,12 +406,12 @@ def configuration_error(path, exc):
     return EXIT_CONFIGURATION
 
 
-def start_error(reason):
+def start_error(reason, status=EXIT_CONFIGURATION):
     """P2-4: the start refused for something that is not the file (the
     folder of another server, a port in use, the open files): one line."""
     print(json.dumps({'event': 'start_refused', 'reason': reason}), flush=True)
     print(f'ETAPE: SERVER NOT STARTED: {reason}', file=sys.stderr, flush=True)
-    return EXIT_CONFIGURATION
+    return status
 
 
 def start_logging(chosen):
@@ -376,25 +437,35 @@ def session_counts(server_config):
 def open_store(config, holder, network=False):
     """One library's PerDriveStore; P2-4: a folder another server holds
     (its .etape-server.lock) or one this user cannot write is a
-    StartRefused with the folder, not a traceback.  network: its folder is
-    on network storage (settle_storage)."""
-    try:
+    StartRefused with the folder, not a traceback (D214: whatever the error
+    of its lock file).  network: its folder is on network storage
+    (settle_storage)."""
+    def opened(lock):
         return PerDriveStore(config.tape_directory, config.policy, config.compression,
                              sync_append=config.sync_append,
                              write_through=config.sync_write_through,
                              write_pipeline=config.write_pipeline,
-                             indexed=config.indexed_tapes, lock=holder is None,
-                             network=network)
-    except PermissionError as exc:
+                             indexed=config.indexed_tapes, lock=lock, network=network)
+    try:
+        return opened(holder is None)
+    except OSError as exc:
         try:
-            held = folder_lock_held(config.tape_directory)
+            held = isinstance(exc, PermissionError) and folder_lock_held(config.tape_directory)
         except OSError:
             held = False
+        if held and network and left(config.tape_directory):
+            store = opened(False)               # D212: the Claim waits, and its watch takes it
+            store.folder_lock = FolderLock(config.tape_directory)
+            return store
         if held:
             raise StartRefused(f'LIBRARY {config.name}: ANOTHER SERVER HOLDS '
-                               f'{config.tape_directory} (its .etape-server.lock)') from exc
+                               f'{config.tape_directory} (its .etape-server.lock)'
+                               + (who_holds(config.tape_directory) if network else '')) from exc
+        hint = (' (ITS MOUNT IS READ-ONLY, OR THE FOLDER IS NOT IN ReadWritePaths= OF THE '
+                'systemd UNIT)' if exc.errno == errno.EROFS else '')
         raise StartRefused(f'LIBRARY {config.name}: CANNOT WRITE IN {config.tape_directory}: '
-                           f'{exc.strerror or exc}') from exc
+                           f'{exc.strerror or exc}{hint}',
+                           reading.passing(exc, config.tape_directory)) from exc
 
 
 def settle_storage(config, ha=False):
@@ -410,6 +481,27 @@ def settle_storage(config, ha=False):
     network = ha or kind == per_drive_storage.NETWORK
     per_drive_durability.set_network_folder(config.tape_directory, network)
     return network, storage
+
+
+def claim_folder(config, store):
+    """D212: the folder of a library on network storage is this start's: its
+    owner record, and the watch of its lock."""
+    refuse_layout(config)
+    try:
+        return Claim(config.name, config.tape_directory, store.folder_lock).take()
+    except OSError as exc:
+        raise StartRefused(f'LIBRARY {config.name}: CANNOT WRITE THE OWNER RECORD IN '
+                           f'{config.tape_directory}: {exc.strerror or exc}',
+                           reading.passing(exc, config.tape_directory)) from exc
+
+
+def refuse_layout(config):
+    """The ledgers and state files live in etape-state: one that is not a
+    directory refuses the start (nothing is chosen for it)."""
+    try:
+        check_layout(config.tape_directory)
+    except LayoutConflict as exc:
+        raise StartRefused(f'LIBRARY {config.name}: TAPE DIRECTORY LAYOUT: {exc}') from exc
 
 
 def check_storage(config, storage, store):
@@ -428,7 +520,8 @@ def check_storage(config, storage, store):
                         '"write_through": true}: EVERY FILE WRITES ITS WHOLE TAPE AGAIN', config.name)
     print(json.dumps({'event': 'network_storage', 'library': config.name,
                       'fstype': storage.fstype, 'source': storage.source,
-                      'check_ms': took, 'read_back': read_back}), flush=True)
+                      'check_ms': took, 'read_back': read_back,
+                      'write_locks': per_drive_fence.locks_files(config.tape_directory)}), flush=True)
 
 
 def _endpoint_text(text):
@@ -517,13 +610,26 @@ def _serve(args, configuration_path, server_config, holder, libraries):
         # S6 (review of 23-10): how long each library and the whole start
         # take, to decide on opening the libraries at the same time.
         started = time.monotonic()
-        for index, config in enumerate(libraries):
-            primary = index == 0
-            library_started = time.monotonic()
+        # D212: every folder is this start's before anything of one is
+        # written, so that the wait for a server that may be alive is one.
+        folders = []
+        claims = {}
+        for config in libraries:
             network, storage = settle_storage(config, ha=holder is not None)
             store = stack.enter_context(open_store(config, holder, network))
             store.storage = {'kind': 'network' if network else 'local',
                              'fstype': storage.fstype, 'source': storage.source}
+            if network and holder is None:
+                claims[config.name] = stack.enter_context(claim_folder(config, store))
+            folders.append((config, store, network, storage))
+        for claim in claims.values():
+            try:
+                claim.settle()
+            except Taken as exc:
+                raise StartRefused(str(exc)) from exc
+        for index, (config, store, network, storage) in enumerate(folders):
+            primary = index == 0
+            library_started = time.monotonic()
             if network:
                 check_storage(config, storage, store)
             library_mount_slots(config, store)              # design 91a
@@ -770,7 +876,8 @@ def _serve(args, configuration_path, server_config, holder, libraries):
             retained = [r for _, _, r in opened if r is not None]
             late = not close_services([api, disk_space, scratch_supply, *services, *retained])
             # D206: one that still reads an image holds its store.
-            late = late or bool(still_running(retained))
+            # D245: and so does what the API left in the first library's folder.
+            late = late or bool(still_running(retained) or (api is not None and api.waiting()))
             if events is not None:
                 emit_json({'diagnostic_events': events.close()})
             if holder is not None:
@@ -782,6 +889,12 @@ def _serve(args, configuration_path, server_config, holder, libraries):
                   'pending_closes': len(server.pending_closes),
                   'pending_retirements': len(server.pending_retirements)}
         emit_json(result)
+        if claims and not (server.stuck or late):
+            # D213: with nothing waiting in it, a folder that does not answer
+            # would hold the close of its lock, and so this end.
+            ended_within(IDLE_WAIT + 1, {name: partial(claim.release, IDLE_WAIT)
+                                         for name, claim in claims.items()})
+            late = not all(claim.ended for claim in claims.values())
         if server.stuck or late:
             # Design 145.1 (R5): their threads, or a service's last write,
             # wait for a folder that does not answer; closing the stores, or
@@ -789,7 +902,17 @@ def _serve(args, configuration_path, server_config, holder, libraries):
             # writer alive (76).
             if holder is not None:
                 holder.release(holder.running)
-            exit_now(1, [])
+            waiting = [service.store for service in server.stuck]
+            gone = let_go(
+                {config.name: ([service for service in [retained, *services] if service is not None
+                                and (service is retained or getattr(service, 'directory', None)
+                                     == config.tape_directory)],
+                               claims.get(config.name), store)
+                 for config, store, retained in opened},
+                {config.name for config, store, _ in opened if store in waiting})
+            exit_now(1, [('log', held_text(gone, [
+                (config.name, config.tape_directory, storage)
+                for config, _, _, storage in folders if config.name not in gone]))])
         return 0 if server.drained and not server.errors else 1
 
 
@@ -863,12 +986,7 @@ def _open_library(config, store, args, primary, ha=False, tally=None):
     volume left MOUNTED is verified by a full read (ha_verify).  tally (S6):
     a dict whose 'verified' and 'retained' lists get this library's volumes
     left MOUNTED (read whole) and retained (refused by the recovery)."""
-    # The ledgers and state files live in etape-state: one that is not a
-    # directory refuses the start (nothing is chosen for it).
-    try:
-        check_layout(config.tape_directory)
-    except LayoutConflict as exc:
-        raise StartRefused(f'LIBRARY {config.name}: TAPE DIRECTORY LAYOUT: {exc}') from exc
+    refuse_layout(config)
     # Folder lock held, no listener/admissions yet. Upgrade previous clean
     # ledgers and retire leftovers, without making other volumes depend on
     # the recovery of a damaged volume.
@@ -967,14 +1085,18 @@ def _open_library(config, store, args, primary, ha=False, tally=None):
         kept = None
     print(json.dumps({'event': 'evidence_cache', 'library': config.name,
                       'loaded': loaded, 'truncated': truncated, 'kept': kept}), flush=True)
-    retained_path = (args.retained_file if primary and args.retained_file
+    # Resolved, as the folders are: the fence knows them by that name (D223).
+    retained_path = (Path(args.retained_file).resolve() if primary and args.retained_file
                      else state_path(config.tape_directory, '.etape-retained.json'))
+    store.wait_for_folder(refused)              # D240: a passing error of the reading
     # P14a (design 24): the retained set, for the RMM agent.  Tape
     # service does not depend on it: a failure is logged, not fatal.
     try:
         retained = RetainedMonitor(store.catalog, retained_path, refused,
                                    scratch=getattr(store, 'scratch', None),
-                                   unread=store.verify_unread, waiting=store.waiting).start()
+                                   unread=store.verify_unread, waiting=store.waiting,
+                                   readings=store.readings,
+                                   in_service=store.in_service).start()
     except Exception:
         logging.exception('ETAPE retained-volume file not published')
         retained = None

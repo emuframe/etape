@@ -66,14 +66,19 @@ effect at once, without a restart:
 The bearer token is read from the token file and never shown: --token-file,
 else the primary library's etape-state/.etape-api-token of the server's
 configuration (--config, else ETAPE_CONFIG; the installer's tools key is
-there).  With neither, it says so and ends (2).
+there).  With neither, it says so and ends (2).  An API with TLS is
+verified against the system's CAs, or --cafile; --insecure-loopback does not
+verify the certificate of a loopback address (this machine, or inside the
+server's container).  No proxy is used.
 Plain standard library.  Exit status: 0 done, 1 refused by the server or
 the server not reachable, 2 usage.
 """
 import argparse
+from functools import partial
 import json
 import os
 import re
+import ssl
 import sys
 import urllib.error
 import urllib.parse
@@ -81,6 +86,9 @@ import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'tools'))
+import etape_health  # noqa: E402
+
 DEFAULT_URL = 'http://127.0.0.1:3495'
 TOKEN_NAME = '.etape-api-token'
 VOLSER = re.compile(r'[A-Z0-9]{6}')
@@ -104,7 +112,7 @@ class Refused(Exception):
 
 
 class Unconfigured(Exception):
-    """No token file can be found: a usage error (2)."""
+    """No token file can be found, or no CA read: a usage error (2)."""
 
 
 def parse(argv=None):
@@ -119,6 +127,7 @@ def parse(argv=None):
     parser.add_argument('--config', default=os.environ.get('ETAPE_CONFIG') or None,
                         help="the server's configuration, to find the token file "
                              '(default: ETAPE_CONFIG)')
+    etape_health.add_tls_options(parser)
     commands = parser.add_subparsers(dest='command', required=True)
     add = commands.add_parser('add', help='register new scratch volumes')
     add.add_argument('library')
@@ -224,12 +233,13 @@ def token_path(args):
                            "(the server's configuration), or set ETAPE_CONFIG")
     sys.path.insert(0, str(ROOT / 'python_server'))
     from per_drive_config import load_server_configuration
+    from per_drive_fileowner import why_not
     from per_drive_layout import state_dir
     try:
         config = load_server_configuration(Path(args.config))
     except (OSError, ValueError) as exc:
         raise Unconfigured(f'{args.config}: the configuration cannot be read '
-                           f'({exc.__class__.__name__})') from exc
+                           f'({why_not(exc)})') from exc
     return state_dir(config.primary.tape_directory) / TOKEN_NAME
 
 
@@ -243,7 +253,19 @@ def read_token(path):
     return token
 
 
-def send(method, url, token, body=None, timeout=None, operator=None):
+def api_sender(args, err):
+    """send() as --cafile and --insecure-loopback say (etape_health)."""
+    verify, note = etape_health.verified(args.url, args.insecure_loopback)
+    if note:
+        print(f'NOTE: {note}', file=err)
+    try:
+        opener = etape_health.opener(args.url, cafile=args.cafile, verify=verify)
+    except OSError as exc:                      # an ssl.SSLError is one
+        raise Unconfigured(f'--cafile {args.cafile} cannot be used: {exc}') from exc
+    return partial(send, opener=opener)
+
+
+def send(method, url, token, body=None, timeout=None, operator=None, opener=None):
     """One API call: (HTTP status, JSON body).  Refused when unreachable."""
     if timeout is None:
         timeout = RELEASE_TIMEOUT if url.endswith('/release') else 120
@@ -255,7 +277,8 @@ def send(method, url, token, body=None, timeout=None, operator=None):
     if data is not None:
         request.add_header('Content-Type', 'application/json')
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as answer:
+        with (opener.open if opener else urllib.request.urlopen)(
+                request, timeout=timeout) as answer:
             return answer.status, json.loads(answer.read() or b'{}')
     except urllib.error.HTTPError as exc:
         try:
@@ -263,7 +286,10 @@ def send(method, url, token, body=None, timeout=None, operator=None):
         except ValueError:
             return exc.code, {'error': exc.reason}
     except (urllib.error.URLError, OSError) as exc:
-        raise Refused(f'The management API at {url} is not reachable: {exc}') from exc
+        unknown = isinstance(getattr(exc, 'reason', exc), ssl.SSLCertVerificationError)
+        raise Refused(f'The management API at {url} is not reachable: {exc}'
+                      + ('.  --cafile FILE gives the CA of its certificate; on this machine, '
+                         '--insecure-loopback does not verify it' if unknown else '')) from exc
 
 
 def show(command, answer, out, state=None):
@@ -486,10 +512,11 @@ def retained_row(sender, url, token, library, volume):
     return row
 
 
-def main(argv=None, sender=send, out=sys.stdout, err=sys.stderr):
+def main(argv=None, sender=None, out=sys.stdout, err=sys.stderr):
     args = parse(argv)                      # usage errors exit 2 (argparse)
     try:
         token = read_token(token_path(args))
+        sender = sender or api_sender(args, err)
         if args.command == 'rollback':
             return rollback(args, token, sender, out, err)
         if args.command == 'replace':

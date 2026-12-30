@@ -21,22 +21,37 @@ and never answered to z/OS (DriveService._handle re-raises it: the session
 drops, HA2_DESIGN 2.2).
 
 A check is a clock read and a compare: no I/O and no lock.
+
+D223, a library's folder on network storage with no lease: after a silence of
+the file server the folder may be another server's, and this one is told by
+its watch only seconds later (per_drive_owner).  So a folder can have an owner
+(own): what says, before each write in it, that it is still this server's; it
+reads the owner record when its last look is old, and raises Fenced.  And what
+was already given to the system and waits there for the file server: on NFS
+(lock_files) a file is locked while it is open for writing, and the system
+throws away, with an error, what is written under a lock that was lost.
 """
 import contextlib
+import errno
 import hashlib
+import logging
 import os
 from pathlib import Path
+import re
 import sqlite3
 import threading
 import uuid
 
+import per_drive_reading as reading
 from per_drive_clock import clock
+from per_drive_layout import STATE_DIR
 
 MESSAGE = 'ETAPE HA: NO WRITE PERMIT'
 LAPSED = 'PERMIT LAPSED'
 LOCAL = 'LOCAL'                 # the node name in a temporary name, with no node
 SLICE = 4 << 20                 # a longer write goes in slices, a check before each
 WATCH = 0.5                     # the watchdog's period, seconds
+POSIX = os.name != 'nt'         # files have modes (restrict)
 
 _lock = threading.Lock()
 _lease = None
@@ -55,6 +70,11 @@ _watchdog = None
 _written = {}
 _owned_locks = {}
 FINISHED = 'RELEASED'           # finish(): the holder released its epoch
+# D223, by the folder's absolute name with a separator at its end: what says
+# that it is still this server's, and the folders whose files are locked.
+_owners = {}
+_locking = set()
+_said_modes = set()             # restrict(): the mounts whose modes were said
 
 
 class Fenced(OSError):
@@ -83,12 +103,17 @@ def _watch():
             return
 
 
-def check():
+def check(path=None):
     """Raise Fenced unless the permit holds (always holds with none
-    installed); a lapse trips the fence."""
+    installed); a lapse trips the fence.  path: what is to be written, or its
+    folder, which must be this server's too (own)."""
     if _tripped is None:
         lease = _lease
         if lease is None or clock() < lease.deadline:
+            if path is not None and _owners:
+                confirm = _owner_of(path)
+                if confirm is not None:
+                    confirm()
             return
         trip(LAPSED)
     raise Fenced(f'{MESSAGE} ({_tripped})')
@@ -99,6 +124,53 @@ def permitted():
     try:
         check()
     except Fenced:
+        return False
+    return True
+
+
+def _names(folder):
+    return {os.path.join(os.path.normcase(name), '')
+            for name in (os.path.abspath(folder), os.path.realpath(folder))}
+
+
+def _under(path, names):
+    """Which of those folders path is, or is in; None."""
+    path = os.path.join(os.path.normcase(os.path.abspath(path)), '')
+    return next((name for name in names if path.startswith(name)), None)
+
+
+def _owner_of(path):
+    return _owners.get(_under(path, list(_owners)))
+
+
+def own(folder, confirm):
+    """D223: confirm() before each write in the folder: it raises Fenced when
+    the folder is no longer this server's."""
+    _owners.update(dict.fromkeys(_names(folder), confirm))
+
+
+def disown(folder):
+    for name in _names(folder):
+        _owners.pop(name, None)
+
+
+def lock_files(folder):
+    """D223: each file of the folder is locked while it is open for writing."""
+    _locking.update(_names(folder))
+
+
+def locks_files(folder):
+    return _under(folder, list(_locking)) is not None
+
+
+def lock(stream):
+    """Whether this open file has its lock now.  It keeps nobody out (another
+    open file of this server may have it): it is for the system to know that
+    what is written here is not to be sent once the lock is lost."""
+    import fcntl
+    try:
+        fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
         return False
     return True
 
@@ -166,6 +238,9 @@ def reset():
         watchdog, _watchdog = _watchdog, None
         _written.clear()
         _owned_locks.clear()
+        _owners.clear()
+        _locking.clear()
+        _said_modes.clear()
     _wake.set()
     if watchdog is not None and watchdog is not threading.current_thread():
         watchdog.join(5)
@@ -177,21 +252,40 @@ class PermitFile:
     """A file open for writing whose write, writelines, truncate, flush and
     fsync each check the permit first; a write longer than SLICE goes in
     slices, a check before each, so a lapse stops the bytes within one.
-    close() of a file whose permit has gone drops what its buffer still
-    holds."""
+    path: its name, for the owner of its folder (D223), who is asked once more
+    after an fsync: it may have waited for the folder meanwhile.  close() of a
+    file whose permit has gone, or cannot be asked for, drops what its buffer
+    still holds."""
 
-    def __init__(self, stream):
+    def __init__(self, stream, path=None):
         self._stream = stream
+        self._confirm = None if path is None or not _owners else _owner_of(path)
+        self._silent = None             # why its folder did not say, the last time
+
+    def _check(self):
+        check()
+        self._ask()
+
+    def _ask(self):
+        if self._confirm is not None:
+            try:
+                self._confirm()
+            except Fenced:
+                raise
+            except OSError as exc:
+                self._silent = exc.errno, exc.strerror or str(exc)
+                raise
+            self._silent = None
 
     def write(self, data):
-        check()
+        self._check()
         if isinstance(data, str):
             if len(data) <= SLICE:
                 return self._stream.write(data)
             total = 0
             for at in range(0, len(data), SLICE):
                 if at:
-                    check()
+                    self._check()
                 total += self._stream.write(data[at:at + SLICE])
             return total
         with memoryview(data) as view:
@@ -201,7 +295,7 @@ class PermitFile:
                 total = 0
                 for at in range(0, len(flat), SLICE):
                     if at:
-                        check()
+                        self._check()
                     with flat[at:at + SLICE] as piece:
                         total += self._stream.write(piece)
         return total
@@ -211,25 +305,28 @@ class PermitFile:
             self.write(line)
 
     def truncate(self, size=None):
-        check()
+        self._check()
         return self._stream.truncate(size)
 
     def flush(self):
-        check()
+        self._check()
         self._stream.flush()
 
     def fsync(self):
         """Flush and os.fsync the file."""
-        check()
+        self._check()
         self._stream.flush()
         os.fsync(self._stream.fileno())
+        self._ask()
 
     def close(self):
         if self._stream.closed:
             return
         try:
-            check()
-        except Fenced:
+            if self._silent is not None:        # a minute more would say the same
+                raise OSError(*self._silent)
+            self._check()
+        except OSError:                         # Fenced, or a folder that does not say
             # The buffer's bytes were handed over under the permit but
             # never reached the system: they stay out.  A buffered file
             # whose raw file is closed closes without a flush.
@@ -249,21 +346,13 @@ class PermitFile:
     def __exit__(self, kind, value, traceback):
         try:
             self.close()
-        except Fenced:
+        except OSError:                         # the first error says more
             if value is None:
                 raise
         return False
 
-    # Reading and positioning pass through.
-    def read(self, *args):
-        return self._stream.read(*args)
-
-    def readinto(self, buffer):
-        return self._stream.readinto(buffer)
-
-    def readline(self, *args):
-        return self._stream.readline(*args)
-
+    # Positioning passes through.  Nothing is read here: a read that the
+    # folder cuts would be the end of the file (D210, per_drive_reading).
     def seek(self, *args):
         return self._stream.seek(*args)
 
@@ -295,49 +384,123 @@ class PermitFile:
         return self._stream.mode
 
 
-def open_write(path, mode='wb', **kwargs):
-    """The only write-mode open: a PermitFile."""
+def open_write(path, mode='wb', *, own_name=False, **kwargs):
+    """The only write-mode open: a PermitFile.  own_name: of a name that no
+    other server gives, which needs no lock (lock_files)."""
     if not any(c in mode for c in 'wax+'):
         raise ValueError(f'open_write needs a write mode, not {mode!r}')
-    check()
-    return PermitFile(open(path, mode, **kwargs))
+    check(path)
+    stream = open(path, mode, **kwargs)
+    if _locking and not own_name and locks_files(path):
+        lock(stream)
+    return PermitFile(stream, path)
 
 
 def replace(source, target):
     """os.replace under the permit (per_drive_durability.replace_file's
     retry loop calls it)."""
-    check()
+    check(target)
     os.replace(source, target)
 
 
 def link(source, target):
     """os.link (a second name of the same file) under the permit."""
-    check()
+    check(target)
     os.link(source, target)
 
 
 def remove(path, missing_ok=False):
-    check()
-    Path(path).unlink(missing_ok=missing_ok)
+    check(path)
+    try:
+        Path(path).unlink()
+    except FileNotFoundError:
+        if not missing_ok or not reading.absent(path, link=True):
+            raise
 
 
 def remove_dir(path):
-    check()
+    check(path)
     Path(path).rmdir()
 
 
 def make_dir(path, parents=False, exist_ok=False):
-    check()
+    check(path)
     Path(path).mkdir(parents=parents, exist_ok=exist_ok)
 
 
-def append_record(path, data, new=False, short='Short write'):
-    """Append data (bytes) to path ('xb' with new: the file must not exist),
-    flush and fsync: the journals' and the ledgers' one append."""
-    with open_write(path, 'xb' if new else 'ab') as stream:
-        if stream.write(data) != len(data):
-            raise OSError(short)
+def set_time(path, ns):
+    """Both times of a file, in nanoseconds."""
+    check(path)
+    os.utime(path, ns=(ns, ns))
+
+
+def sync_file(path):
+    """What a file that was written and closed has, on disk.  Nothing is
+    written here, so it takes no lock, whose loss would be an error."""
+    with open_write(path, 'r+b', own_name=True) as stream:
         stream.fsync()
+
+
+LOCKED_TRIES = 4
+
+
+def under_lock(path, write):
+    """write(), which writes path and can be called again, once more when its
+    lock was lost under it.  A cut of a few seconds does it on NFS 4, with
+    nobody else in the folder (measured, D223): the lock lives in what the
+    client holds of the file (a delegation), the call of the file server to
+    give it back is lost with the connection, 90 s later the file server takes
+    it, and the system ends with EIO what was being written (a cut to another
+    size, with EBADF).  Whose the folder is is asked again, as for any
+    write."""
+    for left in reversed(range(LOCKED_TRIES)):
+        try:
+            return write()
+        except OSError as exc:
+            if (exc.errno not in (errno.EIO, errno.EBADF) or not left or isinstance(exc, Fenced)
+                    or not locks_files(path)):
+                raise
+            logging.warning('ETAPE %s: the file server took its lock back, and what was being '
+                            'written is written again', path)
+
+
+def append_record(path, data, short='Short write'):
+    """Append data (bytes) to path, flush and fsync: the journals' and the
+    ledgers' one append."""
+    at = None
+
+    def append():
+        nonlocal at
+        with open_write(path, 'ab') as stream:
+            if at is None:
+                at = stream.tell()
+            else:
+                with reading.open_read(path) as there:
+                    there.seek(at)
+                    left = there.read(len(data) + 1)
+                # What the last try left, whole or in part, and nothing of
+                # another writer (etape_users.py beside the server).
+                if len(left) > len(data) or any(a not in (0, b) for a, b in zip(left, data)):
+                    raise OSError(f'{path}: another one wrote there meanwhile')
+                stream.truncate(at)
+            if stream.write(data) != len(data):
+                raise OSError(short)
+            stream.fsync()
+    under_lock(path, append)
+
+
+def append_line(path, line, short='Short write'):
+    """append_record in a journal of lines.  One that a cut left half done
+    stays as it is, on a line of its own: the new one would join it, and be
+    lost with it."""
+    try:
+        with reading.open_read(path) as there:
+            end = there.seek(0, os.SEEK_END)
+            there.seek(max(end - 1, 0))
+            half = there.read(1) not in (b'', b'\n')
+    except FileNotFoundError:
+        half = False
+    append_record(path, b'\n' + line if half else line, short=short)
 
 
 def temporary_name(path):
@@ -346,6 +509,19 @@ def temporary_name(path):
     path = Path(path)
     name = path.name if path.name.startswith('.') else '.' + path.name
     return path.with_name(f'{name}.{node()}.{uuid.uuid4().hex}.tmp')
+
+
+TEMPORARY = re.compile(r'\..+\.[A-Z0-9]{1,8}\.[0-9a-f]{32}\.tmp')
+
+
+def temporaries(folder):
+    """The temporary files (temporary_name) that are left in a library's
+    folder, its state folder and the folders of that one."""
+    state = Path(folder) / STATE_DIR
+    folders = [Path(folder), state] + [state / entry.name for entry in reading.entries(state)
+                                       if entry.is_dir()]
+    return [each / entry.name for each in folders for entry in reading.entries(each)
+            if TEMPORARY.fullmatch(entry.name)]
 
 
 def _owned_lock(path):
@@ -379,9 +555,9 @@ def _write_atomic(path, data, fsync, verify, keep_failed, attempts, mode=None):
     temporary = temporary_name(path)
     done = False
     try:
-        with open_write(temporary, 'xb') as stream:
-            if mode is not None and os.name != 'nt':
-                os.fchmod(stream.fileno(), mode)        # D132: before the bytes
+        with open_write(temporary, 'xb', own_name=True) as stream:
+            if mode is not None:
+                restrict(stream.fileno(), mode, path)   # D132: before the bytes
             if stream.write(data) != len(data):
                 raise OSError('Short write')
             if fsync:
@@ -400,14 +576,31 @@ def _write_atomic(path, data, fsync, verify, keep_failed, attempts, mode=None):
     return temporary
 
 
-def restrict(path, mode=0o600):
-    """D132 (#406): a secret file this process made before (or an older
-    server made with its umask) narrowed to `mode` on POSIX; nothing on
-    Windows.  Under the permit, as any change of the store."""
-    if os.name == 'nt':
-        return
+def restrict(target, mode=0o600, name=None):
+    """D132 (#406): a secret file (a path, or an open file called `name`)
+    narrowed to `mode` on POSIX; nothing on Windows.  Under the permit, as
+    any change of the store.  D215: a mount may refuse it (an SMB folder that
+    shows another owner) or take it and change nothing (its modes are the
+    mount's); neither is an error, for the file is as good as any other: a
+    warning, once a mount.  True when no other user can read the file."""
+    if not POSIX:
+        return True
     check()
-    os.chmod(path, mode)
+    try:
+        os.chmod(target, mode)
+    except OSError as exc:
+        if exc.errno not in (errno.EPERM, errno.EACCES, errno.ENOTSUP):
+            raise
+    now = os.stat(target)
+    if not now.st_mode & 0o077:
+        return True
+    if now.st_dev not in _said_modes:
+        _said_modes.add(now.st_dev)
+        logging.warning('ETAPE: %s can be read by others than its owner (mode %04o), and its '
+                        'mount decides that: for an SMB folder, mount it with uid= and gid= of '
+                        'the user of the server and file_mode=0600,dir_mode=0700',
+                        target if name is None else name, now.st_mode & 0o7777)
+    return False
 
 
 def written(path):
@@ -442,7 +635,7 @@ def verify_owned(before_write=None, folder=None):
             if entry is None:
                 continue
             try:
-                found = hashlib.sha256(Path(path).read_bytes()).hexdigest()
+                found = hashlib.sha256(reading.read_bytes(path)).hexdigest()
             except FileNotFoundError:
                 found = None
             except OSError:
@@ -451,7 +644,7 @@ def verify_owned(before_write=None, folder=None):
                 continue
             if before_write is not None:
                 before_write(path)
-            check()
+            check(path)
             late.append(path)
             write_atomic(path, entry[1], remember=True)
     return late
@@ -459,25 +652,26 @@ def verify_owned(before_write=None, folder=None):
 
 # -- sqlite --------------------------------------------------------------------
 
-def sqlite_connect(database, **kwargs):
-    """sqlite3.connect under the permit (it may create the file)."""
-    check()
+def sqlite_connect(database, path=None, **kwargs):
+    """sqlite3.connect under the permit (it may create the file, `path` when
+    database is a URI)."""
+    check(database if path is None else path)
     return sqlite3.connect(database, **kwargs)
 
 
 @contextlib.contextmanager
-def sqlite_write(connection, transaction=True):
-    """A change of a sqlite database: check() before BEGIN IMMEDIATE and
-    before COMMIT; any error rolls back.  transaction False: one check
+def sqlite_write(connection, transaction=True, path=None):
+    """A change of a sqlite database (path: its file): check() before BEGIN
+    IMMEDIATE and before COMMIT; any error rolls back.  transaction False: one check
     before statements that cannot run in a transaction (a journal mode)."""
-    check()
+    check(path)
     if not transaction:
         yield connection
         return
     connection.execute('BEGIN IMMEDIATE')
     try:
         yield connection
-        check()
+        check(path)
     except BaseException:
         connection.execute('ROLLBACK')
         raise

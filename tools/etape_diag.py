@@ -408,10 +408,7 @@ def parse(argv, environ):
                         help='the server\'s configuration file (default: ETAPE_CONFIG)')
     parser.add_argument('--url', help='the management API (default: as etape_health.py finds it)')
     parser.add_argument('--token-file', help='a file with the API token or a service key')
-    parser.add_argument('--cafile', help='CA certificates (PEM) to verify an https API')
-    parser.add_argument('--insecure-loopback', action='store_true',
-                        help='over https to a loopback address only, do not verify the '
-                             'certificate (a self-signed one); never elsewhere')
+    etape_health.add_tls_options(parser)
     parser.add_argument('--log', action='append', default=[], metavar='FILE',
                         help='a server log file (again for more); the configuration\'s "logging" '
                              'file is added by itself')
@@ -474,10 +471,9 @@ def main(argv=None, out=sys.stdout, environ=None, proc=Path('/proc'), uid=None,
     token, token_from = read_token(args, libraries, environ)
     parts = urlsplit(url)
     on_loopback = etape_health.loopback(parts.hostname)
-    verify = not (args.insecure_loopback and on_loopback)
-    if args.insecure_loopback and not on_loopback:
-        notes.append(f'--insecure-loopback not used: {parts.hostname} is not a loopback address '
-                     '(its certificate is verified)')
+    verify, note = etape_health.verified(url, args.insecure_loopback)
+    if note:
+        notes.append(note)
     skipped = 'no API token'
     if token and parts.scheme != 'https' and not on_loopback:
         token, skipped = None, 'the token is never sent over http to another machine (use https)'

@@ -11,7 +11,8 @@ subcommand from its own template: the server only names a verb.
 The flows and journals are the guard's, so what it wrote stays valid:
   P14a    a retained volume out of scratch and held; that change undone
           once the volume is CLEAN and no longer retained
-  errors  one permanent write error per DIRTY/RECOVERY instance
+  errors  one permanent write error per DIRTY/RECOVERY instance; none for a
+          volume retained in another state, which has no write that was cut
   P14b    the replacement of a DIRTY volume, or of a RECOVERY or REJECTED
           one that the operator ordered (RmmAgent.order): mark,
           release-open, approve, confirm-replace, confirm-init
@@ -52,6 +53,7 @@ from pathlib import Path
 import per_drive_cloudstate as cloudstate
 import per_drive_fence as fence
 import per_drive_lab
+import per_drive_reading as reading
 import per_drive_release
 import per_drive_retained
 import per_drive_rollback
@@ -85,6 +87,7 @@ AVAILABILITY_BITS = ((0x40, 'Pending Release'), (0x04, 'Open'), (0x08, 'On Loan'
 REPLACE, INIT = 0x40, 0x20
 MAX_SFI_STREAM = 16384
 UNKNOWN = (12, 18)              # LISTVOLUME's RC and reason: not defined to RMM
+CUT = ('DIRTY', 'RECOVERY')     # the ledger of a volume whose last write was cut
 
 
 def sfis(stream):
@@ -195,9 +198,8 @@ def read_lines(path):
     again.  The list is shared: callers never change it nor its records.
     D172: whole lines only (per_drive_replacement.whole_lines)."""
     path = Path(path)
-    try:
-        stat = path.stat()
-    except FileNotFoundError:
+    stat = reading.stat(path)
+    if stat is None:
         return []
     key, mark = str(path), (stat.st_mtime_ns, stat.st_size)
     with _LINES_LOCK:
@@ -205,7 +207,7 @@ def read_lines(path):
     if cached is not None and cached[0] == mark:
         return cached[1]
     try:
-        records = whole_lines(path.read_bytes(), path)
+        records = whole_lines(reading.read_bytes(path), path)
     except FileNotFoundError:
         return []
     with _LINES_LOCK:
@@ -398,11 +400,12 @@ class RmmFlow:
 
     def ledger(self, volume):
         """(state, digest) of the volume's ledger; (None, None) unreadable,
-        ('NONE', None) without one (never mounted by this server: D2)."""
+        or not known (its folder does not say), ('NONE', None) without one
+        (never mounted by this server: D2)."""
         from per_drive_durability import Ledger
-        if not ledger_path(self.directory, volume).exists():
-            return 'NONE', None
         try:
+            if reading.absent(ledger_path(self.directory, volume)):
+                return 'NONE', None
             ledger = Ledger(self.directory, volume)
             return ledger.latest['state'], ledger.digest
         except Exception:     # unreadable now (or being appended): not CLEAN
@@ -410,6 +413,14 @@ class RmmFlow:
 
     def clean(self, volume):
         return self.ledger(volume)[0] in ('CLEAN', 'NONE')
+
+    def cut_write(self, volume):
+        """D241: the digest of the state in which a write of the volume was
+        cut, or None.  One retained because its folder did not answer
+        (MOUNTED, CLEAN), or whose ledger is not read, may be a good tape,
+        and RMM's own policy replaces it for its write error."""
+        state, digest = self.ledger(volume)
+        return digest if state in CUT else None
 
     # Which volumes need a look.
     def due(self, now=None):
@@ -435,7 +446,8 @@ class RmmFlow:
                 add(volume)                                 # P14a: undo the hold
         errors = self.errors()
         for volume in sorted(retained):
-            if (volume, self.ledger(volume)[1]) in errors:
+            digest = self.cut_write(volume)
+            if digest is None or (volume, digest) in errors:
                 continue
             if now - self.error_checked.get(volume, -1e18) >= self.PENDING_EVERY:
                 add(volume)                                 # errors: mark it
@@ -632,7 +644,7 @@ class RmmFlow:
         # mark RMM refused is tried again only after PENDING_EVERY, and the
         # replacement flow goes on meanwhile (the guard's flows were apart).
         state, digest = self.ledger(volume)
-        if (volume in retained and (volume, digest) not in self.errors()
+        if (volume in retained and state in CUT and (volume, digest) not in self.errors()
                 and now - self.error_checked.get(volume, -1e18) >= self.PENDING_EVERY):
             self.error_checked[volume] = now
             if fields['perm_write'] > 0:
@@ -904,7 +916,7 @@ class RmmAgent:
             return self.flow.wanted(volume) == action.record['digest']
         if action.flow == 'errors':
             return (volume in self.flow.retained()
-                    and self.flow.ledger(volume)[1] == action.record['digest'])
+                    and self.flow.cut_write(volume) == action.record['digest'])
         return (not (action.verb in (RELEASE, NOHOLDREL) or action.record.get('returned'))
                 or (self.flow.clean(volume) and self.flow.ledger(volume) == ledger))
 

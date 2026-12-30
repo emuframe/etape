@@ -22,6 +22,8 @@ import re
 import threading
 from urllib.parse import urlsplit
 
+import per_drive_reading as reading
+
 # A read of an archived object waits for hours (GLACIER, DEEP_ARCHIVE): a
 # mount cannot.  GLACIER_IR is read at once.
 STORAGE_CLASSES = ('STANDARD', 'STANDARD_IA', 'ONEZONE_IA', 'INTELLIGENT_TIERING', 'GLACIER_IR')
@@ -324,7 +326,7 @@ def read_credentials(path):
     # of the file.
     found = reason = None
     try:
-        with open(path, 'rb') as stream:
+        with reading.open_read(path) as stream:
             data = stream.read(MAX_CREDENTIALS + 1)
         if len(data) <= MAX_CREDENTIALS:
             found = json.loads(data.decode('utf-8-sig'), object_pairs_hook=_pairs)

@@ -18,9 +18,14 @@ Two kinds of error, both CloudError.  CloudRefused: that object, for ever (it
 does not exist, or it is archived).  CloudUnavailable: anything else, a key
 that expired and a bucket that does not exist included; it may pass.  An
 error holds the store's code and a bounded text, never a credential.
+
+A version that the store does not have is CloudRefused, NoSuchVersion,
+whatever the store says of it (D216).  In a bucket copied from another store
+every version is another one: who compares the bytes asks again without it.
 """
 import base64
 from collections import namedtuple
+import contextlib
 import email.utils
 import errno
 import hashlib
@@ -28,6 +33,7 @@ import hmac
 import http.client
 import io
 import logging
+import os
 import queue
 import random
 import re
@@ -58,7 +64,8 @@ CLOCK_ERROR = 300                   # seconds: a store refuses a request 15 minu
 
 EMPTY = hashlib.sha256(b'').hexdigest()
 ARCHIVE_CLASSES = frozenset({'GLACIER', 'DEEP_ARCHIVE'})
-OF_THE_OBJECT = frozenset({'NoSuchKey', 'NoSuchVersion', 'InvalidObjectState'})
+NOT_THERE = frozenset({'NoSuchKey', 'NoSuchVersion'})
+OF_THE_OBJECT = NOT_THERE | {'InvalidObjectState'}
 OF_THE_CREDENTIALS = frozenset({'ExpiredToken', 'InvalidToken', 'TokenRefreshRequired'})   # 400
 # 4xx that pass: a body damaged or late on its way.
 WILL_PASS = frozenset({'RequestTimeout', 'BadDigest', 'XAmzContentSHA256Mismatch',
@@ -489,7 +496,7 @@ class S3Client:
         self._lock = threading.Lock()
         self._idle = []                 # connections nobody uses, the last one first
         self._closed = threading.Event()
-        self._context = None
+        self._context = self._ca_mark = None
         self._ahead = 0.0               # the store's clock less this system's
 
     # -- the objects
@@ -570,6 +577,7 @@ class S3Client:
         try:
             answer, _ = self._perform('HEAD', key, self._version(version_id), headers, stop=stop)
         except CloudUnavailable as exc:
+            self._of_the_version(exc, key, version_id, stop)
             if exc.status not in (403, 404):
                 raise
             refused = exc
@@ -588,6 +596,21 @@ class S3Client:
         link.cut()
         raise refused
 
+    def _of_the_version(self, error, key, version_id, stop):
+        """CloudRefused when that error is of the version alone: a store may
+        answer 400 to one that it did not give, or 501 when it has none.  A
+        key that expired is a 400 too, and a HEAD does not say which it is:
+        the object asked for without its version does."""
+        if version_id is not None and error.status in (400, 501):
+            try:
+                self.head(key, None, stop)
+            except CloudStopped:
+                raise
+            except CloudUnavailable:
+                return                          # `error` says why, and a HEAD does not
+            raise CloudRefused('NoSuchVersion', 'the store does not know that version of it',
+                               error.status) from None
+
     def get(self, key, start, length, version_id=None, stop=None):
         """The bytes [start, start + length) of an object, in pieces of at
         most CHUNK: a generator; nothing is asked until its first step.  A
@@ -595,8 +618,13 @@ class S3Client:
         none are an error, and what was given stays good."""
         at, end, barren = start, start + length, 0
         while at < end:
-            link, answer = self._perform('GET', key, self._version(version_id),
-                                         {'range': f'bytes={at}-{end - 1}'}, stop=stop, stream=True)
+            try:
+                link, answer = self._perform('GET', key, self._version(version_id),
+                                             {'range': f'bytes={at}-{end - 1}'}, stop=stop,
+                                             stream=True)
+            except CloudUnavailable as exc:
+                self._of_the_version(exc, key, version_id, stop)
+                raise
             opened, failure = at, None
             try:
                 failure = self._not_the_range(answer, at, end)
@@ -874,15 +902,28 @@ class S3Client:
         raise CloudUnavailable('Credentials', text)
 
     def context(self):
-        """The TLS context: the system's certificates, or ca_file's alone."""
+        """The TLS context: the system's certificates, or ca_file's alone,
+        read again when the file is another (D219), as the credentials are."""
+        path = self.settings.ca_file
+        mark = None                     # of before the read: see CredentialSource
+        # With no lock: its folder may not answer, and close() takes the lock.
+        if path is not None:
+            with contextlib.suppress(OSError):                  # the read says why
+                found = os.stat(path)
+                mark = found.st_mtime_ns, found.st_size, found.st_ino
         with self._lock:
-            if self._context is None:
-                try:
-                    self._context = ssl.create_default_context(cafile=self.settings.ca_file)
-                except OSError as exc:
-                    raise CloudUnavailable('CaFile', f'ca_file cannot be used: '
-                                           f'{exc.strerror or type(exc).__name__}') from None
-            return self._context
+            if self._context is not None and mark == self._ca_mark:
+                return self._context
+        try:
+            context = ssl.create_default_context(cafile=path)
+        except OSError as exc:
+            with self._lock:
+                self._context = None
+            raise CloudUnavailable('CaFile', f'ca_file cannot be used: '
+                                   f'{exc.strerror or type(exc).__name__}') from None
+        with self._lock:
+            self._context, self._ca_mark = context, mark
+        return context
 
     def _set_clock(self, error):
         """Whether the error is of the time of the request; the store's is

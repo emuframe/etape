@@ -73,6 +73,7 @@ from typing import Union
 
 import aws_format
 import per_drive_fence
+import per_drive_reading as reading
 
 # IBM z/OS volser character set: strictly uppercase A-Z and digits 0-9.
 # Python's str.isalnum() accepts Unicode letters (e.g. 'Ñ'.isalnum() is True)
@@ -179,7 +180,7 @@ def scratch_image(volser: str) -> bytes:
 def is_scratch_image(path: Union[str, Path], volser: str) -> bool:
     """The file is that blank tape, byte by byte: nothing was written on it."""
     blank = scratch_image(volser)
-    with open(path, 'rb') as f:
+    with reading.open_read(path) as f:
         return f.read(len(blank) + 1) == blank
 
 
@@ -209,14 +210,10 @@ def write_scratch_tape(path: Union[str, Path], volser: str,
         FileExistsError: If path exists and overwrite=False.
         ValueError:      If volser is invalid.
     """
+    from per_drive_durability import present        # it imports aws_format, as this one
     p = Path(path)
-    if p.exists() and not overwrite:
+    if not overwrite and present(p):
         raise FileExistsError(f"{p} already exists (use overwrite=True)")
-
-    image = scratch_image(volser)
-
-    # HA2 (design 103 phase 2): through the write permit, and fsynced
-    # (HA2_WRITE_PATHS 5: a new scratch image had no fsync).
-    with per_drive_fence.open_write(p, 'wb') as f:
-        f.write(image)
-        f.fsync()
+    # In a file of its own, renamed: an open that a silent file server does
+    # when the folder is another server's empties no tape of that one.
+    per_drive_fence.write_atomic(p, scratch_image(volser))

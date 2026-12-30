@@ -90,6 +90,11 @@ class Connection:
     heard: float = 0.0
     early: int = 0
     preamble_pending: bool = False      # design 103: a door's preamble may come first
+    # D227: whether it has a place in the table, which a HELO takes; when it
+    # came; and its HELO, while every place is of another session.
+    seated: bool = False
+    since: float = 0.0
+    held: object = None
 
 
 # D207 (design 152): the driver gives an exchange up after 60 s without a
@@ -160,13 +165,15 @@ class DriveSocketServer:
         self.frame_timeout = timeout if frame_timeout is None else frame_timeout
         self.keep_idle = keep_idle
         # D33 (issue #185): a peer gone without FIN or RST is an error on
-        # its socket within ~90 s, so its session retires as after a reset.
+        # its socket within ~90 s (tcp_keepalive: with a retransmission limit
+        # Linux waits that limit instead), so its session retires as after a
+        # reset.
         self.keepalive = keepalive
         # 01-11 (QJ): how long unacknowledged data is retransmitted before
         # a session fails (tcp_keepalive.retransmit); None, the system's.
         self.retransmit = retransmit
-        # D33: with every session taken the listener is out of the selector
-        # (it stays readable while a successor waits: select never slept).
+        # D33: with no place for a newcomer the listener is out of the selector
+        # (it stays readable while a client waits: select never slept).
         self._listener_paused = False
         # D130 (#404): a failed accept() fails that connection, never the
         # listener; after one for lack of resources (EMFILE...) the listener
@@ -179,6 +186,13 @@ class DriveSocketServer:
         self.event_sink = event_sink
         self.diagnostic_errors = 0
         self.selector = selectors.DefaultSelector()
+        # D227: select() on Windows may have no room for the newcomers beside
+        # every seat: then they are not in the selector, run() tries them at
+        # each pass.  Their sockets, with (Connection, the events waited for).
+        self.newcomers_polled = (
+            isinstance(self.selector, selectors.SelectSelector)
+            and max_sessions + self.NEWCOMERS > SELECT_FD_SETSIZE - LISTENER_SOCKETS)
+        self.polled = {}
         self.listener = socket.socket()
         # T81: workers wake the selector when a request completes. Without
         # this the response waited for the 50 ms select timeout (~60-75 ms
@@ -223,15 +237,10 @@ class DriveSocketServer:
         self.accepting = True
         # There can be at most one request per accepted drive session and at
         # most max_sessions accepted sessions, and as many again whose peer
-        # is gone and whose request has not ended (`leaving`).  Workers
+        # is gone and whose request has not ended (peer_closed).  Workers
         # never touch sockets.
         self.executor = ThreadPoolExecutor(max_workers=2 * max_sessions,
                                            thread_name_prefix='etape-drive')
-        # Design 145.1 (R4): the sockets of those last ones.  They are out of
-        # the selector and take no place in the table: with a library's
-        # folder hung, its units would fill it and no unit of any library,
-        # nor a control session, could come back.
-        self.leaving = set()
         # Design 145.1 (R5): the services the orderly stop left running.
         self.stuck = []
         # D201 (design 145.1): the sessions being closed, (Connection,
@@ -250,20 +259,68 @@ class DriveSocketServer:
                 # Diagnostic failure must not alter transport/tape result.
                 self.diagnostic_errors += 1
 
-    def _sessions(self):
-        """The sessions that take a place: not those that are leaving."""
-        return len(self.connections) - len(self.leaving)
+    # D227: max_sessions bounds the sessions, which begin with a HELO.  A
+    # connection is read before it has a place in that table, for only its
+    # HELO says that it is the successor of a session that has one: with the
+    # table full of sessions of a dead path nobody would come back.  At most
+    # NEWCOMERS wait so (their files come out of FILE_RESERVE).  With all of
+    # them taken, the oldest that has had NEWCOMER_GRACE seconds to say its
+    # HELO, or that waits for a place, leaves its own to the next client.
+    NEWCOMERS = 8
+    NEWCOMER_GRACE = 1.0
+
+    def _seats(self):
+        """The places taken: not those of the sessions that are leaving
+        (design 145.1, R4: with a library's folder hung, its units would fill
+        the table and no unit of any library could come back)."""
+        return sum(1 for c in self.connections.values() if c.seated and not c.peer_closed)
+
+    def _newcomers(self):
+        """The connections without a place, the oldest first."""
+        return [c for c in self.connections.values() if not c.seated and not c.peer_closed]
+
+    def _gives_way(self, newcomers):
+        """The newcomer that leaves its place to another client, or None."""
+        oldest = next((c for c in newcomers if c.future is None), None)
+        if oldest is None or time.monotonic() - oldest.since < self.NEWCOMER_GRACE:
+            return None
+        return oldest
+
+    def _room_for_newcomer(self):
+        newcomers = self._newcomers()
+        return len(newcomers) < self.NEWCOMERS or self._gives_way(newcomers) is not None
+
+    def _watch(self, connection, events):
+        """Wait for these events of its socket."""
+        sock = connection.socket
+        if self.newcomers_polled and not connection.seated:
+            self.polled[sock] = connection, events
+            return
+        self.polled.pop(sock, None)
+        try:
+            self.selector.modify(sock, events, connection)
+        except KeyError:
+            self.selector.register(sock, events, connection)
+
+    def _seat_the_held(self):
+        """D227: the HELOs that wait for a place, tried again: a session has
+        ended, or it is the successor of one that began meanwhile."""
+        for connection in [c for c in self.connections.values() if c.held is not None]:
+            frame, connection.held = connection.held, None
+            try:
+                self._submit(connection, frame)
+            except (ProtocolError, OSError):
+                self._drop(connection)
 
     def _pace_listener(self):
-        """D33: watch the listener only while a session can be admitted.
-        A successor waits in the listen backlog, as before, until a
-        session ends; meanwhile the selector sleeps its 50 ms."""
+        """D33: watch the listener only while a client can be admitted.
+        One more waits in the listen backlog; meanwhile the selector sleeps
+        its 50 ms."""
         if not self.accepting:
             return
         # D130: and while it rests after an accept() that failed for lack
         # of resources (a pending connection keeps it readable).
-        full = (self._sessions() >= self.max_sessions
-                or time.monotonic() < self._accept_resume)
+        full = time.monotonic() < self._accept_resume or not self._room_for_newcomer()
         if full and not self._listener_paused:
             self.selector.unregister(self.listener)
             self._listener_paused = True
@@ -323,10 +380,12 @@ class DriveSocketServer:
                 tcp_keepalive.retransmit(sock, self.retransmit)
             except OSError:
                 pass                            # served all the same
+        now = time.monotonic()
         connection = Connection(
             sock,
             DriveService(self.store, self.timeout),
-            time.monotonic() + self.timeout,
+            now + self.timeout,
+            since=now,
         )
         # Design 91a: the address a system's HELO came
         # from (GET /api/v1/systems); design 91.18: and,
@@ -336,7 +395,7 @@ class DriveSocketServer:
             self.door_preamble and _loopback(peer))   # design 103
         self.connections[sock] = connection
         try:
-            self.selector.register(sock, selectors.EVENT_READ, connection)
+            self._watch(connection, selectors.EVENT_READ)
         except BaseException:
             self.connections.pop(sock, None)
             raise
@@ -416,6 +475,7 @@ class DriveSocketServer:
         self._observe(connection, 'backend_transport_closed', bytes=connection.sent)
         connection.retired = True
         sock = connection.socket
+        self.polled.pop(sock, None)
         try:
             try:
                 self.selector.unregister(sock)
@@ -425,7 +485,6 @@ class DriveSocketServer:
                 pass
         finally:
             self.connections.pop(sock, None)
-            self.leaving.discard(sock)
             try:
                 if getattr(connection.service, 'token', None) is None:
                     # No session in the store: nothing to wait for.
@@ -531,15 +590,20 @@ class DriveSocketServer:
                 frame, response=True, status=4, payload=b'RECOVERY REQUIRED'
             ).encode()
             connection.sent = 0
-            self.selector.modify(connection.socket, selectors.EVENT_WRITE,
-                                 connection)
+            self._watch(connection, selectors.EVENT_WRITE)
             return
         if (frame.command == b'HELO' and connection.service.token is None
                 and not self._helo_refused(connection, frame)):
             self._supersede(connection, frame)
+            if self._seats() >= self.max_sessions:
+                # D227: the successor of nobody, with the table full: it waits
+                # for a session to end (_seat_the_held), as it always did.
+                connection.held, connection.deadline = frame, float('inf')
+                return
+            connection.seated = True
         # Keep observing readability while the worker owns the request.  EOF
         # is transport state, not cancellation of an accepted image action.
-        self.selector.modify(connection.socket, selectors.EVENT_READ, connection)
+        self._watch(connection, selectors.EVENT_READ)
         connection.deadline = float('inf')
         connection.beat, connection.counted, connection.early = Beat(), 0, 0
         connection.heard = connection.moved = time.monotonic()
@@ -603,13 +667,19 @@ class DriveSocketServer:
         device) that already has a live session whose HELO is older (its
         STCK, bytes 0-7 of the identity) retires that session as if its
         peer had gone, instead of answering DEVICE IN USE until the
-        keepalive finds it dead (~90 s).  One STC owns a unit (a server
+        keepalive finds it dead (tcp_keepalive).  One STC owns a unit (a server
         without systems serves one z/OS) and opens a new session for it
         only when it takes the old one for lost: after a path cut that sent
         no FIN or RST, the old session is a dead one the server cannot
         see.  Its retirement is the one of an EOF: a write mount it had ends
         as for any lost session (no replay).  A HELO that is not newer
-        changes nothing (DEVICE IN USE as before)."""
+        changes nothing (DEVICE IN USE as before).
+
+        Not the case of a server that was only slow: the driver closes the
+        old connection first, so its session is already leaving
+        (peer_closed), not superseded, and the new HELO waits for it only as
+        long as open_session does: DEVICE IN USE while the request it left
+        runs."""
         key = self._helo_key(frame)
         stamp = bytes(frame.session[:8])
         for old in list(self.connections.values()):
@@ -644,7 +714,7 @@ class DriveSocketServer:
         if connection.peer_closed:
             return
         connection.peer_closed = True
-        self.leaving.add(connection.socket)
+        self.polled.pop(connection.socket, None)
         try:
             connection.service.begin_retirement()
         except Exception as exc:
@@ -696,8 +766,7 @@ class DriveSocketServer:
                     connection.service.begin_retirement()
                     self._drop(connection)
                 else:
-                    self.selector.modify(connection.socket, selectors.EVENT_WRITE,
-                                         connection)
+                    self._watch(connection, selectors.EVENT_WRITE)
             except StoreUnavailable:
                 self._observe(connection, 'backend_failed', error_type='StoreUnavailable')
                 self._stop_admission()
@@ -768,8 +837,11 @@ class DriveSocketServer:
         try:
             while not stop.is_set():
                 self._complete_workers()
+                self._seat_the_held()
                 self._pace_listener()
                 selected = self.selector.select(0.05)
+                selected += [(selectors.SelectorKey(sock, -1, events, connection), events)
+                             for sock, (connection, events) in self.polled.items()]
                 # Retire closed sessions before accepting queued successors.
                 selected.sort(key=lambda item: item[0].fileobj is self.listener)
                 for key, events in selected:
@@ -784,11 +856,10 @@ class DriveSocketServer:
                     if key.fileobj is self.listener:
                         if not self.accepting:
                             continue
-                        # Preserve the session bound (the units and the
-                        # control session, P25).  A successor remains in the
-                        # bounded listen backlog until EOF and its accepted
-                        # operation retire the old session.
-                        if self._sessions() >= self.max_sessions:
+                        # D227: the bound of the sessions (the units and the
+                        # control session, P25) is kept at the HELO; here
+                        # that of the clients that have not said it.
+                        if not self._room_for_newcomer():
                             continue
                         # D130 (#404): an OSError here (EMFILE, a pending
                         # network error of the new connection) is that
@@ -811,10 +882,21 @@ class DriveSocketServer:
                                 sock.close()
                             except OSError:
                                 pass
+                        newcomers = self._newcomers()
+                        if len(newcomers) > self.NEWCOMERS:
+                            oldest = self._gives_way(newcomers)
+                            if oldest is not None:
+                                self._drop(oldest)
                         continue
                     connection = key.data
                     try:
                         if events & selectors.EVENT_READ:
+                            if connection.held is not None:
+                                # Its end, or what nobody may send before the
+                                # answer to a HELO: either way it is over.
+                                connection.socket.recv(self.quantum)
+                                self._drop(connection)
+                                continue
                             if connection.future is not None and not self._may_queue(connection):
                                 # Strict one-request ordering.  Preserve the
                                 # running operation and retire after it ends;
@@ -874,7 +956,7 @@ class DriveSocketServer:
                                         continue
                                     connection.deadline = (float('inf') if self.keep_idle
                                                            else time.monotonic() + self.timeout)
-                                    self.selector.modify(connection.socket, selectors.EVENT_READ, connection)
+                                    self._watch(connection, selectors.EVENT_READ)
                     except BlockingIOError:
                         pass
                     except (ProtocolError, OSError):

@@ -46,8 +46,10 @@ sys.path.insert(0, str(ROOT / 'python_server'))
 
 from per_drive_api import USERS_FILE, AdminJournal, users_journal_mode  # noqa: E402
 from per_drive_config import load_server_configuration  # noqa: E402
+import per_drive_fence as fence  # noqa: E402
 from per_drive_ha import HaRefused, tool_epoch  # noqa: E402
 from per_drive_layout import state_dir  # noqa: E402
+from per_drive_fileowner import give_back, tool_owner, why_not  # noqa: E402
 from per_drive_users import ROLES, AuthError, UserStore  # noqa: E402
 
 
@@ -67,59 +69,9 @@ def write_secret(path, text):
     temporary = path.with_name(f'.{path.name}.{uuid.uuid4().hex}.tmp')
     descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(descriptor, 'w', encoding='ascii') as stream:
-        if os.name != 'nt':
-            os.fchmod(stream.fileno(), 0o600)       # whatever the umask
+        fence.restrict(stream.fileno(), name=path)      # whatever the umask
         stream.write(text + '\n')
     os.replace(temporary, path)
-
-
-def tool_owner(folder, euid=None):
-    """(uid, gid) of `folder` when this tool runs as root and the folder is
-    another user's (a systemd installation runs the server as its own
-    account): what the tool makes there is given to that owner.  None when
-    not POSIX, not root, the folder is root's or cannot be read."""
-    if euid is None:
-        if os.name == 'nt' or not hasattr(os, 'geteuid'):
-            return None
-        euid = os.geteuid()
-    if euid != 0:
-        return None
-    try:
-        info = os.stat(folder)
-    except OSError:
-        return None
-    if info.st_uid == 0:
-        return None
-    return info.st_uid, info.st_gid
-
-
-def give_back(owner, roots, paths=(), maker=0, chown=None):
-    """Every file and folder under `roots` (and each of `paths`) that
-    `maker` (root) owns, given to `owner`: the users database, its
-    journals, the admin journal, the key file.  A path that went away is
-    skipped.  The names given back."""
-    if owner is None:
-        return []
-    chown = chown or (lambda path, uid, gid: os.chown(path, uid, gid, follow_symlinks=False))
-    found = []
-    for root in roots:
-        root = Path(root)
-        if not root.exists():
-            continue
-        found.append(root)
-        for folder, folders, files in os.walk(root):
-            found += [Path(folder) / name for name in folders + files]
-    found += [Path(p) for p in paths]
-    given = []
-    for path in found:
-        try:
-            info = os.lstat(path)
-        except OSError:
-            continue
-        if info.st_uid == maker and (info.st_uid, info.st_gid) != tuple(owner):
-            chown(str(path), *owner)
-            given.append(path)
-    return given
 
 
 def main(argv=None):
@@ -152,9 +104,8 @@ def main(argv=None):
     try:
         config = load_server_configuration(Path(args.config))
     except (OSError, ValueError) as exc:
-        detail = exc.strerror if isinstance(exc, OSError) and exc.strerror else str(exc)
         print(f'etape_users: {args.config}: the configuration cannot be read '
-              f'({exc.__class__.__name__}: {detail})', file=sys.stderr)
+              f'({why_not(exc)})', file=sys.stderr)
         return 2
     primary = config.primary.tape_directory
     owner = tool_owner(primary)
