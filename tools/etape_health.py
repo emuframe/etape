@@ -6,7 +6,7 @@
 
 /api/v1/health says the process answers (liveness: restart it when it
 does not).  /api/v1/ready says it can serve tapes now: its ETP2 listener
-accepts, its libraries are open and, with HA, its node holds the epoch
+accepts, its first library is open and, with HA, its node holds the epoch
 (an HA standby is alive but not ready: send z/OS and traffic only to the
 ready one).  Neither needs a token.
 
@@ -162,6 +162,23 @@ def loopback(host):
         return False
 
 
+def key_refused(url):
+    """D273: why the key of the API is not sent to `url`, or None.  Who sees it
+    pass has all that it opens, and http shows it to every machine on the way."""
+    parts = urlsplit(url)
+    if parts.scheme == 'https' or parts.scheme == 'http' and loopback(parts.hostname):
+        return None
+    return (f'{url}: the key of the API is sent by https, or by http to this same machine (a '
+            'loopback address), and never else')
+
+
+class NoRedirection(urllib.request.HTTPRedirectHandler):
+    """The API redirects nobody, and the key would go to where it was told."""
+
+    def redirect_request(self, *args):
+        return None
+
+
 def add_tls_options(parser):
     """D218: how a tool that sends a token looks at the API's certificate."""
     parser.add_argument('--cafile', help='CA certificates (PEM) to verify an https API')
@@ -185,6 +202,8 @@ def opener(url, local=False, cafile=None, verify=None):
     or local (see the module's text).  verify True or False decides alone
     (the tools that may send a token)."""
     handlers = [urllib.request.ProxyHandler({})]
+    if verify is not None:
+        handlers.append(NoRedirection())
     if urlsplit(url).scheme == 'https':
         if verify is None:
             verify = not (local or loopback(urlsplit(url).hostname))
@@ -198,19 +217,24 @@ def opener(url, local=False, cafile=None, verify=None):
     return urllib.request.build_opener(*handlers)
 
 
-def get(url, path, timeout=5.0, local=False, cafile=None, token=None, verify=None):
-    """(HTTP status, JSON body) of GET url+path; OSError when it cannot be
-    asked (no answer, TLS, a body that is not JSON)."""
+def fetch(url, path, timeout=5.0, local=False, cafile=None, token=None, verify=None):
+    """(HTTP status, body) of GET url+path; OSError when it cannot be asked
+    (no answer, TLS)."""
     request = urllib.request.Request(url.rstrip('/') + path)
     if token:
         request.add_header('Authorization', f'Bearer {token}')
     try:
         with opener(url, local, cafile, verify).open(request, timeout=timeout) as answer:
-            status, raw = answer.status, answer.read()
+            return answer.status, answer.read()
     except urllib.error.HTTPError as exc:
-        status, raw = exc.code, exc.read()
+        return exc.code, exc.read()
     except urllib.error.URLError as exc:
         raise OSError(str(exc.reason)) from exc
+
+
+def get(*args, **kwargs):
+    """fetch(), of an answer in JSON; OSError too for one that is not."""
+    status, raw = fetch(*args, **kwargs)
     try:
         return status, json.loads(raw or b'{}')
     except ValueError as exc:

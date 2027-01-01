@@ -302,14 +302,14 @@
    "sha256": "48398d3e8c9da24663a80fa83d2075972eb0f09b5696420cc0cd0a4190a001bb"
   },
   {
-   "name": "assets/index-BbFCVs2D.js",
-   "size": 972727,
-   "sha256": "85f8a6d71046ead2cfc89d20a0bed83d8e2c59e8faadc18f5fd0429db2e45f44"
+   "name": "assets/index-Cl9jXLKg.css",
+   "size": 574326,
+   "sha256": "3b24377f5e1f6eafaabbd80fc70b867a10fc503577de2244442586747e26a43e"
   },
   {
-   "name": "assets/index-CzWnJz3M.css",
-   "size": 550041,
-   "sha256": "846bd78391627aebe466d8885227e8f1f2df6ea6a835647145ce7aa732dc6c33"
+   "name": "assets/index-DSsFP_on.js",
+   "size": 1185976,
+   "sha256": "4afc764ad98ff981645e707a791d29c4e6e1c56452999cdceb89b075930f3325"
   },
   {
    "name": "favicon.svg",
@@ -319,12 +319,12 @@
   {
    "name": "index.html",
    "size": 603,
-   "sha256": "13645921fef9524aaaa1a5ae8231a46e0561f184e25978d2de37811e6e105906"
+   "sha256": "6205dd10d61a4e91f95c33394df3b10d2a3940e8be440f1dc2d91620572885b6"
   },
   {
    "name": "third-party-licenses.txt",
    "size": 180503,
-   "sha256": "9ebb1eb5bfa3a838d142b064225419c497e695508b567e0e034de5409c97a58f"
+   "sha256": "60c82a699eef8b25fa606fe30ba81b5b883997106beaffba571c6f69122002d7"
   }
  ]
 }

@@ -114,6 +114,13 @@ the epoch):
   create still decides); after a stop or a force, the abstention as
   before; in maintenance, never.
 
+Design 181.3: the node looks at its certificate, its key and the CA, and the
+door takes the new ones with no restart (its lines go on).  It has no alerts:
+one that ends in 30 days is a line in its log, a day, and a warning of GET
+/api/v1/ha, which has the dates.  Its server, which has the alerts, hears the
+same from it, on its stdin (tell_dates): it does not look at the files.  The HA
+API is plain HTTP on the loopback: it has no certificate.
+
 The door holds a line while this node's own server is RELEASING (the
 record's drain) or after a release --force, and holds instead of refusing
 when its server does not answer while DRAINING (it stops in order); a
@@ -169,7 +176,6 @@ import math
 import os
 from pathlib import Path
 import secrets
-import signal
 import ssl
 import subprocess
 import sys
@@ -179,14 +185,16 @@ import urllib.error
 import urllib.request
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from per_drive_answer import AnsweringHandler, ClientGone  # noqa: E402
+from per_drive_answer import AnsweringHandler, ClientGone, QUEUE  # noqa: E402
+import per_drive_certs as certs  # noqa: E402
 import per_drive_door as doors  # noqa: E402
 import per_drive_fence as fence  # noqa: E402
 import per_drive_lab  # noqa: E402
-from per_drive_process import apply_umask, parse_umask  # noqa: E402
+from per_drive_process import apply_umask, parse_umask, stop_on_signals  # noqa: E402
 import per_drive_rawio as rawio  # noqa: E402
 import per_drive_reading as reading  # noqa: E402
 from per_drive_clock import clock  # noqa: E402
+from per_drive_cloudconfig import _is_loopback  # noqa: E402
 from per_drive_config import load_server_configuration  # noqa: E402
 from per_drive_drain import NO_STANDBY, WAITING_STANDBY, drain_fields  # noqa: E402
 from per_drive_ha import (EXIT_FENCED, EXIT_NOT_HOLDER, EXIT_RELEASED, SERVER_LOCK,  # noqa: E402
@@ -220,6 +228,7 @@ PACE = {'watch': 1.0,           # seconds between two fresh reads of the lease
         'take_back': 10.0,      # S5 F1: a hand-over no node took, taken back after this long
         'link': doors.CONNECT_TIMEOUT,  # S6: seconds the link veto's ETPQ may take
         'fence': 30.0,          # S6: seconds the fence_command may take (HA2_DESIGN 4.3)
+        'certs': certs.LOOK,    # design 181: seconds between two looks at the certificates
         # Review of S6, F1: an answer RESTARTING vetoes a take-over only while
         # this node's silence is under T_take + this many seconds (the old
         # node's restart in place is due about T_take after its last renewal).
@@ -591,6 +600,12 @@ class Node:
             raise NodeRefused(f'THE CONFIGURATION IS NOT LOADED: {exc}') from None
         if self.server_config.ha is None:
             raise NodeRefused('THE CONFIGURATION HAS NO "ha": START THE SERVER WITHOUT A NODE')
+        # Design 114, step S3: its door would have to end the TLS.  Its server
+        # refuses to start for the same reason, and would be tried for ever.
+        if (any(system.tls != 'off' for system in self.server_config.systems)
+                or any(option.startswith('--etp2-tls') for option in server_options)):
+            raise NodeRefused('TLS ON THE ETP2 PORT IS NOT SUPPORTED YET WITH HIGH AVAILABILITY: '
+                              'TAKE OUT "tls" OF THE SYSTEMS AND --etp2-tls-*')
         try:
             self.node = check_node(node)
         except LeaseError as exc:
@@ -617,6 +632,8 @@ class Node:
         self.node_id = None
         self.lock = None
         self.door = None
+        self.certificates = None            # design 181: who looks at those of the door
+        self._told_dates = None             # (the server, what it was told of them)
         self.api = None
         self.standby = None
         self.view = View()
@@ -756,6 +773,9 @@ class Node:
                                **({'keepalive': self.door_keepalive}
                                   if self.door_keepalive is not None else {}))
         self.door.start()
+        self.certificates = certs.Certificates([self.door.certificates], says=True,
+                                               every=self.pace['certs'],
+                                               then=self.tell_dates).start()
         self.api = HaApi(self, ('127.0.0.1', self.ha_port)).start()
         rule = start_rule(seen, self.node_id)
         if rule == 'holder' and self.maintenance:
@@ -1080,7 +1100,8 @@ class Node:
     def run(self, stop):
         self.start()
         try:
-            while not stop.wait(self.pace['tick']):
+            while not stop.is_set():            # never wait(): stop_on_signals
+                time.sleep(self.pace['tick'])
                 self.tick()
         finally:
             self.shutdown()
@@ -1340,6 +1361,24 @@ class Node:
         self.maintenance = on
         self._next_ask = 0.0                       # the ask says it at the next look
 
+    def _write(self, child, line):
+        with self._pipe:
+            child.proc.stdin.write((json.dumps(line) + '\n').encode('ascii'))
+            child.proc.stdin.flush()
+
+    def tell_dates(self):
+        """Design 181.3: to this node's server, what its door has: after each
+        look at it, what that server was not told yet."""
+        child, said = self.child, self.door.certificates.tells()
+        if (child is None or (child, said) == self._told_dates
+                or child.proc.poll() is not None):
+            return
+        try:
+            self._write(child, {'certificates': said})
+        except (OSError, ValueError, AttributeError):
+            return                              # it has just ended: the next one is told
+        self._told_dates = child, said
+
     def _ask_server(self, op, fields):
         """One command to this node's server on its stdin; its reply is read
         in the epoch record (per_drive_drain.Drain.command)."""
@@ -1347,11 +1386,8 @@ class Node:
             raise NodeAnswer(409, f'NOT THE HOLDER (NODE {self.node} IS {self.state()})')
         child = self.child
         ident = secrets.token_hex(8)
-        line = (json.dumps({'op': op, 'id': ident, **fields}) + '\n').encode('ascii')
         try:
-            with self._pipe:
-                child.proc.stdin.write(line)
-                child.proc.stdin.flush()
+            self._write(child, {'op': op, 'id': ident, **fields})
         except (OSError, ValueError, AttributeError) as exc:
             raise NodeAnswer(503, f'THE SERVER DID NOT TAKE THE COMMAND ({type(exc).__name__})') \
                 from None
@@ -1607,6 +1643,8 @@ class Node:
         self._watch_stop.set()
         if self._watcher is not None and self._watcher is not threading.current_thread():
             self._watcher.join(10)
+        if self.certificates is not None:
+            self.certificates.close()
         if self.api is not None:
             self.api.close()
         if self.door is not None:
@@ -1650,6 +1688,12 @@ class Node:
                             'TAKEOVER NEEDS THE OPERATOR')
         if self.maintenance:
             warnings.append(f'NODE {self.node} IN MAINTENANCE: NO FREE LEASE TAKEN UNTIL RESUME')
+        dates = self.certificates
+        if dates is not None:                       # design 181
+            warnings += [f'CERTIFICATE {row.use} {certs.ending_text(row.ends, dates.wall())} '
+                         f'({certs.stamp(row.ends)})' for row in dates.ending()]
+            warnings += [f'THE NEW CERTIFICATE OF {name.upper()} IS NOT USED ({certs.PROBLEMS[why]})'
+                         for name, why in dates.refused().items()]
         return {'node': self.node, 'node_id': self.node_id, 'state': self.state(),
                 # S5: the maintenance, the abstention, the last drain a
                 # record carried (its epoch, node and that record's state)
@@ -1680,7 +1724,8 @@ class Node:
                                       if unknown is not None else None)},
                 'beat_ms': record.get('beat_ms') if record else None,
                 'echo': echo, 'standbys': standbys,
-                'refusals': list(self.refusals), 'warnings': warnings}
+                'refusals': list(self.refusals), 'warnings': warnings,
+                'certificates': dates.view() if dates is not None else []}
 
 
 class _Failed:
@@ -1698,6 +1743,11 @@ class _Failed:
 # --------------------------------------------------------------------------
 # The HA API (loopback, token, read only)
 # --------------------------------------------------------------------------
+
+class HaHttpServer(ThreadingHTTPServer):
+    daemon_threads = True
+    request_queue_size = QUEUE
+
 
 class HaApi:
     def __init__(self, node, address):
@@ -1742,8 +1792,7 @@ class HaApi:
             def log_message(self, fmt, *args):
                 pass
 
-        self._httpd = ThreadingHTTPServer(address, Handler)
-        self._httpd.daemon_threads = True
+        self._httpd = HaHttpServer(address, Handler)
         self.port = self._httpd.server_address[1]
         self._thread = None
 
@@ -1825,11 +1874,25 @@ def _run(args, server_options):
                 args.tls_ca, server_options, pace=pace_from_environment(),
                 door_keepalive=args.door_keepalive)
     stop = threading.Event()
-    for name in ('SIGINT', 'SIGTERM', 'SIGBREAK'):
-        if hasattr(signal, name):
-            signal.signal(getattr(signal, name), lambda *_: stop.set())
+    stop_on_signals(stop)
     node.run(stop)
     return 0
+
+
+class _NoRedirection(urllib.request.HTTPRedirectHandler):
+    """The key would go to where it was told."""
+
+    def redirect_request(self, *args):
+        return None
+
+
+# D273: how these orders send the key of the API, which http shows to every
+# machine on its way: to this same one, with no proxy of the environment.
+_HERE = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirection())
+
+
+def _is_here(host):
+    return host.lower() == 'localhost' or _is_loopback(host.strip('[]'))
 
 
 def _status(args):
@@ -1837,7 +1900,7 @@ def _status(args):
     request = urllib.request.Request(f'http://{args.host}:{args.ha_port}/api/v1/ha',
                                      headers={'Authorization': f'Bearer {token}'})
     try:
-        with urllib.request.urlopen(request, timeout=10) as answer:
+        with _HERE.open(request, timeout=10) as answer:
             body = json.loads(answer.read().decode('utf-8'))
     except urllib.error.HTTPError as exc:
         print(f'ETAPE HA: THE NODE ANSWERED {exc.code}: {exc.read().decode("utf-8", "replace")}',
@@ -1961,7 +2024,7 @@ def _call(url, token, body=None, timeout=30):
                                      headers={'Authorization': f'Bearer {token}',
                                               'Content-Type': 'application/json'})
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as answer:
+        with _HERE.open(request, timeout=timeout) as answer:
             return answer.status, json.loads(answer.read().decode('utf-8'))
     except urllib.error.HTTPError as exc:
         text = exc.read().decode('utf-8', 'replace')
@@ -2161,6 +2224,11 @@ def main(argv=None):
             return 1
     if rest:
         parser.error(f'unrecognized arguments: {" ".join(rest)}')
+    if not _is_here(args.host):
+        print(f'ETAPE HA: --host {args.host}: THE KEY OF THE API GOES BY HTTP ONLY TO THIS SAME '
+              'MACHINE (A LOOPBACK ADDRESS): GIVE THE ORDER IN THE MACHINE OF THAT NODE',
+              file=sys.stderr)
+        return 2
     if args.command == 'takeover':
         return _takeover_command(args)
     if args.command in ('drain', 'release', 'resume'):

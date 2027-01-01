@@ -5,6 +5,7 @@ sockets.  A complete request is detached from the selector while one of the
 bounded workers executes the tape operation.  This preserves strict ordering
 per drive without allowing a slow image operation to expire the other drives.
 """
+from collections import Counter
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait as wait_futures
 from per_drive_events import TRACED_COMMANDS
 
@@ -27,9 +28,12 @@ import socket
 import sys
 import time
 
+import per_drive_meter as metering
 from per_drive_progress import Beat, watched
-from per_drive_protocol import HEADER, VERSION, Decoder, ProtocolError, helo_system
+from per_drive_protocol import (CONTROL_DEVICE, HEADER, HELO_PAYLOAD, MAX_PAYLOAD, VERSION, Decoder,
+                                ProtocolError, helo_system)
 from per_drive_ownership import unit_key
+from per_drive_refusals import RefusalLimiter, say_hello_refused
 
 # Design 91a (91.10): what the listener's selector can watch.  CPython's
 # select() on Windows takes at most FD_SETSIZE = 512 sockets a list
@@ -63,6 +67,7 @@ def platform_session_limit(selector_class=None):
     return max(0, (soft - FILE_RESERVE) // 2)
 from per_drive_service import DriveService, SystemRefused
 from per_drive_store import StoreUnavailable
+import per_drive_tls
 import tcp_keepalive
 
 
@@ -95,6 +100,18 @@ class Connection:
     seated: bool = False
     since: float = 0.0
     held: object = None
+    # Design 175: where it counts; when the request that runs, or the end of
+    # the session, began (0: none does); whether its HELO was accepted and it
+    # has a volume mounted, as z/OS was answered; and why it ends.
+    meter: metering.Meter = field(default_factory=metering.Meter)
+    begun: float = 0.0
+    opened: bool = False
+    mounted: bool = False
+    why: str = ''
+    # Design 114, only on a listener with TLS: whether its first byte is still
+    # to be looked at; and its TLS (per_drive_tls.Stream), None in clear.
+    unsorted: bool = False
+    tls: object = None
 
 
 # D207 (design 152): the driver gives an exchange up after 60 s without a
@@ -183,7 +200,20 @@ class DriveSocketServer:
         self._accept_burst = 0              # failures since the last line said
         self._accept_said = None            # monotonic time of that line
         self.max_sessions = max_sessions        # P25 C4: the configured units + 1
+        # Design 114: the TLS of this port (per_drive_tls.Etp2Tls), None in
+        # clear, and what its handshakes took of this pass of the selector.
+        self.tls = getattr(store, 'etp2_tls', None)
+        self.hands, self.again = 0.0, False
+        self.clear_lines = per_drive_tls.OneAMinute()
+        if self.tls is not None:
+            if door_preamble:
+                raise ValueError('TLS on the ETP2 port does not take the preamble of a door')
+            self.NEWCOMERS = self._tls_newcomers(max_sessions)
+            self.NEWCOMER_GRACE = self.TLS_NEWCOMER_GRACE
+            self.room = memoryview(bytearray(per_drive_tls.Stream.CHUNK))
+            self.tls.sessions = self._opened
         self.event_sink = event_sink
+        self.refused = RefusalLimiter(say_hello_refused)    # D272
         self.diagnostic_errors = 0
         self.selector = selectors.DefaultSelector()
         # D227: select() on Windows may have no room for the newcomers beside
@@ -226,6 +256,7 @@ class DriveSocketServer:
             raise
         self.address = self.listener.getsockname()
         self.connections = {}
+        self.meters = getattr(store, 'meters', None) or metering.Meters()
         self.errors = []
         self.connection_errors = []
         self.closed = False
@@ -258,6 +289,80 @@ class DriveSocketServer:
             except Exception:
                 # Diagnostic failure must not alter transport/tape result.
                 self.diagnostic_errors += 1
+
+    def _count(self, add, *args):
+        """Every count is made here (design 175.1): one that fails is counted
+        itself and changes neither the answer nor the session."""
+        try:
+            add(*args)
+        except Exception:
+            self.meters.errors += 1
+
+    def _answered(self, connection, status):
+        """The request that ran has ended with this status: what its work
+        gave, though its client is gone, or NO_ANSWER.  An accepted HELO
+        begins its session, and is the first request of it."""
+        begun, connection.begun = connection.begun, 0.0
+        if not begun:
+            return                          # counted already
+        seconds, command = time.perf_counter() - begun, connection.running
+        if command == b'HELO' and not status:
+            service = connection.service
+            connection.meter = self.meters.of(service.system, service.store)
+            connection.opened = True
+            connection.meter.begin()
+        connection.meter.done(command, status, seconds, connection.beat)
+        if status:
+            return
+        use = getattr(connection.service, 'use', None)          # design 190
+        if use is not None:
+            use.moved(command, connection.beat.size, connection.beat.blocks, time.time())
+        if command == b'MNTS' and not connection.mounted:
+            connection.mounted = True
+            connection.meter.mounted()
+        elif command == b'UMNT' and connection.mounted:
+            connection.mounted = False
+            connection.meter.unmounted()
+
+    def _ended(self, connection):
+        """A session has ended, with what it had mounted.  The router keeps
+        how: the alerts ask it."""
+        if not connection.opened:
+            return
+        connection.opened, connection.begun = False, time.perf_counter()
+        service = connection.service
+        note_end = getattr(self.store, 'note_end', None)
+        if note_end is not None:
+            note_end(service.system, service.device, connection.why)
+        connection.meter.end(connection.why)
+        if connection.mounted:
+            connection.meter.unmounted(lost=True)
+
+    def running(self):
+        """{library: (the requests that run now, for how many seconds the
+        oldest has)}, for the thread of the metrics.  The end of a session is
+        one more: it writes the ledger of its volume.  '' is what is of no
+        library.  With no lock: it reads what is there at that moment."""
+        out = {library: (0, 0.0) for _, library, _ in self.meters.rows()}
+        busy = [c for c, _ in list(self.retiring)] + list(self.connections.values())
+        now = time.perf_counter()
+        for connection in busy:
+            begun, library = connection.begun, connection.meter.library
+            if begun:
+                count, oldest = out[library]
+                out[library] = count + 1, max(oldest, now - begun)
+        return out
+
+    def busy(self):
+        """{(system, device): (the request that runs now, or END: its session
+        ends, and for how many seconds)}, as running() and for the API."""
+        out, now = {}, time.perf_counter()
+        for connection in [c for c, _ in list(self.retiring)] + list(self.connections.values()):
+            begun, service = connection.begun, connection.service
+            if begun and service.device is not None:
+                command = 'END' if connection.retired else connection.running.decode('ascii')
+                out[getattr(service, 'system', None), service.device] = command, now - begun
+        return out
 
     # D227: max_sessions bounds the sessions, which begin with a HELO.  A
     # connection is read before it has a place in that table, for only its
@@ -292,7 +397,10 @@ class DriveSocketServer:
 
     def _watch(self, connection, events):
         """Wait for these events of its socket."""
-        sock = connection.socket
+        sock, tls = connection.socket, connection.tls
+        if tls is not None:
+            tls.asked = events
+            events = tls.watched = tls.wanted()
         if self.newcomers_polled and not connection.seated:
             self.polled[sock] = connection, events
             return
@@ -386,13 +494,18 @@ class DriveSocketServer:
             DriveService(self.store, self.timeout),
             now + self.timeout,
             since=now,
+            meter=self.meters.unknown,
         )
         # Design 91a: the address a system's HELO came
         # from (GET /api/v1/systems); design 91.18: and,
         # for a system with "addresses", its HELO's check.
         connection.service.peer = peer
+        connection.service.refused = self.refused
         connection.preamble_pending = (
             self.door_preamble and _loopback(peer))   # design 103
+        if self.tls is not None:
+            connection.unsorted = True
+            connection.decoder.limit = HELO_PAYLOAD
         self.connections[sock] = connection
         try:
             self._watch(connection, selectors.EVENT_READ)
@@ -463,18 +576,23 @@ class DriveSocketServer:
         return (self.closed and not self.connections and not self.retiring
                 and not self.pending_closes and not self.pending_retirements)
 
-    def _drop(self, connection):
+    def _drop(self, connection, why=metering.UNSAID):
         """End a session.  Here only what is of the socket and of memory: its
         unit is marked as retiring (a successor's HELO waits for it, in its
         worker) and the socket is closed.  What it had mounted is retired in
-        a worker of its own (D201), and _finish_retirements takes the result."""
+        a worker of its own (D201), and _finish_retirements takes the result.
+        why: for the metrics, unless it was already leaving for another."""
         if connection.retired:
             return
         if connection.future is not None:
             raise RuntimeError('Cannot retire a service while its request is running')
         self._observe(connection, 'backend_transport_closed', bytes=connection.sent)
+        connection.why = connection.why or why
+        self._count(self._ended, connection)
         connection.retired = True
         sock = connection.socket
+        if connection.tls is not None:
+            self._end_tls(connection, why)
         self.polled.pop(sock, None)
         try:
             try:
@@ -576,7 +694,10 @@ class DriveSocketServer:
             self._observe(connection, 'backend_received', bytes=len(frame.payload))
         if (frame.command == b'HELO' and connection.service.token is None
                 and (not self.accepting
-                     or self._helo_key(frame) in self.quarantined_devices)):
+                     or self._helo_key(frame) in self.quarantined_devices)
+                # Design 114: with TLS, who it is comes first here too; its
+                # worker refuses it.
+                and not (self.tls is not None and self._helo_refused(connection, frame))):
             frame.validate()
             if frame.response or connection.service.closed:
                 raise ProtocolError('Invalid quarantined handshake')
@@ -590,6 +711,7 @@ class DriveSocketServer:
                 frame, response=True, status=4, payload=b'RECOVERY REQUIRED'
             ).encode()
             connection.sent = 0
+            self._count(connection.meter.done, b'HELO', 4, 0.0, connection.beat)
             self._watch(connection, selectors.EVENT_WRITE)
             return
         if (frame.command == b'HELO' and connection.service.token is None
@@ -600,13 +722,14 @@ class DriveSocketServer:
                 # for a session to end (_seat_the_held), as it always did.
                 connection.held, connection.deadline = frame, float('inf')
                 return
-            connection.seated = True
+            connection.seated, connection.decoder.limit = True, MAX_PAYLOAD
         # Keep observing readability while the worker owns the request.  EOF
         # is transport state, not cancellation of an accepted image action.
         self._watch(connection, selectors.EVENT_READ)
         connection.deadline = float('inf')
         connection.beat, connection.counted, connection.early = Beat(), 0, 0
         connection.heard = connection.moved = time.monotonic()
+        connection.begun = time.perf_counter()
         connection.future = self.executor.submit(self._work, connection.service, frame,
                                                  connection.beat)
         connection.future.add_done_callback(self._wake)
@@ -627,10 +750,14 @@ class DriveSocketServer:
                 or connection.running == b'HELO'):
             return
         try:
-            connection.early += connection.socket.send(
+            sent = (connection.tls or connection.socket).send(
                 ANSWER_START[connection.early:connection.early + 1])
         except OSError:
             return                          # its reading side says what happened
+        if connection.tls is not None and connection.tls.unsent:
+            self._watch(connection, connection.tls.asked)
+        connection.early += sent
+        self._count(connection.meter.went, sent)
         connection.heard = now
         logging.info('ETP2 %s device=%s goes on: its answer has waited %.0f s',
                      connection.running.decode('ascii', 'replace'),
@@ -640,9 +767,10 @@ class DriveSocketServer:
         """D136 (design 114.3): True when the worker will refuse this HELO
         for what it carries: no capability word, or its identity (design
         91a/91.18: no system, an unknown one, or an address that is not of
-        the system it names).  A HELO that will be refused changes nothing,
-        so it never supersedes the live session of the unit it names; the
-        worker repeats the check and answers it."""
+        the system it names; design 114: how it came, or its certificate).
+        A HELO that will be refused changes nothing, so it never supersedes
+        the live session of the unit it names; the worker repeats the check
+        and answers it."""
         if len(frame.payload) != 4:
             return True
         systems = getattr(self.store, 'systems', None)      # a LibraryRouter's
@@ -652,7 +780,8 @@ class DriveSocketServer:
         requested = int.from_bytes(frame.payload, 'big')
         try:
             service._helo_system(frame, requested, systems,
-                                 getattr(service, 'peer', None))
+                                 getattr(service, 'peer', None),
+                                 getattr(service, 'secured', None))
         except SystemRefused:
             return True
         return False
@@ -695,9 +824,9 @@ class DriveSocketServer:
                             f'{key[0]} ' if isinstance(key, tuple) else '', frame.device)
             self._observe(old, 'backend_superseded')
             if old.future is None:
-                self._drop(old)
+                self._drop(old, metering.SUPERSEDED)
             else:
-                self._defer_transport_retirement(old)
+                self._defer_transport_retirement(old, metering.SUPERSEDED)
             connection.service.supersede_wait = self.SUPERSEDE_WAIT
 
     def _wake(self, _future=None):
@@ -709,11 +838,11 @@ class DriveSocketServer:
         except OSError:
             pass            # closing; the select timeout still applies
 
-    def _defer_transport_retirement(self, connection):
+    def _defer_transport_retirement(self, connection, why):
         """Fence a lost peer without cancelling its accepted operation."""
         if connection.peer_closed:
             return
-        connection.peer_closed = True
+        connection.peer_closed, connection.why = True, why
         self.polled.pop(connection.socket, None)
         try:
             connection.service.begin_retirement()
@@ -760,6 +889,7 @@ class DriveSocketServer:
                     connection.decoder.pipeline = True      # P22 B: CAP_PIPE granted
                 connection.output = response.encode()
                 connection.sent, connection.early = connection.early, 0     # D207
+                self._count(self._answered, connection, response.status)
                 if connection.peer_closed:
                     # The accepted operation completed exactly once, but its
                     # peer disappeared.  Retire before admitting a successor.
@@ -769,17 +899,21 @@ class DriveSocketServer:
                     self._watch(connection, selectors.EVENT_WRITE)
             except StoreUnavailable:
                 self._observe(connection, 'backend_failed', error_type='StoreUnavailable')
+                self._count(self._answered, connection, metering.NO_ANSWER)
                 self._stop_admission()
-                self._drop(connection)
+                self._drop(connection, metering.ERROR)
             except (ProtocolError, OSError) as exc:
                 self._observe(connection, 'backend_failed', error_type=type(exc).__name__)
-                self._drop(connection)
+                self._count(self._answered, connection, metering.NO_ANSWER)
+                self._drop(connection, metering.PROTOCOL if isinstance(exc, ProtocolError)
+                           else metering.ERROR)
             except Exception as exc:
                 # Keep diagnostics bounded and do not expose request data.
                 self._observe(connection, 'backend_failed', error_type=type(exc).__name__)
+                self._count(self._answered, connection, metering.NO_ANSWER)
                 if len(self.connection_errors) < 16:
                     self.connection_errors.append(type(exc).__name__)
-                self._drop(connection)
+                self._drop(connection, metering.ERROR)
 
     def _successor_too_soon(self, connection):
         """Design 145.1 (R17): a HELO accepted while the retirement of its
@@ -819,8 +953,10 @@ class DriveSocketServer:
                     if (exc is not None and not isinstance(exc, (ProtocolError, OSError))
                             and len(self.connection_errors) < 16):
                         self.connection_errors.append(type(exc).__name__)
+                    self._count(self._answered, connection, metering.NO_ANSWER if exc is not None
+                                else future.result().status)
                     connection.future = None
-                self._drop(connection)
+                self._drop(connection, metering.STOP)
             self._finish_retirements()
             running = {c.future: c.service for c in self.connections.values()}
             running.update((future, c.service) for c, future in self.retiring)
@@ -832,6 +968,273 @@ class DriveSocketServer:
                 return
             wait_futures(running, left, return_when=FIRST_COMPLETED)
 
+    def _read(self, connection, source):
+        """One read of what its client sent; source: its socket, or its TLS,
+        which reads as one.  True: there may be more."""
+        if connection.held is not None:
+            # Its end, or what nobody may send before the answer to a HELO:
+            # either way it is over.
+            source.recv(self.quantum)
+            self._drop(connection)
+            return False
+        if connection.future is not None and not self._may_queue(connection):
+            # Strict one-request ordering.  Preserve the running operation and
+            # retire after it ends; what came is read and dropped, as before
+            # S4 (left unread, the close would be a reset that loses the
+            # running request's answer).
+            more = source.recv(self.quantum)
+            self._defer_transport_retirement(
+                connection, metering.PROTOCOL if more else metering.GIVEN_UP)
+            return False
+        if connection.preamble_pending:
+            # Design 103: a door's preamble before the first frame (24 bytes,
+            # b'ETPD'): the client's address becomes this session's peer.
+            head = source.recv(PREAMBLE_SIZE, socket.MSG_PEEK)
+            if not head:
+                self._drop(connection)
+                return False
+            if head[:4] != PREAMBLE_MAGIC[:len(head[:4])]:
+                connection.preamble_pending = False
+            elif len(head) < PREAMBLE_SIZE:
+                return False
+            else:
+                raw = source.recv(PREAMBLE_SIZE)
+                connection.service.peer = decode_preamble(raw)
+                connection.preamble_pending = False
+                return True
+        # S4 (review of 23-10): straight into the frame being assembled
+        # (Decoder.receive), one copy.
+        count, frame = connection.decoder.receive(source)
+        if not count:
+            if connection.future is None:
+                self._drop(connection, metering.CLOSED)
+            else:
+                self._defer_transport_retirement(connection, metering.GIVEN_UP)
+            return False
+        self._count(connection.meter.came, count)
+        if connection.future is None and (connection.tls is None or connection.seated):
+            connection.deadline = time.monotonic() + self.frame_timeout
+        if frame is not None:
+            self._admit(connection, frame)
+        return True
+
+    def _write(self, connection, out):
+        """One write of its answer; out: its socket, or its TLS."""
+        view = memoryview(connection.output)[connection.sent:connection.sent + self.quantum]
+        sent = out.send(view)
+        if sent == 0:
+            raise ConnectionError('Zero socket send')
+        connection.sent += sent
+        self._count(connection.meter.went, sent)
+        if (connection.sent == len(connection.output)
+                and (connection.tls is None or not connection.tls.unsent)):
+            self._answer_sent(connection)
+
+    def _answer_sent(self, connection):
+        self._observe(connection, 'backend_sent', bytes=connection.sent)
+        connection.trace_identity = None
+        if connection.service.close_after_response:
+            # P22 B: a WBAS waiting behind is dropped with the session, never
+            # run.
+            self._drop(connection, metering.REFUSED)
+            return
+        connection.output, connection.sent = b'', 0
+        if connection.queued:
+            self._submit(connection, connection.queued.pop(0))  # P22 B
+            return
+        connection.deadline = float('inf') if self.keep_idle else time.monotonic() + self.timeout
+        self._watch(connection, selectors.EVENT_READ)
+
+    # -- design 114: a listener with TLS ------------------------------------------
+    #
+    # The states of a connection before its HELO: `unsorted` until its first
+    # byte says whether it is TLS; with TLS, its handshake (tls.secured None);
+    # then what any other goes through, read and written through its Stream.
+    # All of it, HELO included, inside the deadline of the first request.
+
+    # The clients that may be on their way to their HELO at once, and what
+    # each has before it leaves its place to another (NEWCOMERS and
+    # NEWCOMER_GRACE of a listener with TLS): the units of a z/OS come all
+    # together, each with a handshake of several trips, and with two servers
+    # z/OS gives a connection 5 s.
+    TLS_NEWCOMERS = 256
+    TLS_NEWCOMER_GRACE = 5.0
+    # Those need no certificate to be there: until its HELO is taken nobody
+    # knows who a client is, and all that it can do is bounded.  Its header may
+    # announce a HELO and no more (Decoder.limit).  Over TLS it is read
+    # HELO_CHUNK bytes in a pass, and it is out when it has sent HELO_ROOM
+    # behind its handshake (a HELO with a record for each of its bytes is 5 KB
+    # at most): what is no data of ETP2, as a change of keys, costs the server
+    # more than the client, and no count of ETP2 sees it.
+    HELO_ROOM, HELO_CHUNK = 8192, 4096
+    # Seconds of a pass of the selector for all of them, handshakes and HELOs
+    # over TLS: what the sessions that move data wait behind a burst.
+    HANDSHAKES = 0.005
+    TLS_READS = 4           # chunks (Stream.CHUNK) of a session in a pass
+    TLS_LINGER = 1.0        # for the client to read why its handshake failed
+
+    @classmethod
+    def _tls_newcomers(cls, max_sessions):
+        """No more than sessions; and where files are what bounds the
+        sessions, no more than those that they leave.  Where select() is, those
+        that fit in it beside the sessions, unless they would be too few for
+        those that say nothing not to be in the way of a z/OS: then they are
+        polled, and all of them may come."""
+        room, limit = min(cls.TLS_NEWCOMERS, max_sessions), platform_session_limit()
+        if limit is not None:
+            left = limit - max_sessions
+            if selectors.DefaultSelector is not selectors.SelectSelector:
+                room = min(room, cls.NEWCOMERS + 2 * left)
+            elif left >= cls.TLS_NEWCOMERS // 8:
+                room = min(room, left)
+        return max(cls.NEWCOMERS, room)
+
+    def _wait(self):
+        """Seconds for the selector.  Not the 50 ms of ever while clients that
+        it does not watch are in their handshake: each of its trips would last
+        as much."""
+        if self.tls is None:
+            return 0.05
+        if self.again:
+            return 0
+        return 0.005 if self.polled else 0.05
+
+    def _opened(self):
+        """{(system, TLS or CLEAR): its sessions}, for the other threads
+        (running)."""
+        return Counter((c.service.system,
+                        per_drive_tls.CLEAR if c.tls is None else per_drive_tls.TLS)
+                       for c in list(self.connections.values()) if c.opened)
+
+    def _sorted(self, connection):
+        """Look at its first byte, which stays for who reads it; whether the
+        event goes on."""
+        head = connection.socket.recv(1, socket.MSG_PEEK)
+        kind = per_drive_tls.sort(head[0]) if head else None
+        if kind is None:
+            self._drop(connection, metering.PROTOCOL if head else metering.CLOSED)
+            return False
+        connection.unsorted = False
+        if kind == per_drive_tls.TLS:
+            # What the layer sends of its own goes before an answer: with Nagle
+            # the answer would wait for the client's delayed ACK of it.
+            connection.socket.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            connection.tls = per_drive_tls.Stream(self.tls.context, connection.socket)
+            connection.tls.asked = connection.tls.watched = selectors.EVENT_READ
+        return True
+
+    def _tls_event(self, connection, events):
+        """An event of the socket of a connection over TLS.  Whatever came is
+        taken out of the layer before it returns: select() does not see it."""
+        tls, known = connection.tls, connection.seated
+        if not known and self.hands >= self.HANDSHAKES:
+            self.again = True           # its bytes stay in the socket: the next pass
+            return
+        began = time.perf_counter()
+        try:
+            more = False
+            if tls.secured is None or tls.failed:
+                if not self._handshake(connection, events):
+                    return
+            elif events & selectors.EVENT_READ:
+                more = tls.fill(self.room if known else self.room[:self.HELO_CHUNK]) and known
+                if not known and tls.came > self.HELO_ROOM:
+                    raise ProtocolError('More than a HELO')
+            if connection.output:
+                self._tls_write(connection)
+                more = False
+            reads = 1
+            while (self._tls_read(connection) and more and reads < self.TLS_READS
+                    and time.perf_counter() - began < self.HANDSHAKES):
+                more = tls.fill(self.room)
+                reads += 1
+            if not (connection.retired or connection.peer_closed):
+                # A byte of D207, or what the layer wrote of its own while it
+                # read: the client may wait for it, and nothing else sends it.
+                tls.flush()
+        finally:
+            if not known:
+                self.hands += time.perf_counter() - began
+            if not (connection.retired or connection.peer_closed):
+                wanted = tls.wanted()
+                if wanted != tls.watched:
+                    self._watch(connection, tls.asked)
+
+    def _tls_read(self, connection):
+        """Read all that the layer holds; whether the session goes on."""
+        try:
+            while not connection.output and self._read(connection, connection.tls):
+                pass
+        except BlockingIOError:
+            pass
+        return not (connection.retired or connection.peer_closed or connection.output)
+
+    def _tls_write(self, connection):
+        try:
+            if connection.sent < len(connection.output):
+                self._write(connection, connection.tls)
+            elif connection.tls.flush():
+                self._answer_sent(connection)
+        except BlockingIOError:
+            pass
+
+    def _handshake(self, connection, events):
+        """One step of its handshake; True when this one ended it well."""
+        tls = connection.tls
+        if tls.failed:
+            tls.flush()
+            if events & selectors.EVENT_READ and not connection.socket.recv(self.quantum):
+                self._drop(connection, metering.CLOSED)
+            return False
+        if tls.unsent:
+            tls.flush()
+        if events & selectors.EVENT_READ:
+            tls.fill(self.room[:self.HELO_CHUNK])
+        try:
+            done = tls.handshake()
+        except OSError as exc:          # an ssl.SSLError is one
+            self._handshake_failed(connection, *per_drive_tls.failure(exc))
+            return False
+        if not done:
+            return False
+        if self.tls.expired(tls.secured):
+            self._handshake_failed(connection, 'client_expired', 'a resumed session')
+            return False
+        connection.service.secured = tls.secured
+        self._count(self.tls.done)
+        return True
+
+    def _handshake_failed(self, connection, why, detail=''):
+        """The client has TLS_LINGER seconds to read the alert that says why: a
+        close with something unread would be a reset, which loses it."""
+        tls = connection.tls
+        tls.failed = True
+        self._count(self.tls.failed, connection.service.peer, why, detail)
+        if why == 'closed':
+            self._drop(connection, metering.CLOSED)
+            return
+        if tls.flush():
+            connection.socket.shutdown(socket.SHUT_WR)
+        connection.deadline = min(connection.deadline, time.monotonic() + self.TLS_LINGER)
+
+    def _end_tls(self, connection, why):
+        """What is left of its TLS when it is dropped."""
+        tls = connection.tls
+        if tls.secured is None and not tls.failed and why != metering.STOP:
+            self._count(self.tls.failed, connection.service.peer,
+                        'closed' if why in (metering.CLOSED, metering.LOST) else 'timeout')
+        tls.goodbye()
+
+    def _tls_on_a_clear_port(self, connection):
+        """A z/OS whose policy is on, against a server with no TLS: a header
+        that is none, and the only sign of why."""
+        peer = connection.service.peer
+        left = self.clear_lines.ask(('TLS', per_drive_tls.host_of(peer)))
+        if left is not None:
+            logging.warning('ETP2 TLS HELLO ON A SERVER WITHOUT ETP2 TLS peer=%s%s',
+                            '-' if peer is None else f'{peer[0]}:{peer[1]}',
+                            f' ({left} MORE SINCE THE LAST LINE)' if left else '')
+
     def run(self, stop):
         """Run in one owner thread; stop is a threading.Event supplied by harness."""
         try:
@@ -839,11 +1242,19 @@ class DriveSocketServer:
                 self._complete_workers()
                 self._seat_the_held()
                 self._pace_listener()
-                selected = self.selector.select(0.05)
+                self.refused.tick()
+                selected = self.selector.select(self._wait())
                 selected += [(selectors.SelectorKey(sock, -1, events, connection), events)
                              for sock, (connection, events) in self.polled.items()]
                 # Retire closed sessions before accepting queued successors.
                 selected.sort(key=lambda item: item[0].fileobj is self.listener)
+                if self.tls is not None:
+                    # Then the clients that come, behind the sessions and the
+                    # oldest first: the order of select() may be always the
+                    # same, and the time of a pass not enough for all.
+                    self.hands, self.again = 0.0, False
+                    selected.sort(key=lambda item: 0.0 if item[0].data is None
+                                  or item[0].data.seated else item[0].data.since)
                 for key, events in selected:
                     if key.fileobj is self._wake_r:
                         try:
@@ -890,97 +1301,42 @@ class DriveSocketServer:
                         continue
                     connection = key.data
                     try:
-                        if events & selectors.EVENT_READ:
-                            if connection.held is not None:
-                                # Its end, or what nobody may send before the
-                                # answer to a HELO: either way it is over.
-                                connection.socket.recv(self.quantum)
-                                self._drop(connection)
-                                continue
-                            if connection.future is not None and not self._may_queue(connection):
-                                # Strict one-request ordering.  Preserve the
-                                # running operation and retire after it ends;
-                                # what came is read and dropped, as before S4
-                                # (left unread, the close would be a reset
-                                # that loses the running request's answer).
-                                connection.socket.recv(self.quantum)
-                                self._defer_transport_retirement(connection)
-                                continue
-                            if connection.preamble_pending:
-                                # Design 103: a door's preamble before the
-                                # first frame (24 bytes, b'ETPD'): the client's
-                                # address becomes this session's peer.
-                                head = connection.socket.recv(PREAMBLE_SIZE, socket.MSG_PEEK)
-                                if not head:
-                                    self._drop(connection)
-                                    continue
-                                if head[:4] != PREAMBLE_MAGIC[:len(head[:4])]:
-                                    connection.preamble_pending = False
-                                elif len(head) < PREAMBLE_SIZE:
-                                    continue
-                                else:
-                                    raw = connection.socket.recv(PREAMBLE_SIZE)
-                                    connection.service.peer = decode_preamble(raw)
-                                    connection.preamble_pending = False
-                                    continue
-                            # S4 (review of 23-10): straight into the frame
-                            # being assembled (Decoder.receive), one copy.
-                            count, frame = connection.decoder.receive(connection.socket)
-                            if not count:
-                                if connection.future is None:
-                                    self._drop(connection)
-                                else:
-                                    self._defer_transport_retirement(connection)
-                                continue
-                            if connection.future is None:
-                                connection.deadline = time.monotonic() + self.frame_timeout
-                            if frame is not None:
-                                self._admit(connection, frame)
+                        if connection.unsorted and not self._sorted(connection):
+                            pass
+                        elif connection.tls is not None:
+                            self._tls_event(connection, events)
+                        elif events & selectors.EVENT_READ:
+                            self._read(connection, connection.socket)
                         elif events & selectors.EVENT_WRITE:
-                            view = memoryview(connection.output)[connection.sent:connection.sent + self.quantum]
-                            sent = connection.socket.send(view)
-                            if sent == 0:
-                                raise ConnectionError('Zero socket send')
-                            connection.sent += sent
-                            if connection.sent == len(connection.output):
-                                self._observe(connection, 'backend_sent', bytes=connection.sent)
-                                connection.trace_identity = None
-                                if connection.service.close_after_response:
-                                    # P22 B: a WBAS waiting behind is dropped
-                                    # with the session, never run.
-                                    self._drop(connection)
-                                else:
-                                    connection.output, connection.sent = b'', 0
-                                    if connection.queued:
-                                        self._submit(connection, connection.queued.pop(0))  # P22 B
-                                        continue
-                                    connection.deadline = (float('inf') if self.keep_idle
-                                                           else time.monotonic() + self.timeout)
-                                    self._watch(connection, selectors.EVENT_READ)
+                            self._write(connection, connection.socket)
                     except BlockingIOError:
                         pass
-                    except (ProtocolError, OSError):
+                    except (ProtocolError, OSError) as exc:
+                        why = metering.PROTOCOL if isinstance(exc, ProtocolError) else metering.LOST
+                        if (why == metering.PROTOCOL and not connection.opened
+                                and connection.decoder.buffer[:1] == b'\x16'):
+                            self._count(self._tls_on_a_clear_port, connection)
                         if connection.future is None:
-                            self._drop(connection)
+                            self._drop(connection, why)
                         else:
                             # An abortive close raises ConnectionResetError
                             # instead of returning EOF.  It has the same
                             # ownership semantics while an image call runs.
-                            self._defer_transport_retirement(connection)
+                            self._defer_transport_retirement(connection, why)
                     except Exception as exc:
                         # Unexpected adapter errors fence only this connection.
                         # Keep bounded diagnostic types, never payload contents.
                         if len(self.connection_errors) < 16:
                             self.connection_errors.append(type(exc).__name__)
                         if connection.future is None:
-                            self._drop(connection)
+                            self._drop(connection, metering.ERROR)
                         else:
                             connection.service.retirement_error = type(exc).__name__
-                            self._defer_transport_retirement(connection)
+                            self._defer_transport_retirement(connection, metering.ERROR)
                 now = time.monotonic()
                 for connection in list(self.connections.values()):
                     if now >= connection.deadline:
-                        self._drop(connection)
+                        self._drop(connection, metering.TIMEOUT)
                     elif connection.future is not None:
                         self._say_it_goes_on(connection, now)
         except BaseException as exc:
@@ -993,6 +1349,7 @@ class DriveSocketServer:
             self._close_socket(self.listener)
             self.selector.close()
             self.executor.shutdown(wait=not self.stuck, cancel_futures=False)
+            self.refused.flush()
             if self.stuck:
                 # `closed` stays False: a writer is alive (still_running).
                 logging.error('ETAPE SERVER STOPS WITH %d SESSIONS THAT DID NOT END IN %.0f S '

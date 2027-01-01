@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import struct
 import threading
+import time
 
 import aws_format
 import per_drive_fence as fence
@@ -242,8 +243,10 @@ def image_evidence(directory, volume, name, abort=None):
         cached = _EVIDENCE_CACHE.get(key)
     if cached is not None and cached[0] == before and keepable(before):
         return dict(cached[1])
+    began = time.perf_counter()
     evidence = (_compute_evidence(path, name) if abort is None
                 else _compute_evidence(path, name, abort))
+    progress.image_read(evidence['size'], time.perf_counter() - began)
     if _file_identity(path) == before and keepable(before):
         with _EVIDENCE_LOCK:
             if len(_EVIDENCE_CACHE) >= _EVIDENCE_MAX:
@@ -271,7 +274,7 @@ def unless(abort, name):
     return each
 
 
-def _compute_evidence(path, name, abort=None):
+def _compute_evidence(path, name, abort=None, pace=None):
     """SHA-256, size and record count of the valid AWS records of an image.
 
     14-10: a header packs back to its own six bytes, so the evidence is the
@@ -292,8 +295,13 @@ def _compute_evidence(path, name, abort=None):
     raises EvidenceAborted.  On Windows an open image cannot be replaced
     (os.replace: WinError 5, FILE_SHARE_DELETE does not help), so a mount
     that publishes would fail after replace_file's ~1 s of retries; between
-    chunks (4 MB) the reader lets go of the image within that time."""
+    chunks (4 MB) the reader lets go of the image within that time.
+
+    D265: `pace` (per_drive_scrub.Pace) is told the bytes of each chunk and
+    waits; its `chunk` is how many to read at a time, never more than 4 MB."""
     digest = hashlib.sha256()
+    chunk = _EVIDENCE_CHUNK if pace is None else min(pace.chunk, _EVIDENCE_CHUNK)
+    give_up = unless(abort, name)
     count = size = previous = 0
     previous_flags = None
     # buffer[:start] verified (not yet hashed), buffer[start:end] unparsed.
@@ -303,7 +311,7 @@ def _compute_evidence(path, name, abort=None):
     view = memoryview(buffer)
     start = end = 0
     eof = False
-    with reading.open_read(path, buffering=0, each=unless(abort, name)) as stream:
+    with reading.open_read(path, buffering=0, each=give_up) as stream:
 
         def have(need):
             """At least `need` bytes after `start`, unless the file ends."""
@@ -316,12 +324,14 @@ def _compute_evidence(path, name, abort=None):
                     # can overlap.
                     buffer[:tail] = bytes(view[start:end])
                     start, end = 0, tail
-                if abort is not None and abort():
-                    raise EvidenceAborted(name)
-                got = stream.readinto(view[end:end + max(_EVIDENCE_CHUNK, need - end)])
+                if give_up is not None:
+                    give_up()
+                got = stream.readinto(view[end:end + max(chunk, need - end)])
                 progress.tick()
                 if got:
                     end += got
+                    if pace is not None:
+                        pace(got, give_up)
                 else:
                     eof = True
             return end - start >= need
@@ -610,23 +620,32 @@ class Ledger:
                                  ('RECOVERY', self.latest['owner'])))
 
     @classmethod
-    def scan(cls, directory, volume):
+    def scan(cls, directory, volume, path=None):
         """D131 (#405): the ledger read for the operator, never refused for
         its damage: a Ledger whose records are the ones that verify before
         the damage (damage None when there is none), plus file_sha256, the
         SHA-256 of the file's bytes (what names a rejected ledger).  An
-        absent file: no records and file_sha256 None.  OSError propagates."""
+        absent file: no records and file_sha256 None.  OSError propagates.
+        path: another file with a ledger of the volume (one in quarantine)."""
+        validate_volume(volume)
+        path = ledger_path(directory, volume) if path is None else Path(path)
+        if path.is_symlink():
+            raise RecoveryRequired('RECOVERY REQUIRED: symlink ledger')
+        return cls.of(directory, volume, reading.read_bytes(path) if present(path) else None,
+                      path)
+
+    @classmethod
+    def of(cls, directory, volume, data, path=None):
+        """scan() of a ledger whose bytes were read already, or are in a copy
+        (design 186); None: there is no file."""
         ledger = cls.__new__(cls)
         validate_volume(volume)
         ledger.directory, ledger.volume = Path(directory), volume
-        ledger.path = ledger_path(ledger.directory, volume)
+        ledger.path = Path(path) if path is not None else ledger_path(ledger.directory, volume)
         ledger.latest, ledger.digest, ledger.failed, ledger.swept = None, '0' * 64, False, False
         ledger.torn, ledger.records, ledger.damage = None, [], None
         ledger.file_sha256 = None
-        if ledger.path.is_symlink():
-            raise RecoveryRequired('RECOVERY REQUIRED: symlink ledger')
-        if present(ledger.path):
-            data = reading.read_bytes(ledger.path)
+        if data is not None:
             ledger.file_sha256 = hashlib.sha256(data).hexdigest()
             ledger._parse(data)
         return ledger
@@ -748,7 +767,7 @@ REQUIRED.  Returns True when it re-rooted the ledger on VOLSER.aws."""
         """Only at initial mount in a newly locked process, before admitting I/O.
         abort: as image_evidence's."""
         if self.latest is None:
-            image = image_evidence(self.directory, self.volume, self.volume + '.aws')
+            image = image_evidence(self.directory, self.volume, self.volume + '.aws', abort=abort)
             self.append('CLEAN', image)
         elif self.latest['state'] in ('DIRTY', 'RECOVERY'):
             raise RecoveryRequired('RECOVERY REQUIRED: ' + self.latest['state'])

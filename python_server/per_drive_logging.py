@@ -28,6 +28,7 @@ secret (no token, password nor key): nothing here adds one.
 from dataclasses import dataclass, fields
 import logging
 import logging.handlers
+import os
 from pathlib import Path
 import sys
 import time
@@ -151,6 +152,22 @@ def file_handler(chosen):
             backupCount=chosen.backups if chosen.backups is not None else DEFAULT_BACKUPS,
             encoding='utf-8')
     return logging.FileHandler(path, mode='a', encoding='utf-8')
+
+
+def unopened(path):
+    """Design 187: why a start could not open this log file, or None.  One
+    that is not there is not made: its folder is looked at."""
+    try:
+        if not path.parent.is_dir():
+            return f'{path.parent} is not a folder'
+        if path.exists():
+            with open(path, 'ab'):
+                pass
+        elif not os.access(path.parent, os.W_OK):
+            return f'{path.parent} cannot be written'
+    except OSError as exc:
+        return exc.strerror or str(exc)
+    return None
 
 
 def configure(chosen, logger=None):

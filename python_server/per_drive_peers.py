@@ -64,11 +64,13 @@ class Peers:
     def __init__(self, directory):
         self.path = Path(directory) / PEERS_FILE
         self._lock = threading.Lock()
+        self._unread = False
         self._peers = self._read()
 
     def _read(self):
         """A missing file is no peer; a damaged one too (no trust is safer
-        than a wrong one), and it says so."""
+        than a wrong one), and it says so.  So is one whose folder fails, but
+        only until it is read (_known): it is not written over."""
         try:
             data = json.loads(reading.read_text(self.path))
             peers = [{'name': p['name'], 'url': origin(p['url'])} for p in data['peers']
@@ -76,9 +78,21 @@ class Peers:
             return peers[:MAX_PEERS]
         except FileNotFoundError:
             return []
-        except (OSError, ValueError, KeyError, TypeError, PeerError):
+        except OSError as exc:
+            self._unread = True
+            logging.error('ETAPE peers file %s not read (%s): no peer is trusted', self.path, exc)
+            return []
+        except (ValueError, KeyError, TypeError, PeerError):
             logging.error('ETAPE peers file %s not read: no peer is trusted', self.path)
             return []
+
+    def _known(self):
+        """Before a change, under the lock: what the file has."""
+        if self._unread:
+            self._unread = False
+            self._peers = self._read()
+            if self._unread:
+                raise PeerError(503, 'The file of the registered servers cannot be read now')
 
     def _save(self, peers):
         fence.make_dir(self.path.parent, parents=True, exist_ok=True)
@@ -100,6 +114,7 @@ class Peers:
             raise PeerError(400, 'A peer name is 1 to 32 of a-z, 0-9, . _ - (a letter or digit first)')
         address = origin(url)
         with self._lock:
+            self._known()
             if any(p['name'] == name for p in self._peers):
                 raise PeerError(409, f'Peer {name} exists')
             if any(p['url'] == address for p in self._peers):
@@ -113,6 +128,7 @@ class Peers:
 
     def remove(self, name):
         with self._lock:
+            self._known()
             peers = [p for p in self._peers if p['name'] != name]
             if len(peers) == len(self._peers):
                 raise PeerError(404, f'No peer {name}')

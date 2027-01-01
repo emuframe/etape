@@ -17,6 +17,9 @@ ones:
 | React, React DOM | MIT License |
 | Other runtime dependencies (see the SBOM) | MIT, Apache License 2.0, 0BSD |
 
+`copy-to-clipboard` comes from its author with the code of another package,
+`toggle-selection`, already inside it: neither of those two files lists that one apart.
+
 ## Tape server (`python_server`)
 
 The tape server uses only the Python standard library (Python Software

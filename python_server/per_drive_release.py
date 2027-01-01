@@ -59,6 +59,7 @@ gets it.
 import hashlib
 from pathlib import Path
 
+import aws_format
 import aws_index
 import per_drive_cloudstate as cloudstate
 import per_drive_fence as fence
@@ -67,7 +68,7 @@ import per_drive_tapefiles as tapefiles
 import per_drive_writepoint as writepoint
 from per_drive_durability import (Ledger, RecoveryRequired, _compute_evidence, absent, canonical,
                                   committed_prefix, forget_evidence, record_evidence,
-                                  replace_file, sync_directory, validate_volume)
+                                  replace_file, sync_directory)
 from per_drive_layout import ledger_path, state_path
 from per_drive_publication import publish_committed
 from per_drive_replacement import (QUARANTINE, RMM_ERRORS, RMM_JOURNAL, _lines, append, ordered,
@@ -173,7 +174,7 @@ def _state(ledger):
             'torn': ledger.torn is not None}
 
 
-def state_of(directory, volume):
+def state_of(directory, volume, ledger=None):
     """What a release or a replacement names: {'state': CLEAN, MOUNTED,
     DIRTY, RECOVERY, REJECTED or NONE (no ledger), 'digest': the ledger's
     digest (REJECTED: the SHA-256 of its file; NONE: None), 'before': the
@@ -181,15 +182,16 @@ def state_of(directory, volume):
     'uncommitted': writes after the last commit were cut (REJECTED: or its
     damaged last line may have said so), 'damage': where a REJECTED one
     stops verifying ({line, reason, last}), 'torn': a torn last append is
-    dropped}.  OSError propagates (it could not be read)."""
-    return _state(Ledger.scan(directory, volume))
+    dropped}.  OSError propagates (it could not be read).  ledger: its
+    Ledger.scan(), of who has it."""
+    return _state(ledger or Ledger.scan(directory, volume))
 
 
-def retained_digest(directory, volume):
+def retained_digest(directory, volume, ledger=None):
     """The digest that names a retained state (DIRTY, RECOVERY, REJECTED),
     else None; never raises (unreadable: None)."""
     try:
-        state = state_of(directory, volume)
+        state = state_of(directory, volume, ledger)
     except (OSError, RecoveryRequired, ValueError):
         return None
     return state['digest'] if state['state'] in RETAINED_STATES else None
@@ -519,25 +521,19 @@ def without_image(directory, volume, state, committed, replaced):
         if state == 'CLEAN' else rebuilt)
 
 
-def release(directory, volume, digest, discard_uncommitted=False, operator=None, now=None,
-            overwritten_returns=None, listed=None):
-    """Release one retained volume (the module's doc; listed, the fields of
-    RMM's last listing).  Returns the journal record; ReleaseRefused (nothing
-    changed) when the state is not the one named, its replacement is ordered,
-    the ledger is damaged before its last line, writes would be lost without
-    discard_uncommitted, the image is not its last commit, or
-    overwritten_returns is not the first of the files that would come back
-    though the cut write was going over them (None when there are none)."""
-    directory = Path(directory)
-    validate_volume(volume)
-    ledger = Ledger.scan(directory, volume)
+def to_release(directory, volume, digest, lines=_lines, ledger=None):
+    """What a release needs of the volume before its image is read: (its
+    ledger, that state, the file of its last commit, the evidence it must
+    have, what ends a volume whose image has another); ReleaseRefused.
+    lines: as in ordered(); ledger: as in state_of()."""
+    ledger = ledger or Ledger.scan(directory, volume)
     found = _state(ledger)
     if found['state'] == 'NONE':
         raise ReleaseRefused(409, f'{volume} has no ledger: never mounted, nothing to release')
     if found['digest'] != digest:
         raise ReleaseRefused(409, f'{volume} is not in that state now ({found["state"]}): read '
                                   'it again')
-    order = ordered(directory, volume, digest)
+    order = ordered(directory, volume, digest, lines)
     if order is not None:
         raise ReleaseRefused(409, f'{volume}: {still_ordered(order)}')
     if found['state'] == 'DIRTY':
@@ -554,16 +550,9 @@ def release(directory, volume, digest, discard_uncommitted=False, operator=None,
                                   + instead)
     if ledger.latest is None:
         raise ReleaseRefused(409, f'{volume}: no record of its ledger verifies: {instead}')
-    cut = cut_write(ledger)
-    if cut is not None and not discard_uncommitted:
-        what = ('writes after its last commit were cut' if 'state' in cut else
-                'the damaged last line of its ledger may be of writes cut after its last commit')
-        raise ReleaseRefused(409, f'{volume}: {what}; the release keeps the last commit and drops '
-                                  'them: once the job that wrote has ended, ask again with '
-                                  'discard_uncommitted')
     committed = dict(ledger.latest['image'])
-    stable = directory / f'{volume}.aws'
-    candidate = directory / committed['name']
+    stable = Path(directory) / f'{volume}.aws'
+    candidate = Path(directory) / committed['name']
     if committed['name'] != stable.name and reading.plain(candidate):
         path, expected = candidate, committed
     else:
@@ -575,6 +564,37 @@ def release(directory, volume, digest, discard_uncommitted=False, operator=None,
         raise ReleaseRefused(409, cloudstate.recall_text(volume))
     if not reading.plain(path):
         raise ReleaseRefused(409, f'{volume}: its image {path.name} is missing: {otherwise}')
+    return ledger, found, path, expected, otherwise
+
+
+def releasable(directory, volume, digest, lines=_lines, ledger=None):
+    """Whether a release is worth asking for: what to_release() lets through,
+    with an image as long as its last commit (the byte that a blank one has
+    after it is not counted).  The rest, only its reading tells."""
+    _, _, path, expected, _ = to_release(directory, volume, digest, lines, ledger)
+    more = path.stat().st_size - expected['size']
+    return 0 <= more <= len(aws_format.AWS_SCRATCH_TRAILER)
+
+
+def release(directory, volume, digest, discard_uncommitted=False, operator=None, now=None,
+            overwritten_returns=None, listed=None):
+    """Release one retained volume (the module's doc; listed, the fields of
+    RMM's last listing).  Returns the journal record; ReleaseRefused (nothing
+    changed) when the state is not the one named, its replacement is ordered,
+    the ledger is damaged before its last line, writes would be lost without
+    discard_uncommitted, the image is not its last commit, or
+    overwritten_returns is not the first of the files that would come back
+    though the cut write was going over them (None when there are none)."""
+    directory = Path(directory)
+    ledger, found, path, expected, otherwise = to_release(directory, volume, digest)
+    cut = cut_write(ledger)
+    if cut is not None and not discard_uncommitted:
+        what = ('writes after its last commit were cut' if 'state' in cut else
+                'the damaged last line of its ledger may be of writes cut after its last commit')
+        raise ReleaseRefused(409, f'{volume}: {what}; the release keeps the last commit and drops '
+                                  'them: once the job that wrote has ended, ask again with '
+                                  'discard_uncommitted')
+    stable = directory / f'{volume}.aws'
     # The whole image read now: never the evidence kept for its identity.
     forget_evidence(directory, {path.name})
     try:

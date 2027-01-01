@@ -1,6 +1,6 @@
 # Emuframe Tape Server (ETAPE): limites conocidos de la beta
 
-Lo que ETAPE 0.1.6 no hace todavia, lo que no esta medido y lo que hay que
+Lo que ETAPE 0.1.9 no hace todavia, lo que no esta medido y lo que hay que
 saber antes de ponerlo delante de trabajo real.  Cada punto dice que pasa,
 que hacer y donde esta el detalle.  ETAPE no es un producto de IBM: IBM no
 lo soporta ni lo respalda (`ETAPE_ZOS_INTERFACES.md`, 4).
@@ -48,6 +48,14 @@ English: `ETAPE_BETA_LIMITS.en.md`.
   Linux y en un contenedor, con dos almacenes de pruebas en la misma maquina y con el
   de un proveedor, con cintas de 200 MB.  Con otro proveedor, empezar por
   `etape_cloud.py probe` y por copias, sin `evict` (guia, 4.3.3).  Las clases de archivo no se admiten.
+- **Las metricas y las alertas** estan probadas con receptores propios.  No con un
+  Prometheus, un Grafana, un chat ni un recolector de logs de verdad.  Antes de
+  confiar en ellas, comprobar los ejemplos con sus herramientas y enviar una prueba a
+  cada destino (`ETAPE_ADMIN_GUIDE.md`, 8.2 y 8.3).
+- **El servidor MCP** (`tools/etape_mcp.py`), para un asistente de IA, esta probado con
+  los mensajes del protocolo y en nuestro laboratorio.  No se promete ningun cliente en
+  particular: probar el que se vaya a usar, primero solo con lecturas
+  (`ETAPE_ADMIN_GUIDE.md`, 7.8).
 - **Contenedor:** la imagen se construye desde el repositorio
   (`docker/Dockerfile`, `INSTALL.md` 5.2); no hay imagen publicada ni
   despliegue para orquestadores.
@@ -59,16 +67,25 @@ English: `ETAPE_BETA_LIMITS.en.md`.
 
 ## 2. Seguridad
 
-- **ETP2 sin cifrado ni autenticacion propios.**  La conexion entre
-  ETAPESRV y el servidor lleva los datos de las cintas en claro; la
-  protege la red: un segmento solo para z/OS y el servidor, el cortafuegos
-  y la lista de direcciones de cada sistema (`ETAPE_ADMIN_GUIDE.md`,
-  4.5.1).  TLS con AT-TLS de z/OS esta previsto para despues de la beta
-  (4.5.2).
+- **ETP2 en claro mientras no se encienda TLS.**  La conexion entre
+  ETAPESRV y el servidor lleva los datos de las cintas; por defecto, sin
+  cifrado ni autenticacion, y la protege la red: un segmento solo para z/OS
+  y el servidor, el cortafuegos y la lista de direcciones de cada sistema
+  (`ETAPE_ADMIN_GUIDE.md`, 4.5.1).  TLS con AT-TLS de z/OS se enciende
+  sistema a sistema (4.5.2); todavia no con alta disponibilidad.  Se ha probado con programas en el lugar de
+  z/OS, aun no con el AT-TLS de un z/OS.
 - **ETAPE no cifra las copias de la nube.**  Viajan por HTTPS, y en el bucket
   estan las imagenes de las cintas tal cual: activar el cifrado del propio
   almacen y limitar quien puede leer el bucket (`ETAPE_ADMIN_GUIDE.md`,
   4.3.3).
+- **Una alerta que se envia sale de la maquina.**  Lleva el nombre del servidor,
+  de la libreria y del sistema z/OS, y VOLSER y numeros de unidad; nunca un trabajo,
+  un usuario ni un fichero.  El syslog por UDP o TCP va en claro.  Un webhook tiene un
+  token o una firma, no un certificado de cliente (`ETAPE_ADMIN_GUIDE.md`, 8.3).
+- **Lo que lee un asistente de IA sale de la instalacion.**  Por el servidor MCP, los
+  nombres de trabajos, usuarios y data sets van al proveedor de su modelo.  Una persona
+  confirma cada cambio, pero eso no protege de un cliente que contesta solo, ni de un
+  asistente que puede leer el fichero de la clave (`ETAPE_ADMIN_GUIDE.md`, 7.8.4).
 - **RACF sin documentar.**  Las autorizaciones que necesita el usuario de
   la STC (DFSMSrmm por EDGXCI, el VARY de sus unidades, la orden que la
   salida de RMM da por MGCRE) no se han medido con un usuario restringido
@@ -181,9 +198,30 @@ English: `ETAPE_BETA_LIMITS.en.md`.
 - **Nunca un VARY ONLINE a mano** de una unidad de ETAPE con la STC
   activa: queda preparada sin cinta y su montaje falla.  Las unidades las
   pone en linea el ACTIVATE (`ETAPE_ADMIN_GUIDE.md`, 9.6).
+- **Si la carpeta de red de una libreria falta al arrancar el servidor**, las demas se
+  sirven y los montajes de sus cintas esperan.  Pero no se sirve ninguna si falta la de
+  la primera libreria (ponerla en un disco local) ni, con alta disponibilidad, si falta
+  cualquiera.  Un trabajo que pide una cinta scratch de la que falta no espera: acaba con
+  error.  Una carpeta que se monta en la maquina despues de arrancar el servidor no se ve
+  dentro de un contenedor, y con systemd no esta probado todavia: si no la ve, reiniciar
+  el servidor (`ETAPE_ADMIN_GUIDE.md`, 4.3.2).
+- **Un servidor muerto no avisa.**  Sus alertas se acaban con el: alguien tiene que
+  mirar desde fuera, o echar de menos su latido, que se pide con `heartbeat_minutes`
+  (`ETAPE_ADMIN_GUIDE.md`, 8.3).
+- **Con alta disponibilidad, los certificados del nodo que espera no estan en las
+  alertas**, que son del que sirve: los dice su log y su `GET /api/v1/ha`
+  (`ETAPE_ADMIN_GUIDE.md`, 4.4).
+- **Un z/OS con el reloj atrasado solo se ve cuando se conecta.**  Lo que manda despues
+  puede llegar tarde, y no se distingue de un reloj atrasado (`ETAPE_ADMIN_GUIDE.md`,
+  8.3).
+- **Las alertas van a un webhook o a un syslog**, sin proxy de salida.  No hay correo
+  ni SNMP: los puede hacer un programa que reciba el webhook.  Por UDP y TCP nadie sabe
+  si llegaron.
 - **Alta disponibilidad del servidor:** la toma del relevo con dos nodos
   necesita un `fence_command` que escribe la instalacion para su entorno
-  (`ETAPE_ADMIN_GUIDE.md`, 4.4).
+  (`ETAPE_ADMIN_GUIDE.md`, 4.4).  Las librerias de un almacen con `ha` no van nunca en un
+  servidor sin el, que no siempre ve al nodo que las sirve: los dos escribirian las
+  mismas cintas (4.3.2).
 - **Tamanos:** bloques de hasta 65.535 bytes en 3480 y 3490E y 262.144 en
   3590; un cartucho de hasta 4 TB (`ETAPE_ADMIN_GUIDE.md`, 4.2 y 6.6).
 - **Programas de canal largos:** hasta 256 CCW en una cadena de datos,

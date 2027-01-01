@@ -18,13 +18,18 @@ out, and why):
                      credential, key) is "<redacted>" unless its value is a
                      path to a file (a TLS key's path stays: never its
                      contents), and so is a user in a URL (user:password@);
-                     a fence_command keeps only its program.
+                     the web address of an alert keeps only its machine and
+                     port; a fence_command keeps only its program.
   api/*.json         GET /api/v1/health and /api/v1/ready (no token) and,
-                     with a token, /status, /libraries, /devices, /retained
-                     and /cloud; or why not (the server down: the rest of
-                     the bundle is made all the same).
+                     with a token, /status, /libraries, /devices, /retained,
+                     /cloud, /alerts and /ha; or why not (the server down: the
+                     rest of the bundle is made all the same).
+  api/metrics.txt    with a token, GET /api/v1/metrics: every number the
+                     server has at that moment.
   disk.json          per library: the free space of its folder, and the
-                     count and bytes of its tape images (no names).
+                     count and bytes of its tape images (no names); nothing
+                     is read in a folder that does not answer, and that is
+                     said.
   logs/*.tail.txt    the last --lines lines (2000) of each server log file
                      with its rotated FILE.1, FILE.2... when it is short:
                      every --log, and the live log, found as the server
@@ -77,6 +82,7 @@ import re
 import shlex
 import shutil
 import sys
+import threading
 import time
 from urllib.parse import urlsplit
 import zipfile
@@ -91,8 +97,10 @@ REDACTED = '<redacted>'
 DEFAULT_LINES = 2000
 DEFAULT_JOURNAL_LINES = 500
 MAX_LISTED = 100000
+FOLDER_WAIT = 10.0              # seconds for the folder of a library to answer
 API_OPEN = ('health', 'ready')
-API_TOKEN = ('status', 'libraries', 'devices', 'retained', 'cloud')
+API_TOKEN = ('status', 'libraries', 'devices', 'retained', 'cloud', 'alerts', 'ha')
+API_TEXT = 'metrics'
 # The systemd layout of tools/etape_setup.py and deploy/systemd: the unit
 # gives the server --log-file in LogsDirectory=etape.
 SYSTEMD_UNIT = Path('/etc/systemd/system/etape-server.service')
@@ -106,6 +114,8 @@ KEY_FILE = re.compile(r'\.(?:pem|key|crt|cer|der|p12|pfx)$', re.I)
 # cloud's endpoint and proxy, with "://" or without, but they are still in
 # the file it refused.
 ADDRESSES = ('endpoint', 'proxy')
+# The address of a chat or of a page has its secret in the path.
+WEB_ADDRESS = re.compile(r'^(\w+://)(?:[^/?#]*@)?([^/?#@]*)(.*)$', re.S)
 URL_USER = re.compile(r'(://)[^\s"\'<>]*@')
 # Scrubbed from every log and journal line.
 SCRUB = (
@@ -139,7 +149,9 @@ def forbidden(path):
 def redact(value, key=''):
     """The configuration (or an API answer) with its secrets redacted."""
     if isinstance(value, dict):
-        return {k: redact(v, str(k)) for k, v in value.items()}
+        # The key of an alert is its name and what it is of: no secret.
+        return {k: v if k == 'key' and 'alert' in value else redact(v, str(k))
+                for k, v in value.items()}
     if isinstance(value, list):
         if key == 'fence_command':
             return value[:1] + [REDACTED] * (len(value) - 1)
@@ -151,6 +163,10 @@ def redact(value, key=''):
         return REDACTED
     if not isinstance(value, str):
         return value
+    if key == 'url':
+        found = WEB_ADDRESS.match(value)
+        return REDACTED if found is None else (
+            found[1] + found[2] + (f'/{REDACTED}' if found[3] not in ('', '/') else found[3]))
     if key in ADDRESSES and '@' in value:
         return REDACTED + value[value.rindex('@'):]
     return URL_USER.sub(r'\1' + REDACTED + '@', value)
@@ -239,7 +255,7 @@ def journal_files(folder, pattern):
     return [entry for _, _, entry in sorted(found, reverse=True)]
 
 
-ADMIN_NAME = re.compile(r'etape-admin-(\d{6})()\.jsonl')
+ADMIN_NAME = re.compile(r'etape-admin-(\d{6})(?:\.(\d+))?\.jsonl')
 AUDIT_NAME = re.compile(r'etape-audit-(\d{6})(?:\.(\d+))?\.jsonl')
 
 
@@ -335,6 +351,25 @@ def listing(folder):
     return rows
 
 
+def silent(folders):
+    """Those that have not answered in FOLDER_WAIT seconds, all asked for at
+    once: whoever goes into the folder of a file server that is off may stay
+    in it for as long as that is."""
+    def ask(folder):
+        try:
+            shutil.disk_usage(folder)
+        except (OSError, ValueError):
+            pass                        # an answer too: it is said where it is used
+    threads = [(folder, threading.Thread(target=ask, args=(folder,), daemon=True))
+               for folder in folders]
+    end = time.monotonic() + FOLDER_WAIT
+    for _, thread in threads:
+        thread.start()
+    for _, thread in threads:
+        thread.join(max(0.0, end - time.monotonic()))
+    return [folder for folder, thread in threads if thread.is_alive()]
+
+
 def disk(folder):
     """The free space of a library's folder and its tape images (count and
     bytes, no names)."""
@@ -359,7 +394,7 @@ def disk(folder):
     return answer
 
 
-def read_token(args, libraries, environ):
+def read_token(args, libraries, environ, away=()):
     """(token or None, where it came from); never the token in a note."""
     if args.token_file:
         try:
@@ -369,6 +404,8 @@ def read_token(args, libraries, environ):
         return (token or None), '--token-file'
     if environ.get('ETAPE_API_TOKEN'):
         return environ['ETAPE_API_TOKEN'].strip(), 'ETAPE_API_TOKEN'
+    if libraries and libraries[0][1] in away:
+        return None, 'none (the primary library\'s folder does not answer)'
     if libraries:
         path = libraries[0][1] / STATE_DIR / TOKEN_FILE
         try:
@@ -468,7 +505,10 @@ def main(argv=None, out=sys.stdout, environ=None, proc=Path('/proc'), uid=None,
     # The API: open routes, then with a token the reads.  REV7 P3-3: the
     # token only over https verified, or to this machine's loopback
     # (--insecure-loopback: https there without the check).
-    token, token_from = read_token(args, libraries, environ)
+    away = silent([folder for _, folder in libraries])
+    notes += [f'{name}: its folder {folder} has not answered in {FOLDER_WAIT:.0f} s: nothing of it '
+              'is here' for name, folder in libraries if folder in away]
+    token, token_from = read_token(args, libraries, environ, away)
     parts = urlsplit(url)
     on_loopback = etape_health.loopback(parts.hostname)
     verify, note = etape_health.verified(url, args.insecure_loopback)
@@ -493,11 +533,22 @@ def main(argv=None, out=sys.stdout, environ=None, proc=Path('/proc'), uid=None,
         except OSError as exc:
             put(f'api/{name}.json', {'url': f'{url}/api/v1/{name}', 'error': str(exc)},
                 f'GET /api/v1/{name}: no answer')
+    if token:
+        try:
+            status, page = etape_health.fetch(url, f'/api/v1/{API_TEXT}', args.timeout, False,
+                                              args.cafile, token, verify=verify)
+            put(f'api/{API_TEXT}.txt', page.decode('utf-8', 'replace'),
+                f'GET /api/v1/{API_TEXT} (HTTP {status})')
+        except OSError as exc:
+            put(f'api/{API_TEXT}.txt', f'{exc}\n', f'GET /api/v1/{API_TEXT}: no answer')
     # Disk and state listings, per library.
     if libraries:
-        put('disk.json', {name: disk(folder) for name, folder in libraries},
+        put('disk.json', {name: {'folder': str(folder), 'error': 'it does not answer'}
+                          if folder in away else disk(folder) for name, folder in libraries},
             'free space and tape image totals of each library\'s folder')
     for name, folder in libraries:
+        if folder in away:
+            continue
         state = folder / STATE_DIR
         if state.is_dir():
             put(f'state/{name}.txt', '\n'.join(listing(state)) + '\n',
@@ -539,7 +590,7 @@ def main(argv=None, out=sys.stdout, environ=None, proc=Path('/proc'), uid=None,
         notes.append('no log file given (--log, or "logging": {"file"} in the configuration): the '
                      'server logs to its standard error (the service\'s journal or console file)')
     # Journals, of the primary library.
-    if libraries:
+    if libraries and libraries[0][1] not in away:
         primary = libraries[0][1] / STATE_DIR
         for kind, folder, pattern in (('admin', primary / 'admin', ADMIN_NAME),
                                       ('audit', primary / 'audit', AUDIT_NAME)):

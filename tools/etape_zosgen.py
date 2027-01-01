@@ -717,7 +717,8 @@ WORDS = {
                  "Environment.  EMULATOR=NO in ETAPECFG removes the check: not supported "
                  "in the beta, at the installation's own risk (INSTALL.md, 2.3).",
         "e_104": "ETAPE's IFG019VM is not the single module on OCE_VOLUMEMOUNT, "
-                 "OCE_FILESTART and OCE_FILEEND.  With ETAPESRV stopped (P ETAPESRV): "
+                 "OCE_FILESTART and OCE_FILEEND, or it is inactive "
+                 "(ETAP757E says which).  With ETAPESRV stopped (P ETAPESRV): "
                  "SET PROG={sfx}, or the SETPROG lines of INSTALL.md, 4; D PROG,EXIT of "
                  "each exit must show one IFG019VM.  Then S ETAPESRV and "
                  "F ETAPESRV,ACTIVATE.  If ETAP105I says S=10, do not reload "
@@ -840,7 +841,8 @@ WORDS = {
                  "sin soporte en la beta, por cuenta y riesgo de la instalacion "
                  "(INSTALL.md, 2.3).",
         "e_104": "El IFG019VM de ETAPE no es el unico modulo en OCE_VOLUMEMOUNT, "
-                 "OCE_FILESTART y OCE_FILEEND.  Con ETAPESRV parado (P ETAPESRV): "
+                 "OCE_FILESTART y OCE_FILEEND, o esta inactivo "
+                 "(ETAP757E dice en cual).  Con ETAPESRV parado (P ETAPESRV): "
                  "SET PROG={sfx}, o las lineas SETPROG de INSTALL.md, 4; D PROG,EXIT de "
                  "cada salida debe mostrar un solo IFG019VM.  Despues S ETAPESRV y "
                  "F ETAPESRV,ACTIVATE.  Si ETAP105I dice S=10, no recargar nada: "

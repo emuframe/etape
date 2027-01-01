@@ -296,7 +296,8 @@ class ScratchSupplyMonitor:
 
     def start(self, pairs, interval=INTERVAL_SECONDS):
         """pairs(): the [(LibraryConfiguration, store)] of the server now
-        (its router's, so a volume registered while running is counted).
+        that are open (LibraryRouter.open, so a volume registered while running
+        is counted, and a library that was missing once it opens).
         D156 (27-11): the first look an interval after the start, then one
         every interval: a start looked at once, and the installer, which
         registers the volumes of a new stand-alone library through the API

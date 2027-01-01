@@ -54,6 +54,7 @@ import time
 from per_drive_clock import clock as _system_clock
 import per_drive_lab
 from per_drive_protocol import CONTROL_DEVICE
+from per_drive_times import utc_stamp
 
 TRY_EVERY = 1.0             # seconds between two tries of the quiet instant
 LOOK_EVERY = 0.1            # seconds between two looks within a hold
@@ -114,7 +115,8 @@ class Admission:
     arriving MNTS waits in its worker); or ended (it raises HandOver).
     `inside` counts the MNTS past it: a drain counts them as mounted."""
 
-    def __init__(self, wait=ADMISSION_WAIT):
+    def __init__(self, wait=ADMISSION_WAIT, text=HANDED_OVER):
+        self.text = text            # of the HandOver
         self._condition = threading.Condition()
         self.wait_bound = wait
         self.closed = False
@@ -134,13 +136,13 @@ class Admission:
                     while self.closed and self.ended is None:
                         left = end - time.monotonic()
                         if left <= 0:
-                            raise HandOver(f'{HANDED_OVER} (THE ADMISSION STAYED CLOSED '
+                            raise HandOver(f'{self.text} (THE ADMISSION STAYED CLOSED '
                                            f'{self.wait_bound:g} S)')
                         self._condition.wait(left)
                 finally:
                     self.waiting -= 1
             if self.ended is not None:
-                raise HandOver(f'{HANDED_OVER} ({self.ended})')
+                raise HandOver(f'{self.text} ({self.ended})')
             self.inside += 1
         try:
             yield
@@ -173,10 +175,6 @@ class Admission:
         with self._condition:
             return {'closed': self.closed, 'ended': self.ended, 'inside': self.inside,
                     'waiting': self.waiting, 'held': self.held}
-
-
-def _wall(seconds_from_now=0.0):
-    return time.strftime('%Y-%m-%dT%H:%M:%S', time.localtime(time.time() + seconds_from_now))
 
 
 class Drain:
@@ -265,11 +263,11 @@ class Drain:
         return round(max(0.0, self._end - self._clock()), 1)
 
     def describe(self):
-        with self._lock:
-            if self.status is None:
-                return None
-            out = dict(self.status, left=self._left(), admission=self.admission.describe())
-            return out
+        """D257: without the lock, which start() and the release have for as
+        long as the record's write takes: the page of the holder asks this."""
+        status = self.status
+        return None if status is None else dict(status, left=self._left(),
+                                                admission=self.admission.describe())
 
     # -- start -------------------------------------------------------------
     def start(self, deadline_seconds=DEFAULT_DEADLINE, hold_seconds=0.0, stop=False,
@@ -319,10 +317,11 @@ class Drain:
         return status
 
     def _new(self, ident, origin, deadline, hold, stop, force):
+        now = time.time()
         return {'id': ident or os.urandom(8).hex(), 'state': 'RUNNING', 'origin': origin,
                 'epoch': self.holder.epoch, 'deadline': deadline, 'hold': hold, 'stop': stop,
-                'force': force, 'started': _wall(), 'ends': _wall(deadline), 'tries': 0,
-                'mounted': None, 'volumes': [], 'answer': 'DRAINING', 'to': None}
+                'force': force, 'started': utc_stamp(now), 'ends': utc_stamp(now + deadline),
+                'tries': 0, 'mounted': None, 'volumes': [], 'answer': 'DRAINING', 'to': None}
 
     # -- the quiet instant (thread etape-drain) ---------------------------
     def _run(self, ident):

@@ -78,9 +78,9 @@ from per_drive_layout import state_path
 from per_drive_publication import publish_committed
 from per_drive_release import (RELEASED, RMM_JOURNAL, ReleaseRefused, _state, cut_write,
                                out_of_scratch, rmm_left, without_image)
-from per_drive_replacement import (APPROVALS, QUARANTINE, REPLACED, _lines, _sha256, append,
-                                   carried_out, mark_key, ordered, still_ordered, volume_files,
-                                   whole_lines)
+from per_drive_replacement import (APPROVALS, QUARANTINE, REPLACED, RESTORED, _lines, _sha256,
+                                   append, carried_out, mark_key, ordered, still_ordered,
+                                   volume_files, whole_lines)
 from per_drive_times import epoch, folder_stamp, utc_stamp
 
 JOURNAL = '.etape-rolledback.jsonl'
@@ -101,10 +101,13 @@ _CACHE = {}                     # path -> ((mtime, size), records)
 _CACHE_LOCK = threading.Lock()
 
 
-def _read(directory):
+def _read(directory, lines=None):
     """Every record of the journal that is one, in order; OSError when the
-    file cannot be read.  Kept while the file does not change."""
+    file cannot be read.  Kept while the file does not change.  lines: as in
+    ordered(), who reads it instead."""
     path = state_path(directory, JOURNAL)
+    if lines is not None:
+        return _orders(lines(path))
     stat = reading.stat(path)
     if stat is None:
         return []
@@ -117,18 +120,22 @@ def _read(directory):
         data = reading.read_bytes(path)
     except FileNotFoundError:
         return []
-    records = [r for r in whole_lines(data, path)
-               if r.get('event') in EVENTS and all(isinstance(r.get(k), str) for k in
-                                                   ('id', 'volume', 'digest', 'root', 'folder', 't'))]
+    records = _orders(whole_lines(data, path))
     with _CACHE_LOCK:
         _CACHE[key] = (mark, records)
     return records
 
 
-def _records(directory):
+def _orders(records):
+    return [r for r in records
+            if r.get('event') in EVENTS and all(isinstance(r.get(k), str) for k in
+                                                ('id', 'volume', 'digest', 'root', 'folder', 't'))]
+
+
+def _records(directory, lines=None):
     """_read() for those that must go on whatever happens to the file."""
     try:
-        return _read(directory)
+        return _read(directory, lines)
     except OSError as exc:
         logging.warning('ETAPE %s not read: %s', JOURNAL, exc)
         return []
@@ -139,9 +146,9 @@ def _append(directory, record):
     append(state_path(directory, JOURNAL), record, short='Short rollback journal write')
 
 
-def done(directory):
+def done(directory, lines=None):
     """The orders that ended, oldest first; never raises for the file."""
-    return [r for r in _records(directory) if r['event'] == 'done']
+    return [r for r in _records(directory, lines) if r['event'] == 'done']
 
 
 def _pending(records):
@@ -155,29 +162,31 @@ def _pending(records):
     return out
 
 
-def pending(directory, volume):
+def pending(directory, volume, lines=None):
     """The order of this volume that has not ended, or None."""
-    return _pending(_records(directory)).get(volume)
+    return _pending(_records(directory, lines)).get(volume)
 
 
 def taken_back(directory, volume, lines=_lines, after=0.0):
-    """The operator took files of it back, with a release that said so or
-    with this order, and they are on it still as far as the server knows: it
-    has not been replaced since, nor taken out of scratch (RMM had given it
-    up) but for them (`returned`).  `seen` is when RMM showed it as scratch:
-    the step is written once RMM answers, and they may have come back
-    meanwhile.  One whose last line a cut lost counts: the release said it
-    before it changed anything, and the order's ledger is there.  after: only
-    those that came back since that instant."""
+    """The operator took files of it back, with a release that said so, with
+    this order or from quarantine (per_drive_restore), and they are on it
+    still as far as the server knows: it has not been replaced since, nor
+    taken out of scratch (RMM had given it up) but for them (`returned`).
+    `seen` is when RMM showed it as scratch: the step is written once RMM
+    answers, and they may have come back meanwhile.  One whose last line a cut
+    lost counts: the release said it before it changed anything, and the
+    order's ledger is there.  after: only those that came back since that
+    instant."""
     since = max([after, *(epoch(r.get('seen') or r.get('t')) or 0.0 for r in (
         *lines(state_path(directory, REPLACED)),
         *(r for r in lines(state_path(directory, RMM_JOURNAL))
           if out_of_scratch(r) and not r.get('returned'))) if r.get('volume') == volume)])
     released = (r for r in lines(state_path(directory, RELEASED)) if r.get('overwritten'))
+    restored = (r for r in lines(state_path(directory, RESTORED)) if r.get('event') == 'done')
     if any(r.get('volume') == volume and (epoch(r.get('t')) or 0.0) >= since
-           for r in (*released, *done(directory))):
+           for r in (*released, *restored, *done(directory, lines))):
         return True
-    order = pending(directory, volume)
+    order = pending(directory, volume, lines)
     return order is not None and _in_place(directory, volume, order)
 
 
@@ -198,13 +207,13 @@ def folders(directory):
     return out
 
 
-def offered(directory, volume, state):
+def offered(directory, volume, state, lines=None):
     """Whether the operator may ask for it (GET /api/v1/retained): writes
     were cut (per_drive_release.state_of), or only the record of an order
     that did its work is missing.  The view says the rest."""
     if state['state'] in ('DIRTY', 'RECOVERY'):
         return bool(state['uncommitted'])
-    order = pending(directory, volume) if state['state'] == 'CLEAN' else None
+    order = pending(directory, volume, lines) if state['state'] == 'CLEAN' else None
     return order is not None and order['root'] == state['digest']
 
 
@@ -317,49 +326,46 @@ def _lost(directory, volume, prefix, committed, index, first, files, abort):
     return lost
 
 
-def given_up(directory, volume, digest):
+def given_up(directory, volume, digest, lines=_lines):
     """Why this state of the volume no longer goes back (nor is the order to
     replace it cancelled): RMM gave it up and its replacement follows; None
     while it has not.  A mark with no data set in RMM is not that yet: its
-    approval is.  What was carried out is over: the same state may be back."""
-    done = carried_out(directory)
+    approval is.  What was carried out is over: the same state may be back.
+    lines: as in ordered()."""
+    done = carried_out(directory, lines)
 
     def stands(record):
         return record.get('digest') == digest and mark_key(record) not in done
 
-    def lines(name):
-        return [r for r in _lines(state_path(directory, name)) if r.get('volume') == volume]
-    standing = [r for r in lines(APPROVALS) if stands(r)]
+    def of_volume(name):
+        return [r for r in lines(state_path(directory, name)) if r.get('volume') == volume]
+    standing = [r for r in of_volume(APPROVALS) if stands(r)]
     if any(r.get('basis') == 'operator' for r in standing):     # D200: a stand-alone library's
         return 'its replacement is ordered already: the server does it within a minute'
     if standing:
         return ('its replacement is already approved (RMM released it, or has no data set on '
                 'it)')
-    last = (lines(RMM_JOURNAL) or [{}])[-1]
+    last = (of_volume(RMM_JOURNAL) or [{}])[-1]
     if last.get('action') in ('release-open', 'approve') and stands(last):
         return f'RMM gave it up already ({last["action"]}, {last.get("basis")})'
     return None
 
 
-def half_way(directory, volume, digest, now=None):
+def half_way(directory, volume, digest, now=None, lines=None):
     """An order for exactly this state that a cut left half way, asked for
     in the last HALF_WAY seconds: the operator was told to ask again, and the
     server does not replace the volume by itself meanwhile.  Not for ever:
     one that cannot end (the image does not read) would leave it no way out.
     OSError: not known now."""
-    order = _pending(_read(directory)).get(volume)
+    order = _pending(_read(directory, lines)).get(volume)
     return (order is not None and order['digest'] == digest
             and (time.time() if now is None else now) - (epoch(order.get('t')) or 0.0) < HALF_WAY)
 
 
-def _rmm(directory, volume, digest, begun, listed):
+def _rmm(directory, volume, listed):
     """What the server's own RMM steps left, and the RMM commands that put it
     back (per_drive_release.rmm_left; `listed`, a callable with the fields of
-    RMM's last listing); RollbackRefused when RMM gave the volume up and no
-    order had begun (half_way)."""
-    why = None if begun else given_up(directory, volume, digest)
-    if why is not None:
-        raise RollbackRefused(409, f'{volume}: {why}: it is replaced, not taken back')
+    RMM's last listing)."""
     return rmm_left(directory, volume, listed() if listed is not None else None, back=True)
 
 
@@ -370,19 +376,19 @@ def room(directory, needed, over=None):
     return shutil.disk_usage(directory).free + left >= needed
 
 
-def _standing(directory, volume, digest):
+def _standing(directory, volume, digest, lines, ledger):
     """(its ledger, that state, the open order of exactly that state or
     None, whether only that order's record is missing); RollbackRefused when
     the volume is not one whose write was cut."""
     validate_volume(volume)
-    ledger = Ledger.scan(directory, volume)
+    ledger = ledger or Ledger.scan(directory, volume)
     found = _state(ledger)
     if found['state'] == 'NONE':
         raise RollbackRefused(409, f'{volume} has no ledger: never mounted, nothing to take back')
     if digest is not None and found['digest'] != digest:
         raise RollbackRefused(409, f'{volume} is not in that state now ({found["state"]}): read '
                                    'it again')
-    order = pending(directory, volume)
+    order = pending(directory, volume, lines)
     if order is not None and found['state'] == 'CLEAN' and order['root'] == found['digest']:
         return ledger, found, order, True
     if found['state'] == 'REJECTED':
@@ -415,6 +421,26 @@ def _standing(directory, volume, digest):
     return ledger, found, order if order and order['digest'] == found['digest'] else None, False
 
 
+def to_take_back(directory, volume, digest=None, scratch=False, lines=_lines, ledger=None):
+    """What the order needs of the volume before its image is read:
+    _standing()'s answer, or RollbackRefused.  scratch: as in preview();
+    lines: as in ordered(); ledger: its Ledger.scan(), of who has it."""
+    ledger, found, order, finished = _standing(directory, volume, digest, lines, ledger)
+    if scratch and not finished:
+        raise RollbackRefused(409, f'{volume} is scratch in its library: it was given back, its '
+                                   'files have expired, and the next scratch mount would write '
+                                   'over them: it is replaced, not taken back')
+    replaces = ordered(directory, volume, found['digest'], lines)
+    if replaces is not None:
+        raise RollbackRefused(409, f'{volume}: {still_ordered(replaces)}')
+    if not finished and (order is None
+                         or not half_way(directory, volume, order['digest'], lines=lines)):
+        why = given_up(directory, volume, found['digest'], lines)
+        if why is not None:
+            raise RollbackRefused(409, f'{volume}: {why}: it is replaced, not taken back')
+    return ledger, found, order, finished
+
+
 def _began(directory, volume, ledger, prefix, index):
     """The first record of the cut writes, or None: not known."""
     first = writepoint.read(directory, volume, cut_write(ledger))
@@ -440,18 +466,9 @@ def _else(ledger, prefix):
 def _look(directory, volume, digest=None, abort=None, scratch=False, listed=None):
     """Everything the view says and the order needs, read from the disk."""
     directory = Path(directory)
-    ledger, found, order, finished = _standing(directory, volume, digest)
-    if scratch and not finished:
-        raise RollbackRefused(409, f'{volume} is scratch in its library: it was given back, its '
-                                   'files have expired, and the next scratch mount would write '
-                                   'over them: it is replaced, not taken back')
+    ledger, found, order, finished = to_take_back(directory, volume, digest, scratch)
     committed = dict(ledger.latest['image'])
-    replaces = ordered(directory, volume, found['digest'])
-    if replaces is not None:
-        raise RollbackRefused(409, f'{volume}: {still_ordered(replaces)}')
-    rmm = _rmm(directory, volume, order['digest'] if order else found['digest'],
-               finished or (order is not None and half_way(directory, volume, order['digest'])),
-               listed)
+    rmm = _rmm(directory, volume, listed)
     prefix = committed_prefix(directory, volume, committed, abort=abort)
     if prefix['prefix'] != 'ok':
         raise RollbackRefused(409, f'{volume}: its image does not begin with its last commit '
@@ -652,7 +669,7 @@ def rollback(directory, volume, digest, writer_ended=False, operator=None,
             logging.warning('ETAPE %s went back; its cleanup is left to the next mount: %s',
                             volume, exc)
         # Again: the server's RMM flow may have marked it during the copy.
-        record['rmm'] = _rmm(directory, volume, order['digest'], True, listed)
+        record['rmm'] = _rmm(directory, volume, listed)
         _append(directory, {k: v for k, v in record.items() if k != 'files'})
     except fence.Fenced:
         raise

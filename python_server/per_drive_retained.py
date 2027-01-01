@@ -21,7 +21,7 @@ from pathlib import Path
 
 import per_drive_fence as fence
 import per_drive_reading as reading
-from per_drive_times import utc_stamp
+from per_drive_times import entry_epoch, utc_stamp
 
 SCHEMA = 1
 
@@ -50,7 +50,8 @@ def read_published(path):
         body = json.loads(reading.read_text(path))
     except FileNotFoundError:
         return None, {}
-    if body.get('schema') != SCHEMA or not isinstance(body.get('volumes'), dict):
+    if (not isinstance(body, dict) or body.get('schema') != SCHEMA
+            or not isinstance(body.get('volumes'), dict)):
         raise ValueError('Unsupported retained-volume file')
     return body.get('generated'), body['volumes']
 
@@ -75,17 +76,31 @@ class RetainedMonitor:
         self.scratch = scratch            # D200: its state, written again if that failed
         self.path = Path(path)
         self.interval = interval
-        self.volumes = {v: dict(source='startup', reason=str(r), since=utc_stamp())
-                        for v, r in startup.items()}
         # D240: those of the start that wait for their folder are in the
         # catalog (PerDriveStore.wait_for_folder), until they are read.
         self.waited = frozenset(startup) & frozenset(catalog.snapshot())
+        before = {} if not startup else self._before()
+        self.volumes = {v: dict(source='startup', reason=str(r),
+                                since=before.get(v) or utc_stamp())
+                        for v, r in startup.items()}
         self.stop = threading.Event()
         self.thread = None
         self.failures = 0
         self.failing = False              # said once, until a pass goes well
         self.unwritten = False            # the last publication failed: the file is an older one
         self.lock = threading.RLock()     # 32e-3: forget() comes from another thread
+
+    def _before(self):
+        """{volume: since when} of those that the server before this one left
+        retained: a restart does not begin their retention again.  Not of one
+        that waits for its folder: that is of this start."""
+        try:
+            volumes = read(self.path)
+        except (OSError, ValueError) as exc:
+            logging.info('ETAPE: the retained list of the server before cannot be read: %s', exc)
+            return {}
+        return {v: e['since'] for v, e in volumes.items()
+                if v not in self.waited and isinstance(e, dict) and entry_epoch(e) is not None}
 
     def _refused(self, volume, entry):
         """D240: whether the start's refusal still holds: not of one that has

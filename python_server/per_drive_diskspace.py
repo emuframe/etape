@@ -1,31 +1,41 @@
-"""The disk space of the libraries' folders: a warning per library, never a
-refusal.
+"""The disk space of the libraries' folders: a warning per library and, only
+where it is configured, no new scratch mounts of one whose disk is too full.
 
 A tape image grows as z/OS writes it.  When the file system that holds a
 library's folder is full, the next write of one of its units ends with an
 error on z/OS (the job's write fails; the volume is kept as the recovery
 leaves it).  The server warns before that: every interval_seconds (60 by
-default) one thread reads the free space of the file system of each
-library's tape folder (shutil.disk_usage).  Libraries whose folders are on
-the same file system (the same st_dev) share one reading.
+default) it reads the free space of the file system of each library's tape
+folder (shutil.disk_usage), each folder in a thread of its own and with a
+bounded wait (per_drive_look): one that does not answer stops no other (D256).
 
 A library is "ok", "warning" (its used percent at or above warn_percent,
 85 by default) or "critical" (at or above critical_percent, 95), with the
 server's thresholds (the top-level "disk_space") or its own (its entry's
 "disk_space"); "unknown" before the first reading and while its folder
-cannot be read.  The used percent is what the server cannot write:
+cannot be read or does not answer, with "error"; silent() says for how long
+it has not.  A library whose folder is missing since the start is not one of
+them until it opens.  The used percent is what the server cannot write:
 (total - free) / total, the space the system keeps for itself included.
 A library goes back to a better state only HYSTERESIS (1) point under the
 threshold, so a folder that hovers at one does not log a line a minute.
 
+Design 180: with refuse_scratch_percent (absent: never), refusing() is true
+from that used percent on, and the server answers a new scratch mount of that
+library as one of a library that is missing: temporarily, so that RMM's volume
+stays scratch.  A mount of a named tape and what is mounted are not asked.  It
+is what the last reading said, also while the folder is not read: a mount asks
+nothing to a folder.
+
 Each change of state is one line in the log (the worse state when it is
 entered, and the way back) and one JSON event on the standard output
 ("disk_space"); the management API shows the states (GET /api/v1/status,
-"disk"; each library's "disk").  Nothing here refuses a mount or a write,
-and the ETP2 protocol does not change: it reads, it never writes.
+"disk"; each library's "disk").  The ETP2 protocol does not change: this
+reads, it never writes.
 """
 from dataclasses import dataclass
 import datetime
+from functools import partial
 import logging
 import math
 import os
@@ -33,12 +43,18 @@ import shutil
 import threading
 import time
 
+from per_drive_look import Look
+
 # The states, the worst last (the summary's is the worst of the libraries).
 STATES = ('ok', 'unknown', 'warning', 'critical')
 RANK = {'ok': 0, 'warning': 1, 'critical': 2}
 HYSTERESIS = 1.0              # points under a threshold to leave its state
-SERVER_KEYS = ('warn_percent', 'critical_percent', 'interval_seconds')
-LIBRARY_KEYS = ('warn_percent', 'critical_percent')
+LIBRARY_KEYS = ('warn_percent', 'critical_percent', 'refuse_scratch_percent')
+SERVER_KEYS = (*LIBRARY_KEYS, 'interval_seconds')
+# What a folder that was not read says of its disk.
+UNREAD = {'state': 'unknown', 'used_percent': None, 'free_bytes': None, 'total_bytes': None}
+SILENT = 'its folder does not answer'
+SLOW = 20                       # seconds without an answer: 'unknown', and asked again
 disk_usage = shutil.disk_usage        # the cloud tier's look at the room (design 146.7)
 
 
@@ -49,6 +65,7 @@ class DiskSpacePolicy:
     warn_percent: float = 85.0
     critical_percent: float = 95.0
     interval_seconds: float = 60.0
+    refuse_scratch_percent: float = None        # None: it never refuses
 
 
 def _within(value, low, high):
@@ -66,12 +83,13 @@ def _percent(value):
 def disk_space_policy(value, base=None, owner=''):
     """The "disk_space" of a configuration.  At the top (base None), the
     server's: {"warn_percent": 85, "critical_percent": 95,
-    "interval_seconds": 60}, each key optional.  In a library's entry (base:
-    the server's policy), its own warn_percent and critical_percent, each
-    optional (the other is the server's).  Absent or null: the defaults, or
-    the server's.  A percent is 1 to 100, warn_percent not above
-    critical_percent; interval_seconds is 5 to 3600.  ValueError, its text
-    after owner ("Library LIB3490: "), on anything else."""
+    "interval_seconds": 60, "refuse_scratch_percent": null}, each key
+    optional.  In a library's entry (base: the server's policy), its own
+    percents, each optional (the others are the server's).  Absent or null:
+    the defaults, or the server's.  A percent is 1 to 100, warn_percent not
+    above the other two; refuse_scratch_percent may be null, which is off;
+    interval_seconds is 5 to 3600.  ValueError, its text after owner
+    ("Library LIB3490: "), on anything else."""
     start = base if base is not None else DiskSpacePolicy()
     if value is None:
         return start
@@ -88,7 +106,8 @@ def disk_space_policy(value, base=None, owner=''):
         raise ValueError(f'{owner}disk_space takes {", ".join(allowed)}, each optional: '
                          f'{problems}{hint}')
     for key in LIBRARY_KEYS:
-        if key in value and not _percent(value[key]):
+        off = key == 'refuse_scratch_percent' and value.get(key) is None
+        if key in value and not off and not _percent(value[key]):
             raise ValueError(f'{owner}Invalid disk_space {key}: a used percent, 1 to 100')
     interval = value.get('interval_seconds', start.interval_seconds)
     if not _within(interval, 5, 3600):
@@ -98,7 +117,12 @@ def disk_space_policy(value, base=None, owner=''):
     if warn > critical:
         raise ValueError(f'{owner}disk_space warn_percent ({warn:g}) is above critical_percent '
                          f'({critical:g})')
-    return DiskSpacePolicy(warn, critical, float(interval))
+    refuse = value.get('refuse_scratch_percent', start.refuse_scratch_percent)
+    if refuse is not None and warn > refuse:        # nobody is refused without a warning
+        raise ValueError(f'{owner}disk_space warn_percent ({warn:g}) is above '
+                         f'refuse_scratch_percent ({refuse:g})')
+    return DiskSpacePolicy(warn, critical, float(interval),
+                           None if refuse is None else float(refuse))
 
 
 def classify(used, policy, previous=None):
@@ -117,7 +141,7 @@ def classify(used, policy, previous=None):
 
 def device_of(directory):
     """The file system of a folder (st_dev), or None where the system does
-    not give one (0): that folder then has its own reading."""
+    not give one (0): the cloud tier asks which libraries share one."""
     return os.stat(directory).st_dev or None
 
 
@@ -139,23 +163,24 @@ def _utc(seconds):
 class DiskSpaceMonitor:
     """The disk space of every library: libraries, [(name, folder,
     DiskSpacePolicy)] in the configuration's order; emit(event) gets each
-    change of state.  usage, device and clock are shutil.disk_usage,
-    device_of and time.time (a test gives its own)."""
+    change of state.  usage and clock are shutil.disk_usage and time.time (a
+    test gives its own)."""
 
-    def __init__(self, libraries, emit=None, usage=shutil.disk_usage, device=device_of,
-                 clock=time.time):
-        self.libraries = [(name, str(folder), policy or DiskSpacePolicy())
-                          for name, folder, policy in libraries]
+    def __init__(self, libraries, emit=None, usage=shutil.disk_usage, clock=time.time):
+        self.libraries = []
+        self.emit = emit or (lambda event: None)
+        self.usage, self.clock = usage, clock
+        self._lock = threading.Lock()           # of who writes: no folder is read with it
+        self._numbers = {}                      # library: its last state that was not unknown
+        # An entry is replaced and never changed: who reads takes no lock.
+        self._states = {}
+        self._said = {}                         # library: the last state reported
+        self._looks = {}
+        self._pairs = None
+        for library in libraries:
+            self._add(*library)
         self.interval = (self.libraries[0][2].interval_seconds if self.libraries
                          else DiskSpacePolicy.interval_seconds)
-        self.emit = emit or (lambda event: None)
-        self.usage, self.device, self.clock = usage, device, clock
-        self._lock = threading.Lock()
-        self._states = {name: {'state': 'unknown', 'used_percent': None, 'free_bytes': None,
-                               'total_bytes': None, 'checked': None,
-                               'warn_percent': policy.warn_percent,
-                               'critical_percent': policy.critical_percent}
-                        for name, _, policy in self.libraries}
         self._stop = threading.Event()
         self._thread = None
 
@@ -165,73 +190,113 @@ class DiskSpaceMonitor:
         return cls([(c.name, c.tape_directory, getattr(c, 'disk_space', None))
                     for c in configurations], emit=emit)
 
-    # -- the readings ----------------------------------------------------------
-    def _key(self, folder):
-        try:
-            device = self.device(folder)
-        except OSError:
-            device = None
-        return ('device', device) if device is not None else ('folder', folder)
+    def _add(self, name, folder, policy):
+        folder, policy = str(folder), policy or DiskSpacePolicy()
+        self._states[name] = dict(UNREAD, checked=None, warn_percent=policy.warn_percent,
+                                  critical_percent=policy.critical_percent,
+                                  refuse_scratch_percent=policy.refuse_scratch_percent,
+                                  refusing_scratch=False)
+        # _update() says what is wrong with a folder: the look says nothing.
+        self._looks[name] = Look(f'disk-{name}', partial(self._read, name, folder, policy),
+                                 lambda why: None)
+        self.libraries.append((name, folder, policy))
 
-    def _read(self, folder):
-        """(total, free, None) or (None, None, why)."""
+    def _follow(self):
+        """Design 176.2: a library that opened since the last check is one more."""
+        for config, _ in self._pairs() if self._pairs is not None else ():
+            with self._lock:
+                if config.name not in self._states:
+                    self._add(config.name, config.tape_directory, config.disk_space)
+
+    # -- the readings ----------------------------------------------------------
+    def _read(self, name, folder, policy):
+        """One folder, in the thread of its look.  What it says counts when it
+        comes, however late: the next check may be an hour away."""
+        total = free = error = None
         try:
             usage = self.usage(folder)
-            return int(usage.total), int(usage.free), None
+            total, free = int(usage.total), int(usage.free)
         except OSError as exc:
-            return None, None, f'{type(exc).__name__}: {exc.strerror or exc}'
+            error = f'{type(exc).__name__}: {exc.strerror or exc}'
+        except Exception as exc:
+            logging.exception('ETAPE disk space check failed')
+            error = type(exc).__name__
+        if error is None and not total:
+            error = 'the file system reports no size'
+        if error is None:
+            used = round(100.0 * (total - free) / total, 1)
+            found = {'state': classify(used, policy, self._numbers.get(name)),
+                     'used_percent': used, 'free_bytes': free, 'total_bytes': total,
+                     'refusing_scratch': self._refuses(name, used, policy)}
+        else:
+            found = dict(UNREAD, error=error)
+        self._update(name, folder, dict(found, checked=self.clock()))
 
-    def check(self, now=None):
-        """Read every file system once and update each library; {name:
-        state}."""
-        now = self.clock() if now is None else now
-        readings = {}
-        for name, folder, policy in self.libraries:
-            key = self._key(folder)
-            if key not in readings:
-                readings[key] = self._read(folder)
-            self._update(name, folder, policy, *readings[key], now)
-        with self._lock:
-            return {name: entry['state'] for name, entry in self._states.items()}
+    def _refuses(self, name, used, policy):
+        """Design 180: whether its new scratch mounts are refused from now on."""
+        limit = policy.refuse_scratch_percent
+        return limit is not None and (
+            used >= limit or self.refusing(name) and used > limit - HYSTERESIS)
 
-    def _update(self, name, folder, policy, total, free, error, now):
+    def check(self):
+        """Read every folder, all at once, and wait for each per_drive_look.WAIT
+        seconds at most; {name: state}.  One that has not answered then keeps
+        what it said until SLOW: its answer may be on its way each time."""
+        self._follow()
+        asked = [(name, folder, self._states[name], self._looks[name].ask())
+                 for name, folder, _ in list(self.libraries)]
+        for name, folder, before, answer in asked:
+            if not answer().now and (name not in self._said or self.silent(name) >= SLOW):
+                self._update(name, folder, dict(UNREAD, error=SILENT), before)
+        return {name: entry['state'] for name, entry in dict(self._states).items()}
+
+    def _update(self, name, folder, found, instead=None):
+        """What is known now of a library, and its line if its state is
+        another.  instead: only if this is still what was known; if not, its
+        folder has answered meanwhile."""
         with self._lock:
             before = self._states[name]
-        if error is not None or not total:
-            state, used, total, free = 'unknown', None, None, None
-            error = error or 'the file system reports no size'
-        else:
-            used = round(100.0 * (total - free) / total, 1)
-            state = classify(used, policy, before['state'])
-        entry = {'state': state, 'used_percent': used, 'free_bytes': free, 'total_bytes': total,
-                 'checked': now, 'warn_percent': policy.warn_percent,
-                 'critical_percent': policy.critical_percent}
-        if error is not None:
-            entry['error'] = error
-        with self._lock:
+            if instead is not None and before is not instead:
+                return
+            entry = {key: value for key, value in before.items() if key != 'error'}
+            entry.update(found)
             self._states[name] = entry
-        first = before['checked'] is None
-        if state != before['state'] or first:
-            self._report(name, folder, before['state'], first, entry)
+            previous, self._said[name] = self._said.get(name), entry['state']
+            if entry['state'] != 'unknown':
+                self._numbers[name] = entry['state']
+            if entry['state'] != previous:      # with the lock: the lines in their order
+                self._report(name, folder, previous, entry)
+            if entry['refusing_scratch'] != before['refusing_scratch']:
+                self._report_scratch(name, entry)
 
-    def _report(self, name, folder, previous, first, entry):
+    @staticmethod
+    def _report_scratch(name, entry):
+        if entry['refusing_scratch']:
+            logging.error('ETAPE ERROR: LIBRARY %s TAKES NO NEW SCRATCH MOUNTS: ITS DISK IS AT '
+                          '%.1f %% (refuse_scratch_percent %g)', name, entry['used_percent'],
+                          entry['refuse_scratch_percent'])
+        else:
+            logging.warning('ETAPE: LIBRARY %s TAKES SCRATCH MOUNTS AGAIN: ITS DISK IS AT %.1f %%',
+                            name, entry['used_percent'])
+
+    def _report(self, name, folder, previous, entry):
         """One line in the log for a worse state entered and for the way
-        back (none for a start that finds it ok); the event always."""
+        back (none for a start that finds it ok); the event always.
+        previous: None at the first."""
         state = entry['state']
         self.emit({'event': 'disk_space', 'library': name, 'state': state,
-                   'previous': None if first else previous, 'directory': folder,
+                   'previous': previous, 'directory': folder,
                    **{key: entry[key] for key in ('used_percent', 'free_bytes', 'total_bytes')},
                    **({'error': entry['error']} if 'error' in entry else {})})
         if state == 'unknown':
-            if first or previous != 'unknown':
-                logging.warning('ETAPE WARNING: LIBRARY %s DISK SPACE NOT READ (%s): %s', name,
-                                folder, entry['error'])
+            logging.warning('ETAPE WARNING: LIBRARY %s DISK SPACE NOT READ (%s): %s', name,
+                            folder, entry['error'])
             return
-        if first and state == 'ok':
+        if previous is None and state == 'ok':
             return
         numbers = (entry['used_percent'], entry['free_bytes'], size_text(entry['free_bytes']),
                    size_text(entry['total_bytes']), folder)
-        if previous == 'unknown' or RANK[state] > RANK[previous]:
+        if previous in (None, 'unknown') or RANK[state] > RANK[previous]:
             if state == 'critical':
                 logging.error('ETAPE ERROR: LIBRARY %s DISK SPACE CRITICAL: %.1f %% USED, %d BYTES '
                               '(%s) FREE OF %s IN %s - A WRITE THAT FINDS IT FULL ENDS WITH AN '
@@ -245,43 +310,74 @@ class DiskSpaceMonitor:
                         'FREE OF %s IN %s', name, state.upper(), *numbers)
 
     # -- what the API shows -----------------------------------------------------
-    @staticmethod
-    def _public(entry):
+    def _public(self, name, entry):
         body = dict(entry)
         body['checked'] = _utc(entry['checked']) if entry['checked'] is not None else None
+        silent = self.silent(name)
+        if silent and 'error' in entry:
+            body['error'] = f'its folder has not answered in {int(silent)} seconds'
         return body
+
+    def reading(self, name):
+        """What is known now of a library, or None (not one of them): as
+        library() says it, but "checked" in epoch seconds."""
+        entry = self._states.get(name)
+        return None if entry is None else dict(entry)
+
+    def refusing(self, name):
+        """Design 180: whether a new scratch mount of this library is refused
+        now, by its last reading.  It asks nothing and takes no lock."""
+        entry = self._states.get(name)
+        return entry is not None and entry['refusing_scratch']
+
+    def silent(self, name):
+        """For how many seconds the folder of a library has not answered; 0.0
+        while it does, though with an error, and before its first check.  It
+        asks nothing."""
+        look = self._looks.get(name)
+        return 0.0 if look is None else look.silent()
 
     def library(self, name):
         """A library's disk space for the API, or None (not one of them):
-        state, used_percent, free_bytes, total_bytes, checked (ISO, UTC),
-        warn_percent, critical_percent and, when unknown, error."""
-        with self._lock:
-            entry = self._states.get(name)
-        return None if entry is None else self._public(entry)
+        state, used_percent, free_bytes, total_bytes, checked (ISO, UTC: when
+        its folder last answered), warn_percent, critical_percent,
+        refuse_scratch_percent (None: off), refusing_scratch and, when
+        unknown, error."""
+        entry = self._states.get(name)
+        return None if entry is None else self._public(name, entry)
 
     def summary(self):
         """GET /api/v1/status's "disk": the worst state of the libraries,
         the last reading, the interval and each library's."""
-        with self._lock:
-            entries = {name: dict(entry) for name, entry in self._states.items()}
+        entries = dict(self._states)
         worst = max((entry['state'] for entry in entries.values()), key=STATES.index,
                     default='unknown')
         checked = [entry['checked'] for entry in entries.values() if entry['checked'] is not None]
         return {'state': worst, 'checked': _utc(max(checked)) if checked else None,
                 'interval_seconds': self.interval,
-                'libraries': {name: self._public(entry) for name, entry in entries.items()}}
+                'libraries': {name: self._public(name, entry)
+                              for name, entry in entries.items()}}
 
     # -- the thread -------------------------------------------------------------
+    def _pause(self):
+        """Until the next check: sooner while a folder does not say what it has."""
+        well = all(entry['state'] != 'unknown' and not self.silent(name)
+                   for name, entry in dict(self._states).items())
+        return self.interval if well else min(self.interval, SLOW)
+
     def _run(self):
-        while not self._stop.wait(self.interval):
+        while not self._stop.wait(self._pause()):
             try:
                 self.check()
             except Exception:                   # a warning: never stops the service
                 logging.exception('ETAPE disk space check failed')
 
-    def start(self):
+    def start(self, pairs=None):
         """The first reading at once (the API shows it from the start), then
-        one every interval."""
+        one every interval.  pairs(): the [(LibraryConfiguration, store)] that
+        are open now (LibraryRouter.open), asked at each check; None: always
+        those that it was given."""
+        self._pairs = pairs
         try:
             self.check()
         except Exception:

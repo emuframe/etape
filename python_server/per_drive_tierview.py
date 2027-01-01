@@ -18,6 +18,7 @@ from per_drive_cloudstate import BOTH, CLOUD, DISK, MISSING
 from per_drive_look import Look
 from per_drive_times import utc_stamp
 
+REMEMBERED = 60             # seconds: what is shown to who does not wait
 SEEN = 5
 SHOWN = 100                         # entries of the queue
 STAYS = 20                          # of them, tapes that could not leave the disk
@@ -106,6 +107,15 @@ def ask(tier, library):
         if library.look is None:
             library.look = Look(library.name, lambda: _visit(tier, library), say, tier.monotonic)
     return library.look.ask()
+
+
+def remembered(tier, library):
+    """What the last look saw, or None: nobody waits for one.  Another begins
+    when there is none, or it is of more than REMEMBERED seconds ago."""
+    last = None if library.look is None else library.look.last()
+    if last is None or last.age is None or last.age > REMEMBERED:
+        ask(tier, library)
+    return None if last is None else last.seen
 
 
 def place(tier, library, row):

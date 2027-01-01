@@ -29,6 +29,7 @@ recovery root a CLEAN ledger on it.  Each replacement is journalled.
 import hashlib
 import json
 import logging
+import os
 import threading
 from pathlib import Path
 
@@ -39,7 +40,8 @@ import per_drive_reading as reading
 import tape_init
 from per_drive_cutorder import QUARANTINE
 from per_drive_durability import (Ledger, RecoveryRequired, committed_prefix, leftover,
-                                  replace_file, sync_directory, validate_volume)
+                                  replace_file, validate_volume)
+from per_drive_journals import read_at
 from per_drive_layout import ledger_path, state_path
 from per_drive_times import by_age, folder_stamp, utc_stamp
 
@@ -48,10 +50,12 @@ REPLACED = '.etape-replaced.jsonl'
 ORDERS = '.etape-replace-orders.jsonl'
 RMM_JOURNAL = '.etape-rmm-journal.jsonl'    # per_drive_rmmflow's two
 RMM_ERRORS = '.etape-rmm-errors.jsonl'
+RESTORED = '.etape-restored.jsonl'          # per_drive_restore's (design 188)
 # The texts without which a line of each journal names nothing.
 NEEDS = {APPROVALS: ('volume', 'digest'), REPLACED: ('volume', 'digest'),
          ORDERS: ('event', 'id', 'volume', 'digest'),
-         RMM_JOURNAL: ('volume', 'action'), RMM_ERRORS: ('volume',)}
+         RMM_JOURNAL: ('volume', 'action'), RMM_ERRORS: ('volume',),
+         RESTORED: ('event', 'id', 'volume', 'folder', 't')}
 _SAID = set()                   # (file, line) told already: the passes read them all again
 
 
@@ -67,7 +71,7 @@ def whole_lines(data, path):
     answered; a line that is not one, or lacks a text of NEEDS, is skipped.
     Each is said once, and no reader stops for it (D172: the start of the
     server did)."""
-    out = []
+    out, needs = [], NEEDS.get(Path(path).name, ())
     lines = data.split(b'\n')
     if lines[-1]:
         _skipped(path, lines[-1], 'its last line is cut half way and is not read')
@@ -78,7 +82,7 @@ def whole_lines(data, path):
             record = json.loads(line)
             if not isinstance(record, dict):
                 raise ValueError('not a record')
-            for key in NEEDS.get(Path(path).name, ()):
+            for key in needs:
                 if not isinstance(record.get(key), str):
                     raise ValueError(f'no {key}')
         except ValueError as exc:
@@ -96,16 +100,50 @@ def _lines(path):
         return []
 
 
+# S8 (review of 23-10): each journal kept parsed while its file keeps its
+# size and modification time; path -> (mtime_ns, size, records).
+_LINES = {}
+_LINES_LOCK = threading.Lock()
+
+
+def read_lines(path):
+    """The JSON records of a journal, one a line ([] without the file).
+    S8: the agent read every journal again at each RMMQ (~1,300 records,
+    5 ms, in the laboratory's 3480 library); now only a file that changed
+    is read.  The stat comes before the read, so a record appended in
+    between is read now and the next call, seeing another size, reads it
+    again.  The list is shared: callers never change it nor its records.
+    D172: whole lines only (whole_lines).
+    Design 189: the pass of HotReplacement, each minute, reads so too: with
+    100,000 lines it took five seconds of a processor each time."""
+    path = Path(path)
+    stat = reading.stat(path)
+    if stat is None:
+        return []
+    key, mark = str(path), (stat.st_mtime_ns, stat.st_size)
+    with _LINES_LOCK:
+        cached = _LINES.get(key)
+    if cached is not None and cached[0] == mark:
+        return cached[1]
+    try:
+        records = whole_lines(reading.read_bytes(path), path)
+    except FileNotFoundError:
+        return []
+    with _LINES_LOCK:
+        _LINES[key] = (mark, records)
+    return records
+
+
 def approvals(directory):
     """The latest approval of each volume: {volume: {digest, basis, t, id
     (of its mark; an earlier version had none) and order (its id, if an
     operator ordered it)}}."""
-    return {r['volume']: r for r in _lines(state_path(directory, APPROVALS))}
+    return {r['volume']: r for r in read_lines(state_path(directory, APPROVALS))}
 
 
 def replaced(directory):
     """Every (volume, digest) already replaced."""
-    return {(r['volume'], r['digest']) for r in _lines(state_path(directory, REPLACED))}
+    return {(r['volume'], r['digest']) for r in read_lines(state_path(directory, REPLACED))}
 
 
 def mark_key(record):
@@ -114,7 +152,7 @@ def mark_key(record):
     return record.get('id') or (record['volume'], record.get('digest'))
 
 
-def carried_out(directory, lines=_lines):
+def carried_out(directory, lines=read_lines):
     """The mark_key() of every approval already carried out."""
     return {mark_key(r) for r in lines(state_path(directory, REPLACED))}
 
@@ -127,14 +165,14 @@ def _record(directory, volume, approval, folder, image, now, **more):
             'new_image': {'size': image.stat().st_size, 'sha256': _sha256(image)}, **whose, **more}
 
 
-def orders(directory, lines=_lines):
+def orders(directory, lines=read_lines):
     """The last line of each volume in the orders journal: {volume: {event
     ('order' or 'cancel'), id, digest, state, operator, t}}.  lines: who
     reads the file (the flow keeps it while it does not change)."""
     return {r['volume']: r for r in lines(state_path(directory, ORDERS))}
 
 
-def ordered(directory, volume, digest, lines=_lines):
+def ordered(directory, volume, digest, lines=read_lines):
     """The operator's open order to replace the volume in the state this
     digest names, or None: neither cancelled nor carried out."""
     last = orders(directory, lines).get(volume, {})
@@ -150,18 +188,33 @@ def still_ordered(order):
             'that order first')
 
 
+def _whole(path, block=1 << 16):
+    """The size that a journal has without the half line at its end; None
+    when it has none (its end is read, not the journal: design 189)."""
+    try:
+        stream = reading.open_read(path, buffering=0)
+    except FileNotFoundError:
+        return None
+    with stream:
+        at = size = stream.seek(0, os.SEEK_END)
+        while at > 0:
+            begin = max(0, at - block)
+            cut = read_at(stream, begin, at).rfind(b'\n') + 1
+            if cut:
+                return None if begin + cut == size else begin + cut
+            at = begin
+    return 0 if size else None
+
+
 def append(path, *records, short='Short write'):
     """The records, on disk in one write.  A half done one of a cut goes
     first: the new one would join it."""
     path = Path(path)
     fence.make_dir(path.parent, exist_ok=True)
-    try:
-        data = reading.read_bytes(path)
-    except FileNotFoundError:
-        data = b''
-    if data and not data.endswith(b'\n'):
+    whole = _whole(path)
+    if whole is not None:
         with fence.open_write(path, 'r+b') as stream:
-            stream.truncate(data.rfind(b'\n') + 1)
+            stream.truncate(whole)
             stream.fsync()
     fence.append_record(path, ''.join(json.dumps(record, sort_keys=True) + '\n'
                                       for record in records).encode('utf-8'), short=short)
@@ -211,9 +264,7 @@ def install_template(directory, volume, pending):
     """The pending template in the image's place in one rename, the
     directory synced, and the CLEAN ledger rooted (startup recovery skips a
     volume without one)."""
-    image = Path(directory) / f'{volume}.aws'
-    replace_file(pending, image, attempts=1)
-    sync_directory(image.parent)
+    image = cutorder.take_place(directory, volume, pending)
     Ledger(directory, volume).recover()
     return image
 

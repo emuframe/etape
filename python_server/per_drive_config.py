@@ -8,16 +8,20 @@ import re
 import stat
 
 from aws_format import MAX_BLOCK, MAX_BLOCK_3590
+from per_drive_alertconfig import AlertsConfiguration, alerts_configuration
 from per_drive_cloudconfig import (CloudConfiguration, LibraryCloud, cloud_configuration,
                                    library_cloud)
 from per_drive_compression import Compression
 from per_drive_diskspace import DiskSpacePolicy, disk_space_policy
+from per_drive_passwords import (MAX_MIN_PASSWORD, MAX_PASSWORD_DAYS, MIN_PASSWORD,
+                                 PasswordRules)
 from per_drive_policy import (DRIVE_MEDIA, IBM_CAPACITY, MAX_UNITS, LibraryPolicy,
                               valid_capacity)
 from per_drive_protocol import CONTROL_DEVICE, SYSTEM_NAME, VERSION
 import per_drive_reading as reading
 from per_drive_remount import RemountPolicy, remount_policy
 import per_drive_storage
+import per_drive_tls
 
 
 @dataclass(frozen=True)
@@ -113,6 +117,10 @@ class LibraryConfiguration:
     # Design 146: the copies of its tapes in the cloud (per_drive_cloudconfig),
     # None without its "cloud" key.
     cloud: LibraryCloud = None
+    # Design 176.1: whether its folder was looked at and is there.  False: it
+    # is on network storage and nobody has looked yet (per_drive_opener does):
+    # tape_directory is what the file says, links and all.
+    found: bool = True
 
 
 @dataclass(frozen=True)
@@ -121,10 +129,14 @@ class SystemConfiguration:
     the file).  sysplex: informative (the API shows it); the HELO of
     variant D' carries only the system name (91.5), so it is not checked.
     Design 91.18: addresses, the networks a HELO naming it may come from
-    (ipaddress networks; empty: any, as before)."""
+    (ipaddress networks; empty: any, as before).  Design 114: tls, whether it
+    comes over TLS (per_drive_tls.MODES), and tls_names, the names that its
+    certificate may have, in upper case (() with "off")."""
     name: str
     sysplex: str = None
     addresses: tuple = ()
+    tls: str = per_drive_tls.OFF
+    tls_names: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -138,6 +150,25 @@ class HaConfiguration:
     takeover: str = 'operator'
     fence_command: tuple = None
     direct_io: bool = True
+
+
+@dataclass(frozen=True)
+class MetricsConfiguration:
+    """"metrics" (design 175.3): token_file has the token that opens the page
+    of the metrics and nothing else.  Its owner makes it, never the server;
+    per_drive_metrics reads it at the start."""
+    token_file: Path
+
+
+@dataclass(frozen=True)
+class SecurityConfiguration:
+    """"security" (design 182), of the entrance of the server.  single_key:
+    whether the API takes the server's single key while it has no users;
+    passwords: their rules; require_addresses: whether each system has to say
+    where it comes from (checked when the file is read)."""
+    single_key: bool = True
+    passwords: PasswordRules = PasswordRules()
+    require_addresses: bool = False
 
 
 @dataclass(frozen=True)
@@ -159,6 +190,14 @@ class ServerConfiguration:
     restart_commands: tuple = ()
     # Design 146: the S3 compatible store of the copies, None without "cloud".
     cloud: CloudConfiguration = None
+    # Design 175.3: None without "metrics" (its page: an API credential's).
+    metrics: MetricsConfiguration = None
+    # Design 175.5: where the alerts are sent; without "alerts", nowhere.
+    alerts: AlertsConfiguration = AlertsConfiguration()
+    # Design 182: who may enter; without "security", as before.
+    security: SecurityConfiguration = SecurityConfiguration()
+    # Design 189: whether who looks at the audit or at the changes is noted too.
+    journal_reads: bool = False
 
     @property
     def primary(self):
@@ -316,7 +355,8 @@ def _ha(value):
 
 GLOBAL_KEYS = {'compression', 'scratch_reclaim', 'rmm_agent', 'sync', 'write_pipeline',
                'indexed_tapes', 'image_scrub', 'ha', 'disk_space', 'logging', 'remount_loop',
-               'service', 'cloud'}
+               'service', 'cloud', 'metrics', 'alerts', 'security',
+               'journal_reads'}
 MAX_RESTART_COMMANDS = 4
 MAX_RESTART_LENGTH = 300
 
@@ -362,6 +402,50 @@ def _logging(value, path, ha):
                                           base=path.parent).check()
     except ValueError as exc:
         raise ValueError(f'logging: {exc}') from None
+
+
+def _metrics(value, path):
+    """"metrics": {"token_file": "metrics-token"}, a file (relative to the
+    configuration's folder) that is not read here: one that is missing or
+    wrong is a warning of the server and never stops it."""
+    if not isinstance(value, dict) or set(value) != {'token_file'}:
+        raise _keys_error('metrics must be an object with only token_file', value,
+                          ('token_file',), ('token_file',))
+    name = value['token_file']
+    if not isinstance(name, str) or not name.strip() or '\0' in name:
+        raise ValueError('metrics: token_file is the name of a file')
+    return MetricsConfiguration(path.parent / name)
+
+
+SECURITY_KEYS = ('single_key', 'min_password', 'password_days', 'require_addresses')
+
+
+def _security(value, systems):
+    """Design 182: "security", an object with the optional single_key (false:
+    the API never takes the server's single key), min_password and
+    password_days (per_drive_passwords.PasswordRules) and require_addresses
+    (every system has "addresses", or the server does not start)."""
+    if not isinstance(value, dict) or not set(value) <= set(SECURITY_KEYS):
+        raise _keys_error('security must be an object with single_key, min_password, '
+                          'password_days and require_addresses', value, (), SECURITY_KEYS)
+    for key in ('single_key', 'require_addresses'):
+        if type(value.get(key, False)) is not bool:
+            raise ValueError(f'security: {key} is true or false')
+    length, days = value.get('min_password', MIN_PASSWORD), value.get('password_days', 0)
+    if type(length) is not int or not MIN_PASSWORD <= length <= MAX_MIN_PASSWORD:
+        raise ValueError(f'security: min_password is {MIN_PASSWORD} to {MAX_MIN_PASSWORD} '
+                         'characters')
+    if type(days) is not int or not 0 <= days <= MAX_PASSWORD_DAYS:
+        raise ValueError(f'security: password_days is 1 to {MAX_PASSWORD_DAYS} days, or 0: a '
+                         'password does not grow old')
+    needed = value.get('require_addresses', False)
+    if needed and not systems:
+        raise ValueError('security: require_addresses needs "systems", each with its "addresses"')
+    bare = [system.name for system in systems if not system.addresses] if needed else ()
+    if bare:
+        raise ValueError(f'System {bare[0]} has no "addresses", and "security" requires them '
+                         '(require_addresses)')
+    return SecurityConfiguration(value.get('single_key', True), PasswordRules(length, days), needed)
 
 
 LIBRARY_KEYS = {'tape_directory', 'devices', 'volumes', 'capacity_bytes', 'require_vol1'}
@@ -425,13 +509,17 @@ class FolderUnreached(ValueError):
     the file, and the folder is not to be created: it is tried again."""
 
 
-def _directory(path, value, name=None, storage=None):
+def _directory(path, value, name=None, storage=None, waits=None):
+    """(the folder, whether it was looked at).  waits(name, storage, folder):
+    whether this one is not to be: what it gives is then the path as text."""
     owner = f'Library {name}: ' if name else ''
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f'{owner}Invalid tape_directory')
     directory = Path(value)
     if not directory.is_absolute():
         directory = path.parent / directory
+    if waits is not None and waits(name, storage, directory):
+        return Path(os.path.abspath(directory)), False
     try:
         found = directory.resolve(strict=True)
         is_folder = stat.S_ISDIR(os.stat(found).st_mode)
@@ -450,7 +538,7 @@ def _directory(path, value, name=None, storage=None):
                          + ' (the server does not)') from None
     if not is_folder:
         raise ValueError(f'{owner}tape_directory "{value}" must be a directory')
-    return found
+    return found, True
 
 
 def expand_volumes(entries, allow_empty=False):
@@ -577,21 +665,46 @@ def _systems(value):
     systems, as before; the caller does not call it then.)  Design 91.18:
     and an optional "addresses", 1 to 64 IPv4 or IPv6 addresses or
     networks ("192.0.2.13", "10.1.0.0/16") a HELO naming it may come
-    from."""
+    from.  Design 114: "tls" and "tls_names"."""
     if not isinstance(value, dict) or not 1 <= len(value) <= 32:
         raise ValueError('systems names 1 to 32 z/OS systems: {"SYSA": {}, "SYSB": {}}')
     out = []
     for name, entry in value.items():
         if not isinstance(name, str) or SYSTEM_NAME.fullmatch(name) is None:
             raise ValueError(f'Invalid system name {name!r}: 1-8 of A-Z 0-9 @ # $')
-        if not isinstance(entry, dict) or not set(entry) <= {'sysplex', 'addresses'}:
-            raise ValueError(f'System {name}: an object with optionally "sysplex" and "addresses"')
+        if not isinstance(entry, dict) or not set(entry) <= {'sysplex', 'addresses', 'tls',
+                                                             'tls_names'}:
+            raise ValueError(f'System {name}: an object with optionally "sysplex", "addresses", '
+                             '"tls" and "tls_names"')
         sysplex = entry.get('sysplex')
         if sysplex is not None and (not isinstance(sysplex, str)
                                     or SYSTEM_NAME.fullmatch(sysplex) is None):
             raise ValueError(f'System {name}: invalid sysplex {sysplex!r}: 1-8 of A-Z 0-9 @ # $')
-        out.append(SystemConfiguration(name, sysplex, _addresses(name, entry)))
+        out.append(SystemConfiguration(name, sysplex, _addresses(name, entry),
+                                       *_system_tls(name, entry)))
     return tuple(out)
+
+
+TLS_NAME = re.compile(r'[A-Z0-9.-]{1,64}')
+
+
+def _system_tls(name, entry):
+    """Design 114.17: a system's ("tls", "tls_names").  Without names, those
+    of its certificate are compared with the name of the system."""
+    mode = entry.get('tls', per_drive_tls.OFF)
+    if mode not in per_drive_tls.MODES:
+        raise ValueError(f'System {name}: tls is "off", "optional" or "required"')
+    if 'tls_names' not in entry:
+        return mode, () if mode == per_drive_tls.OFF else (name,)
+    if mode == per_drive_tls.OFF:
+        raise ValueError(f'System {name}: tls_names goes with "tls": "optional" or "required"')
+    names = entry['tls_names']
+    if (not isinstance(names, list) or not 1 <= len(names) <= 8
+            or any(not isinstance(one, str) or not one.isascii()
+                   or TLS_NAME.fullmatch(one.upper()) is None for one in names)):
+        raise ValueError(f'System {name}: tls_names is a list of 1 to 8 names of a certificate, '
+                         'each 1-64 of A-Z 0-9 . -, with no wildcards: ["SYSA.EXAMPLE.COM"]')
+    return mode, tuple(dict.fromkeys(one.upper() for one in names))
 
 
 def _addresses(name, entry):
@@ -650,7 +763,7 @@ def _library_systems(name, data, known, standalone):
     return tuple(value)
 
 
-def _library(path, data, shared, known=None, cloud=None):
+def _library(path, data, shared, known=None, cloud=None, waits=None):
     """One library of the file (design 53a).  Design 69: optional
     "standalone": true for units in no tape library; its devices as any
     library's, its volumes may start empty (the management API registers
@@ -659,7 +772,8 @@ def _library(path, data, shared, known=None, cloud=None):
     RMM settings simply do not apply to it (rmm_agent off, scratch_reclaim
     purges quarantine only: per_drive_server).  Design 91a: "systems",
     the systems it serves (_library_systems), when the file names systems
-    (known).  Design 146: "cloud", which needs the server's (cloud)."""
+    (known).  Design 146: "cloud", which needs the server's (cloud).
+    waits: _directory's."""
     optional = {'library_id', 'drive_type', 'media', 'capacity_mode', 'standalone', 'max_block',
                 'capacity_bytes', 'capacity', 'disk_space', 'scratch_threshold', 'storage',
                 'cloud'}
@@ -720,7 +834,8 @@ def _library(path, data, shared, known=None, cloud=None):
                      ehpct_capacity_bytes=ehpct_capacity,
                      base_media='HPCT' if drive_type == '3590' else 'CST',
                      max_block=max_block)
-    return LibraryConfiguration(_directory(path, data['tape_directory'], name, storage), policy,
+    folder, found = _directory(path, data['tape_directory'], name, storage, waits)
+    return LibraryConfiguration(folder, policy, found=found,
                                 name=name, library_id=library_id, drive_type=drive_type,
                                 eccst_volumes=lists['ECCST'], ehpct_volumes=lists['EHPCT'],
                                 standalone=standalone, systems=systems,
@@ -728,10 +843,40 @@ def _library(path, data, shared, known=None, cloud=None):
                                 **shared)
 
 
-def load_server_configuration(path):
+def library_names(data):
+    """The names in a configuration as it was read, right or not: who works in
+    the folders of some of its libraries only gives the others as `missing` to
+    load_server_configuration, and one that does not answer stops nobody else."""
+    entries = data.get('libraries') if isinstance(data, dict) else None
+    return [entry.get('name') for entry in (entries if isinstance(entries, list) else ())
+            if isinstance(entry, dict)]
+
+
+def nested(one, other):
+    """Whether two folders are the same one, or one of them is in the other."""
+    return one == other or one.is_relative_to(other) or other.is_relative_to(one)
+
+
+def on_network(storage, folder):
+    """Whether the start takes a library for one on network storage: its
+    "storage" says so or, without one, its path of Windows is another machine's
+    share."""
+    return (storage == per_drive_storage.NETWORK
+            or storage is None and per_drive_storage.is_share(folder))
+
+
+def load_server_configuration(path, start=False, missing=()):
     """Design 53a: the libraries of a configuration file (schema 2: they
     are listed under "libraries", with the shared settings at the top).
-    One unit, one volume and one folder belong to a single library."""
+    One unit, one volume and one folder belong to a single library.
+
+    Design 176.1: every folder is looked at, and one that is not there is an
+    error, but for those whose configuration then says found=False and whose
+    path is only compared as text.  start: the server's own start, for which
+    they are all the ones on network storage (on_network): it serves the others
+    while one of them is not there.  Not with "ha", which needs them all.
+    missing: the names of those that a server that runs still waits for, or
+    whose folder is nothing of who asks (library_names)."""
     path = Path(path).resolve(strict=True)
     data = _read(path)
     keys = {'schema_version', 'protocol_version', 'libraries'}
@@ -744,13 +889,19 @@ def load_server_configuration(path):
     if not isinstance(data['libraries'], list) or not data['libraries']:
         raise ValueError('libraries must list at least one library')
     shared = _globals(data)
+    if type(data.get('journal_reads', False)) is not bool:
+        raise ValueError('journal_reads is true or false')
     ha = _ha(data['ha']) if 'ha' in data else None          # design 103, S3
     cloud = cloud_configuration(data.get('cloud'), path.parent)
     # Design 91a (91.6): "systems" at the top names the z/OS systems; then
     # every library names its own.  Absent, everything is as before.
     systems = _systems(data['systems']) if 'systems' in data else ()
     known = tuple(system.name for system in systems) if 'systems' in data else None
-    libraries = tuple(_library(path, entry, shared, known, cloud) for entry in data['libraries'])
+
+    def waits(name, storage, folder):
+        return name in missing or start and ha is None and on_network(storage, folder)
+    libraries = tuple(_library(path, entry, shared, known, cloud, waits)
+                      for entry in data['libraries'])
     names, ids, devices, volumes, folders = set(), set(), set(), set(), []
     for lib in libraries:
         if lib.name in names:
@@ -774,10 +925,8 @@ def load_server_configuration(path):
         if volumes & lib.policy.volumes:
             raise ValueError(f'Library {lib.name}: a volume is already in another library')
         volumes |= lib.policy.volumes
-        for other in folders:
-            if (lib.tape_directory == other or lib.tape_directory.is_relative_to(other)
-                    or other.is_relative_to(lib.tape_directory)):
-                raise ValueError(f'Library {lib.name}: its folder is another library\'s')
+        if any(nested(lib.tape_directory, other) for other in folders):
+            raise ValueError(f'Library {lib.name}: its folder is another library\'s')
         folders.append(lib.tape_directory)
     if systems:
         idle = [system.name for system in systems
@@ -790,7 +939,13 @@ def load_server_configuration(path):
                                         if 'logging' in data else None),
                                restart_commands=(_service(data['service'])
                                                  if 'service' in data else ()),
-                               cloud=cloud)
+                               cloud=cloud,
+                               metrics=(_metrics(data['metrics'], path)
+                                        if 'metrics' in data else None),
+                               alerts=alerts_configuration(data.get('alerts'), path.parent),
+                               security=(_security(data['security'], systems)
+                                         if 'security' in data else SecurityConfiguration()),
+                               journal_reads=data.get('journal_reads', False))
 
 
 def systems_session_bound(libraries, systems):
@@ -818,7 +973,7 @@ def check_session_limit(libraries, systems):
                          'or one server a system')
 
 
-def save_server_configuration(path, data, before_replace=None):
+def save_server_configuration(path, data, before_replace=None, missing=()):
     """Design 53c: write a new configuration only if it loads (every check
     of load_server_configuration, the folders included): a temporary file
     beside it, then a rename; the previous one kept as .prev.  before_replace
@@ -827,12 +982,13 @@ def save_server_configuration(path, data, before_replace=None):
     On any error nothing is replaced.  D65: both files reach the disk before
     the rename that names the configuration.  HA2 (design 103 phase 2): both
     through per_drive_fence.write_atomic, the temporary names its own (no
-    fixed .new), the .prev written whole too."""
+    fixed .new), the .prev written whole too.  missing: the libraries whose
+    folders are not looked at (load_server_configuration)."""
     import per_drive_fence as fence
     path = Path(path).resolve(strict=True)
 
     def verify(temporary):
-        config = load_server_configuration(temporary)
+        config = load_server_configuration(temporary, missing=missing)
         if before_replace is not None:
             before_replace(config)
         fence.write_atomic(path.with_name(path.name + '.prev'), reading.read_bytes(path))

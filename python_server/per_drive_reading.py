@@ -68,6 +68,8 @@ _TRIES = 3                          # of the open of a file that is there and is
 LASTING = frozenset((errno.EROFS, errno.EACCES, errno.EPERM, errno.ENOENT, errno.ENOTDIR,
                      errno.EISDIR, errno.ELOOP, errno.ENAMETOOLONG))
 _NO_NAME = 123                      # ERROR_INVALID_NAME: an EINVAL, as those of the network
+# ERROR_NOT_READY, ERROR_SHARING_VIOLATION and ERROR_LOCK_VIOLATION: they go by themselves.
+_HELD = frozenset({21, 32, 33})
 
 
 def gone(exc):
@@ -171,11 +173,31 @@ def entries(folder):
     raise unreached(folder)                     # it is there, and it is not listed
 
 
+def _held(exc):
+    """Whether an EACCES is of a file that another program holds for itself,
+    or of a disk that is not ready.  open() on Windows gives it for them, for
+    one that has no permission and for a damaged disk, without the code of the
+    system: the system is asked again."""
+    if os.name != 'nt':
+        return False
+    if exc.winerror is not None or not isinstance(exc.filename, str):
+        return exc.winerror in _HELD
+    import _winapi
+    try:
+        _winapi.CloseHandle(_winapi.CreateFile(
+            os.fspath(exc.filename), _winapi.GENERIC_READ, 0x7, 0, _winapi.OPEN_EXISTING, 0, 0))
+    except OSError as again:
+        return again.winerror in _HELD
+    return True                                 # it is let now
+
+
 def passing(exc, folder):
     """Whether this error of a library's folder may go by itself, so that a
     start is tried again: not one that stays until somebody mends it, and
     'not found' only when neither the folder nor one above it is there to
     say so (a file server that is not reached, a drive not connected yet)."""
+    if exc.errno == errno.EACCES:
+        return _held(exc)
     if not isinstance(exc, FileNotFoundError):
         return exc.errno not in LASTING and getattr(exc, 'winerror', None) != _NO_NAME
     folder = Path(folder)

@@ -18,6 +18,9 @@ see acknowledged.  A torn last line (a crash during a write, never
 acknowledged) is left as it is: the next write starts a new segment whose
 first line says so.  Tape service never depends on the audit trail.
 
+Design 189: a month that the site had archived (per_drive_archive) is read and
+proved as the others; the server never writes in it again.
+
 Design 91a (07-11, 91.13 question 9: one journal): with a server of several
 z/OS systems each record carries its "system" (the one of the session that
 sent it) and is stored once per (system, ring epoch, unit, sequence
@@ -37,7 +40,9 @@ import struct
 import threading
 import time
 
+import per_drive_archive as archive
 import per_drive_fence as fence
+import per_drive_journals as journals
 import per_drive_reading as reading
 from per_drive_bounded import Bounded
 from per_drive_durability import canonical
@@ -71,7 +76,10 @@ V_TIOT, V_JSAB, V_JFCB, V_TEPE = 0x80, 0x40, 0x20, 0x10
 ABEND_FLAGS = 0x0C          # TEPMSAB, TEPMAB
 TOD_UNIX = 2208988800       # seconds from 1900 (the TOD epoch) to 1970
 NAME = re.compile(r'etape-audit-(\d{6})(?:\.(\d+))?\.jsonl')
-TAIL = 65536
+# What a start reads of the last file, for the records that the STC may send
+# again: more than the lines of use (design 190) that a stop with every unit
+# of a big installation mounted leaves after them.
+TAIL = 1 << 20
 
 
 def _text(raw):
@@ -183,8 +191,15 @@ def log_line(entry):
         [f'{key}={show(entry[key])}' for key in keys if key in entry])
 
 
+LINE = re.compile(rb'\{"record":(\{.*\}),"sha256":"([0-9a-f]{64})"\}\n', re.DOTALL)
+
+
 def _parse(line):
     """The record of one journal line, or ValueError."""
+    match = LINE.fullmatch(line)
+    if match is not None and hashlib.sha256(match[1]).hexdigest() == match[2].decode():
+        # The bytes that were signed as they were written: a third of the time.
+        return json.loads(match[1]), match[2].decode()
     envelope = json.loads(line)
     if not isinstance(envelope, dict) or set(envelope) != {'record', 'sha256'}:
         raise ValueError('Invalid audit envelope')
@@ -206,20 +221,50 @@ def _files(folder):
     return [path for _, path in sorted(found)]
 
 
+def _shown(record):
+    """D57: a line written before the fix keeps what the exit sent (the journal
+    is chained, never rewritten); shown as no volume."""
+    if record.get('volume') is not None and volume_or_none(record['volume']) is None:
+        return dict(record, volume=None, volume_raw=record['volume'])
+    return record
+
+
+# Design 189: the audit, for who looks for something in it.
+JOURNAL = journals.Kind('audit', NAME, 'received', lambda line: _parse(line)[0],
+                        lambda line: json.loads(line)['record'], _shown, chained=True)
+
+
 def verify(directory):
-    """Check every line of every journal file in order; the number of
-    records, or ValueError.  A torn last line of a file is allowed (it was
-    never acknowledged)."""
-    previous, count = '0' * 64, 0
-    for path in _files(state_dir(directory) / 'audit'):
-        data = reading.read_bytes(path)
-        lines = data.split(b'\n')
-        for line in lines[:-1]:
-            record, digest = _parse(line + b'\n')
+    """The number of records of the chain, which is whole, or ValueError
+    (checked())."""
+    return checked(directory)[0]
+
+
+def checked(directory):
+    """Check every line of every journal file in order: (the records, {month:
+    how many of them only the seal of a month that is not here says}), or
+    ValueError.  A torn last line of a file is allowed (it was never
+    acknowledged)."""
+    previous, count, away = '0' * 64, 0, {}
+    for source in archive.sources(state_dir(directory) / 'audit', JOURNAL, strict=True):
+        name, seal = source.path.name, getattr(source, 'seal', None)
+        if source.window is None:
+            if seal['first'] is None:
+                continue
+            if (seal['first']['previous'], seal['first']['n']) != (previous, count + 1):
+                raise ValueError(f'Audit chain broken in the seal of {name}')
+            away[source.key[0]] = away.get(source.key[0], 0) + seal['last']['n'] - count
+            previous, count = seal['last']['sha256'], seal['last']['n']
+            continue
+        for line in journals.lines(source):
+            record, digest = _parse(line)
             if record.get('previous') != previous or record.get('n') != count + 1:
-                raise ValueError(f'Audit chain broken in {path.name} at line {count + 1}')
+                raise ValueError(f'Audit chain broken in {name} at line {count + 1}')
             previous, count = digest, count + 1
-    return count
+        if seal and seal['last'] and (seal['last']['sha256'],
+                                      seal['last']['n']) != (previous, count):
+            raise ValueError(f'{name}: its seal does not say its last record')
+    return count, away
 
 
 class MountLog:
@@ -294,20 +339,31 @@ class AuditJournal:
         self.mounts = MountLog()    # the MNTS the server saw, for ETP2 MOUNT
         self.failed = None
         self.again = False          # the failure may have passed: _ready() looks
+        self.unasked = False        # it was at the start, and no write has looked since
+        self.on_gap = None          # design 175: told each GAP that is stored; it never raises
+        self.on_record = None       # design 190: and this one each other record; nor does it
+        # Of the events() that failed last: {the hash of each line: how many of
+        # them are in the file if it is}, and how many _recover() found there.
+        self.tried, self.there = {}, 0
         try:
             self._recover()
-        except OSError as exc:
-            if not reading.passing(exc, self.folder):
+        except (OSError, journals.Damaged) as exc:
+            if isinstance(exc, OSError) and not reading.passing(exc, self.folder):
                 raise
             self.failed, self.again = f'it could not be read at the start: {exc}', True
+            self.unasked = True
             logging.error('ETP2 audit journal %s: %s', self.folder, self.failed)
 
     def _ready(self):
         """Before a write, under self.lock: OSError after one that failed.
         But an append on NFS 4 also fails, once, when a silence of the NAS
         took its lock (D223): what the file has now says how to go on."""
+        self.unasked = False
         if self.again:
-            self._recover()
+            try:
+                self._recover()
+            except journals.Damaged as exc:
+                raise OSError(f'Audit journal: {exc}') from exc
             self.failed, self.again = None, False
         if self.failed:
             raise OSError(f'Audit journal write failed earlier: {self.failed}')
@@ -334,12 +390,18 @@ class AuditJournal:
                     continue
                 found = True
                 self.previous, self.count = digest, record['n']
+                self.there = max(self.there, self.tried.get(digest, 0))
                 if 'seq' in record and 'epoch' in record:
                     key = _key(record.get('system'), record['epoch'], record['device'])
                     last = record['seq'] + max(record.get('lost', 1), 1) - 1
                     self.high[key] = max(self.high.get(key, 0), last)
             if found:
-                break
+                return
+        for source in reversed(archive.sources(self.folder, JOURNAL, strict=True)):
+            seal = getattr(source, 'seal', None)        # no file has a line: the last seal
+            if seal and seal['last']:
+                self.previous, self.count = seal['last']['sha256'], seal['last']['n']
+                return
 
     def _write(self, entries, now, high):
         """Chain, write and fsync `entries` (under self.lock)."""
@@ -365,42 +427,64 @@ class AuditJournal:
         system's: {"event": kind, fields..., "received"}, chained and
         fsynced like the records.  Never raises: the tape service does not
         depend on it (a failure is logged)."""
+        return self.events(kind, (fields,), once=True)
+
+    def events(self, kind, many, once=False):
+        """Design 190: several events of a kind in one write, as event().  A
+        write that fails may have left them in the file, all or some: who
+        gives the same ones again, after a False, does not have them twice
+        (once: nobody will)."""
         try:
             with self.lock:
                 self._ready()
-                now = self.clock()
+                now, there = self.clock(), 0 if once else self.there
                 received = datetime.datetime.fromtimestamp(now, datetime.timezone.utc).strftime(
                     '%Y-%m-%dT%H:%M:%S.%fZ')
-                entries = []
-                if self.note:
-                    entries.append(dict(event='JOURNAL', note=self.note, received=received))
-                entries.append(dict(fields, event=kind, received=received))
-                self._write(entries, now, dict(self.high))
+                entries = [dict(fields, event=kind, received=received) for fields in many[there:]]
+                if entries:
+                    note = ([dict(event='JOURNAL', note=self.note, received=received)]
+                            if self.note else [])
+                    try:
+                        self._write(note + entries, now, dict(self.high))
+                    except OSError:
+                        if not once:
+                            self.tried = {hashlib.sha256(canonical(entry)).hexdigest(): place
+                                          for place, entry in enumerate(entries, there + 1)}
+                        raise
+                if not once:
+                    self.tried, self.there = {}, 0
         except Exception as exc:
             logging.error('ETP2 audit event %s not saved: %s', kind, exc)
             return False
-        logging.info('ETP2 AUDT event=%s %s', kind,
-                     ' '.join(f'{k}={"-" if v is None else v}' for k, v in fields.items()))
+        for fields in many:
+            logging.info('ETP2 AUDT event=%s %s', kind,
+                         ' '.join(f'{k}={"-" if v is None else v}' for k, v in fields.items()))
         return True
 
     def _target(self, now):
         month = datetime.datetime.fromtimestamp(now, datetime.timezone.utc).strftime('%Y%m')
-        same = [p for p in _files(self.folder) if NAME.fullmatch(p.name).group(1) == month]
-        if not same:
-            return self.folder / f'etape-audit-{month}.jsonl'
-        last = same[-1]
-        if not self.note:
-            return last
-        k = int(NAME.fullmatch(last.name).group(2) or 0) + 1
-        return self.folder / f'etape-audit-{month}.{k}.jsonl'
+        files = _files(self.folder)
+        same = [p for p in files if NAME.fullmatch(p.name).group(1) == month]
+        # The last of all was never archived; an earlier one, of a clock put back, may be.
+        if same and not self.note and (same[-1] is files[-1]
+                                       or not archive.sealed(self.folder, same[-1].name)):
+            return same[-1]
+        k = int(NAME.fullmatch(same[-1].name).group(2) or 0) + 1 if same else 0
+        while True:
+            name = f'etape-audit-{month}{f".{k}" if k else ""}.jsonl'
+            if not archive.sealed(self.folder, name):   # a clock put back to an archived month
+                return self.folder / name
+            k += 1
 
     def known(self, epoch, record, system=None):
         """Whether `record` (one of an AUDT of ring `epoch`, of `system`) is
         already stored whole: record() would leave it out as sent again.
-        It reads only (the remount loop guard's, per_drive_service)."""
-        with self.lock:
-            last = record['seq'] + max(record.get('lost', 1), 1) - 1
-            return last <= self.high.get(_key(system, f'{epoch:016X}', record['device']), 0)
+        It reads only (the remount loop guard's, per_drive_service), and
+        without the lock: a write in a folder that does not answer keeps it,
+        and who asks is the session of an AUDT, before the time that D208
+        gives it.  A write changes `high` whole."""
+        last = record['seq'] + max(record.get('lost', 1), 1) - 1
+        return last <= self.high.get(_key(system, f'{epoch:016X}', record['device']), 0)
 
     def record(self, via, epoch, records, system=None):
         """Store the new ones of `records` (one AUDT frame) durably; the
@@ -447,27 +531,43 @@ class AuditJournal:
                 logging.warning('ETP2 AUDT journal %s', entry['note'])
             else:
                 logging.info('%s', log_line(entry))
+                if entry['event'] == 'GAP' and self.on_gap is not None:
+                    self.on_gap(entry)
+                elif self.on_record is not None:
+                    self.on_record(entry)
                 line = self.mounts.audited(entry)
                 if line:
                     logging.info('%s', line)
         return len(records)
 
 
-def entries(directory):
-    """Every journal record in order (no check: verify() does that)."""
-    for path in _files(state_dir(directory) / 'audit'):
-        for line in reading.read_bytes(path).split(b'\n')[:-1]:
-            try:
-                yield _parse(line + b'\n')[0]
-            except ValueError:
-                continue
+def entries(directory, missing=None):
+    """Every journal record in order (no check: verify() does that).  missing:
+    a set that gets the months that were archived and are not here, or cannot be
+    read; without it, one that cannot be read is an error (journals.Damaged)."""
+    for source in archive.sources(state_dir(directory) / 'audit', JOURNAL):
+        month = source.key[0]
+        if source.window is None:
+            if missing is not None:
+                missing.add(month)
+            continue
+        try:
+            for line in journals.lines(source):
+                try:
+                    yield _parse(line)[0]
+                except ValueError:
+                    continue
+        except journals.Damaged:
+            if missing is None:
+                raise
+            missing.add(month)
 
 
-def mounts(directory):
+def mounts(directory, missing=None):
     """The mounts of the journal: per unit, a run of records with the same
-    ring epoch, mgen and volume."""
+    ring epoch, mgen and volume.  missing: as of entries()."""
     out, current = [], {}
-    for record in entries(directory):
+    for record in entries(directory, missing):
         if record.get('event') not in ('START', 'END'):
             continue
         key = (record['epoch'], record['mgen'], record['volume'])
@@ -511,30 +611,53 @@ def mount_line(group):
 def main(argv=None):
     """verify DIR: check the chain; show [--job J] [--volume V] DIR: the
     records, as the server logs them; mounts [--job J] [--volume V] DIR:
-    one line per mount.  DIR is the tape folder."""
+    one line per mount.  DIR is the tape folder.  It ends with 1 when the chain
+    is broken, or when it could not look at a month or at DIR, which it says;
+    and with 2 when DIR has no journal: a chain of nothing is not a good one."""
     import argparse
+    import sys
     parser = argparse.ArgumentParser(prog='per_drive_audit')
     parser.add_argument('action', choices=('verify', 'show', 'mounts'))
     parser.add_argument('--job')
     parser.add_argument('--volume')
     parser.add_argument('directory')
     args = parser.parse_args(argv)
+    try:
+        there = reading.present(state_dir(args.directory) / 'audit')
+    except OSError as exc:
+        print(f'{args.directory} could not be looked at: {exc}', file=sys.stderr)
+        return 1
+    if not there:
+        print(f'{args.directory} has no audit journal: give the tape folder of the first library',
+              file=sys.stderr)
+        return 2
     if args.action == 'verify':
         try:
-            print(f'{verify(args.directory)} records, chain OK')
+            count, away = checked(args.directory)
+            print(f'{count} records, chain OK' + (
+                f'; {sum(away.values())} of them by the seals of months that are not here: '
+                f'{", ".join(sorted(away))}' if away else ''))
             return 0
         except ValueError as exc:
             print(f'BROKEN: {exc}')
             return 1
+    missing = set()
+
+    def ended():
+        if not missing:
+            return 0
+        print(f'These months were archived and are not here, or cannot be read, and were not '
+              f'looked at: {", ".join(sorted(missing))}', file=sys.stderr)
+        return 1
     if args.action == 'mounts':
-        for group in mounts(args.directory):
+        for group in mounts(args.directory, missing):
             if args.job and args.job not in group['jobs']:
                 continue
             if args.volume and args.volume != group['volume']:
                 continue
             print(mount_line(group))
-        return 0
-    for record in entries(args.directory):
+        return ended()
+    for record in entries(args.directory, missing):
         if 'seq' not in record:
             continue
         if args.job and record.get('job') != args.job:
@@ -542,7 +665,7 @@ def main(argv=None):
         if args.volume and record.get('volume') != args.volume:
             continue
         print(log_line(record))
-    return 0
+    return ended()
 
 
 if __name__ == '__main__':

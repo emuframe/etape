@@ -1,6 +1,7 @@
 """Version-2 command state per connection; no network or IBM calls here."""
 import contextlib
 from dataclasses import replace
+from functools import partial
 import ipaddress
 import json
 import logging
@@ -27,16 +28,21 @@ import per_drive_audit
 import per_drive_cloudstate as cloudstate
 import per_drive_fence as fence
 import per_drive_lab
+import per_drive_progress as progress
 import per_drive_rmmflow
 import per_drive_scratchsync
+import per_drive_uses
 from per_drive_ownership import OwnershipError, RecallNeeded, unit_key, unit_label
 from per_drive_durability import RecoveryRequired
 from per_drive_policy import EligibilityError
+from per_drive_room import WriteRefused
 from per_drive_store import StoreUnavailable
+from per_drive_awaited import AwaitedLibrary
 from per_drive_bounded import GIVE_UP, NotNow, bounded
 from per_drive_drain import HandOver
 from per_drive_remount import AUDIT_SLOW_S, Unproven
 from per_drive_times import utc_stamp
+from per_drive_tls import refusal as tls_refusal
 
 
 class RequestError(ValueError):
@@ -56,6 +62,33 @@ class InTheCloud(RequestError):
 class BeingRead(InTheCloud):
     """D239: a mount not done yet, for the volume is read whole first, after
     its folder failed: z/OS asks again, as for one that comes from the cloud."""
+
+
+class CameBack(InTheCloud):
+    """Design 188: a scratch mount not done, for an old image of the volume came
+    back from quarantine and RMM still has it as scratch: z/OS takes another
+    candidate (1)."""
+
+
+class LibraryMissing(InTheCloud):
+    """Design 176.4: a mount not done, for its library is not open.  quiet: the
+    log has said it already a moment ago."""
+
+    def __init__(self, status, text, quiet=False):
+        super().__init__(status, text)
+        self.quiet = quiet
+
+
+class DiskTooFull(InTheCloud):
+    """Design 180: a new scratch mount not done, for the disk of its library is
+    over refuse_scratch_percent.  Status 1, as of a library that is missing:
+    DFSMSrmm keeps the volume scratch and z/OS takes another candidate."""
+
+
+class LibraryOpened(HandOver):
+    """Design 176.4: this session began while its library was missing, and it
+    is open now: the session ends with no answer and its unit begins another
+    one, which finds it.  A mount that waited is asked for again there."""
 
 
 # FD2 (08-10): a compressed WBAS entry the server refuses is kept for
@@ -290,16 +323,21 @@ def _test_refuse_read(session, frame, volume, base):
     return True
 
 
-def _mount_job(raw):
-    """' job=... jobid=... user=...' of a MNTS (EBCDIC, 8 bytes each); a
-    field of zeros or blanks is left out."""
-    out = ''
+def _job_names(raw):
+    """{'job', 'jobid', 'user'} of a MNTS (EBCDIC, 8 bytes each); a field of
+    zeros or blanks is left out."""
+    out = {}
     for name, value in zip(('job', 'jobid', 'user'), (raw[0:8], raw[8:16], raw[16:24])):
         text = value.rstrip(b'\x00\x40').decode('cp500')
         text = ''.join(c if c.isprintable() and c != ' ' else '?' for c in text)
         if text:
-            out += f' {name}={text}'
+            out[name] = text
     return out
+
+
+def _mount_job(raw):
+    """' job=... jobid=... user=...' of a MNTS, for its log lines."""
+    return ''.join(f' {name}={text}' for name, text in _job_names(raw).items())
 
 
 def _label_text(label):
@@ -312,12 +350,16 @@ class DriveService:
     def __init__(self, store, session_handoff_timeout=0):
         self.store = store
         self.router = None          # design 53a: the LibraryRouter behind the HELO
+        self.refused = None         # D272: its listener's RefusalLimiter, of the HELOs
         self.session_handoff_timeout = session_handoff_timeout
         # Design 103 (phase 1, HA103 4.3): the STCK of this session's HELO
         # (bytes 0-7 of a system's identity), and how long this HELO may
         # wait for a session of its unit that it superseded to retire.
         self.helo_stamp = None
         self.supersede_wait = 0
+        # Design 114: what its TLS connection has proved (per_drive_tls.Secured);
+        # None: it is in clear.  The listener sets it before the HELO.
+        self.secured = None
         self.token = None
         self.device = None
         self.next_request = 1
@@ -353,6 +395,7 @@ class DriveService:
         # this mount, said to the guard at its UMNT.
         self.mount_reads = 0        # its read windows (RABS) so far
         self.mount_used = False     # written, positioned or read past the first ones
+        self.use = None             # design 190: this mount, for who asks (per_drive_uses.Use)
 
     @property
     def unit(self):
@@ -370,6 +413,7 @@ class DriveService:
             self._release_unclaimed(rejected=False)     # a lost session, not z/OS
             if self.token is not None:
                 try:
+                    self._use_ends('lost')
                     self.store.disconnect(self.token)
                 except Exception as exc:
                     # Fence requests before retiring; retain failure even if a
@@ -470,6 +514,13 @@ class DriveService:
         except RequestError as exc:
             status, payload = 5, str(exc).encode('ascii')[:256]
             failure = exc
+        except WriteRefused as exc:
+            # D279 (design 180): its volume is good and stays free.  The unit
+            # ends its job, as with any refused write; the session, for what
+            # may be already on its way.
+            status, payload = 5, str(exc).encode('ascii')
+            failure = exc
+            self.close_after_response = True
         except ProtocolError:
             raise                           # the protocol's own: closes, as before
         except ValueError as exc:
@@ -493,6 +544,7 @@ class DriveService:
             # it must never run after a failure (each batch truncates the
             # tape behind it): the session ends with this answer.
             self.close_after_response = True
+        self._mount_refused(frame, status, payload, failure)
         self._log_mount_result(frame, status, failure)
         self._log_failure(frame, status, failure)
         return replace(frame, response=True, status=status, payload=payload)
@@ -511,7 +563,7 @@ class DriveService:
                          frame.device, frame.mount, volume, capacity << 10, capacity)
 
     def _log_mount_result(self, frame, status, failure=None):
-        if frame.command != b'MNTS':
+        if frame.command != b'MNTS' or getattr(failure, 'quiet', False):
             return
         try:
             length = len(frame.payload)
@@ -625,10 +677,10 @@ class DriveService:
             args = [frame.command.decode('ascii', 'replace'), frame.device,
                     frame.mount, frame.request, status,
                     'Y' if self.close_after_response else 'N', cause]
-            system = self.system
+            system, router = self.system, self.router or self.store
             if system is None and frame.command == b'HELO':
                 # Design 91a: the system a refused HELO named (none: '-').
-                systems = getattr(self.router or self.store, 'systems', None)
+                systems = getattr(router, 'systems', None)
                 if isinstance(systems, dict) and systems:
                     system = helo_system(frame) or '-'
             if system is not None:
@@ -638,7 +690,17 @@ class DriveService:
                     # Design 91.18: where it came from (the address list)
                     text += ' peer=%s'
                     args.append(_peer(self.peer))
-            logging.warning(text, *args, exc_info=(failure if status == 4 else None))
+                    if self.secured is not None:
+                        text += ' %s'
+                        args.append(self.secured.describe())
+            shown = failure if status == 4 else None
+            if frame.command == b'HELO' and self.refused is not None:
+                who = self.peer[0] if isinstance(self.peer, tuple) and self.peer else '-'
+                self.refused.refused(dict(
+                    client=f'address={who} system={system or "-"} cause={cause}', status=status,
+                    line=(text, args, shown)))
+                return
+            logging.warning(text, *args, exc_info=shown)
         except Exception:
             # Diagnostics never change the response or the session.
             pass
@@ -664,7 +726,7 @@ class DriveService:
 
     @staticmethod
     def _log_mount_abort(frame, exc):
-        if frame.command != b'MNTS':
+        if frame.command != b'MNTS' or isinstance(exc, LibraryOpened):
             return
         try:
             logging.error('ETP2 MNTS abort device=%04X mount=%d volume_hex=%s error=%s',
@@ -676,6 +738,7 @@ class DriveService:
     def _dispatch(self, frame):
         command, payload = frame.command, frame.payload
         if command == b'HELO':
+            arrived = time.time()       # design 181.5: before any wait for the unit
             # The STC and the server are of one level: a HELO carries its
             # capability word (Frame.validate: 4 bytes or none); one
             # without it is refused here, before a session exists.
@@ -688,8 +751,7 @@ class DriveService:
             systems = getattr(self.store, 'systems', None)      # a LibraryRouter's
             if not isinstance(systems, dict):
                 systems = {}
-            system = (self._helo_system(frame, requested, systems, self.peer)
-                      if systems else None)
+            system = self._identified(frame, requested, systems) if systems else None
             # Design 53a: behind a LibraryRouter the unit's library (the
             # control view for 0600) is this session's store from here on.
             # Design 69: CAP_STANDALONE when the server (every library, read
@@ -716,8 +778,17 @@ class DriveService:
             self.device = frame.device
             if system is not None:
                 self.router.note_helo(system, frame.device, self.peer)
-                logging.info('ETP2 HELO device=%04X system=%s peer=%s', frame.device, system,
-                             _peer(self.peer))
+                if self.secured is None:
+                    logging.info('ETP2 HELO device=%04X system=%s peer=%s', frame.device, system,
+                                 _peer(self.peer))
+                else:
+                    logging.info('ETP2 HELO device=%04X system=%s peer=%s %s', frame.device,
+                                 system, _peer(self.peer), self.secured.describe())
+                    self.router.etp2_tls.accepted(system, self.secured, self.peer,
+                                                  f'{frame.device:04X}')
+            clocks = getattr(self.router, 'clocks', None)
+            if clocks is not None:
+                clocks.hello(system, self.helo_stamp, arrived)
             # P16b (design 29.4.2): requested capabilities -> accepted subset.
             accepted = requested & CAPABILITIES
             if system is None:
@@ -826,7 +897,8 @@ class DriveService:
         args = self.owner, self.volume
         if command == b'UMNT':
             zos = unmount_signal(payload)
-            self.store.unmount(*args)
+            size = self.store.unmount(*args)
+            self._use_ends('unloaded', size)
             if self.verify:
                 self._remount_note('unmounted', self.unit, self.volume, self.mount_used, zos)
             self._log_unload(frame, zos)
@@ -913,6 +985,13 @@ class DriveService:
         if self.system is not None:
             self._require_own_volume(frame, volume)     # design 91a
         _test_refuse_mount(volume)
+        if isinstance(self.store, AwaitedLibrary):
+            raise self._library_missing(frame, flags, volume)
+        if flags & MNTS_SCRATCH and self.router is not None:
+            full = self.router.no_scratch(self.store)
+            if full is not None:
+                self.store.policy.require_volume(volume)    # 5: it will never be served
+                raise DiskTooFull(1, full)
         # Design 146.9: before anything counts this as a mount; the store
         # looks again, under the volume's ownership.
         require_image = getattr(self.store, 'require_image', None)
@@ -929,6 +1008,13 @@ class DriveService:
                             f'{volume} IS BEING READ WHOLE: ITS FOLDER HAD FAILED')
         self._refuse_remount_loop(frame, volume)
         catalog = getattr(self.store, 'standalone', None)
+        admit = {}
+        if flags & MNTS_SCRATCH and catalog is None and hasattr(
+                getattr(self.store, 'scratch', None), 'came_back'):
+            self._still_scratch(volume)
+            # And again when it is this mount's turn: it may wait for the very
+            # order that brings the image back.
+            admit = {'admit': partial(self._still_scratch, volume)}
         try:
             if catalog is not None:
                 # Design 69: a scratch mount takes a SCRATCH volume
@@ -937,7 +1023,7 @@ class DriveService:
                 # as for any library.  Design 91a: the unit is (system,
                 # device) in a shared library.
                 catalog.admit(volume, self.unit, bool(flags & MNTS_SCRATCH))
-            owner = self.store.mount(self.token, frame.mount, volume, mode)
+            owner = self.store.mount(self.token, frame.mount, volume, mode, **admit)
         except RecallNeeded as exc:
             raise self._recall(frame, flags, volume, exc) from exc
         except OwnershipError as exc:
@@ -950,6 +1036,10 @@ class DriveService:
                                          f'UNIT {holder[1]:04X}') from exc
             raise
         self.owner, self.volume, self.mode = owner, volume, mode
+        if self.mount_job:
+            self.store.catalog.note_job(self.token, dict(
+                item.split('=', 1) for item in self.mount_job.split()))     # design 187
+        self._use_begins(frame, volume, mode)
         self.mount_reads, self.mount_used = 0, False
         if self.verify:
             self._remount_note('mounted', self.unit, volume, self.mount_job, self.mount_label)
@@ -963,9 +1053,10 @@ class DriveService:
                                       and bool(flags & MNTS_SCRATCH))
         else:
             self._claim(volume, mode, flags)
-            # D98 (#360): a specific write-enabled mount is stamped at
-            # its first accepted WBAS (_stamp); a scratch one already is.
-            self.unstamped = volume if mode == 'W' and not flags else None
+        # D98 (#360): a specific write-enabled mount is stamped at its first
+        # accepted WBAS (_stamp); a scratch one already is, or is claimed then.
+        self.unstamped = (volume if mode == 'W' and not flags and self.unclaimed is None
+                          else None)
         self.cartridge_end_said = 0
         meta = self.store.mount_metadata(owner, volume)
         meta, skewed = _test_skew_count(volume, meta)
@@ -975,6 +1066,48 @@ class DriveService:
                             frame.device, frame.mount, volume, skewed)
         self._log_big_capacity(frame, volume, meta)
         return meta
+
+    def _still_scratch(self, volume):
+        """Design 188: RMM's scratch volume is not one for the server."""
+        if self.store.scratch.came_back(volume):
+            raise CameBack(1, f'{volume} IS NOT SCRATCH: ITS IMAGE CAME BACK FROM QUARANTINE '
+                              '(CORRECT ITS STATUS IN RMM)')
+
+    # -- the uses of the units (design 190) ------------------------------------
+    def _tell_uses(self, tell):
+        """tell(uses, the unit, its library) to the server's Uses; what fails
+        here changes no answer to z/OS."""
+        uses = getattr(self.router, 'uses', None)
+        if uses is None:
+            return None
+        try:
+            library = next((config.name for config, store in self.router.libraries
+                            if store is self.store), None)
+            return tell(uses, (self.system, f'{self.device:04X}'), library)
+        except Exception:
+            logging.exception('ETAPE: the use of a unit was not noted')
+            return None
+
+    def _use_begins(self, frame, volume, mode):
+        whole = len(frame.payload) == 33        # 7: the remount of a read recovery
+        self.use = self._tell_uses(lambda uses, unit, library: uses.mounted(
+            unit, library, volume, mode, _job_names(frame.payload[8:32]) if whole else None,
+            self.store.image_size(volume), again=not whole))
+
+    def _use_ends(self, how, size=None):
+        use, self.use = self.use, None
+        if use is not None:
+            self._tell_uses(lambda uses, unit, library: uses.ended(
+                use, how, self.store.image_size(use.volume) if size is None else size))
+
+    def _mount_refused(self, frame, status, answer, failure):
+        volume = frame.payload[:6]
+        if frame.command == b'MNTS' and len(frame.payload) in MNTS_LENGTHS and volume.isalnum():
+            why = (per_drive_uses.WAITS.get(type(failure).__name__) if status == STATUS_RECALLING
+                   else None)
+            self._tell_uses(lambda uses, unit, library: uses.refused(
+                unit, library, volume.decode('ascii'), status, answer.decode('ascii', 'replace'),
+                _job_names(frame.payload[8:32]), why))
 
     def _recall(self, frame, flags, volume, exc):
         """Design 146.9: the answer to the mount of a volume that is only in
@@ -995,6 +1128,29 @@ class DriveService:
             logging.exception('ETAPE cloud: the recall of %s could not be asked for', volume)
             state, text = cloudstate.REFUSED, f'{exc}: RECALL NOT STARTED ({type(error).__name__})'
         return InTheCloud(STATUS_RECALLING if state == cloudstate.RECALLING else 5, text)
+
+    def _library_missing(self, frame, flags, volume):
+        """Design 176.4: the answer to a mount of a library that is not open.
+        A volume of it waits (7) for as long as it takes, as in a library that
+        is switched off.  A scratch mount does not (1: z/OS takes another
+        candidate, and this one another day), nor does the remount of a read
+        recovery (7 bytes), which repeats a 1 and only that."""
+        library = self.store
+        self._begin_again()
+        library.policy.require_volume(volume)       # 5: it will never be served
+        if flags & MNTS_SCRATCH:
+            return LibraryMissing(1, library.answer())
+        return LibraryMissing(STATUS_RECALLING if len(frame.payload) == 33 else 1,
+                              library.answer(), quiet=not library.says(volume))
+
+    def _begin_again(self):
+        """Design 176.4: LibraryOpened when this session began in a library
+        that was missing and is open now."""
+        library = self.store
+        if isinstance(library, AwaitedLibrary) and library.opened:
+            logging.info('ETAPE LIBRARY %s IS OPEN: THE SESSION OF UNIT %s BEGINS AGAIN',
+                         library.name, unit_label(self.unit))
+            raise LibraryOpened(f'LIBRARY {library.name} IS OPEN')
 
     # -- the remount loop guard (per_drive_remount) ---------------------------
     def _remount_guard(self):
@@ -1170,11 +1326,26 @@ class DriveService:
             except Exception:
                 # Diagnostics never change the answer.
                 pass
+            alerts = getattr(self.router, 'alerts', None)       # design 175
+            if alerts is not None:
+                alerts.mount_loop(volume, self.unit, refusal.cycles)
         raise RemountLoopRefused(refusal.reason)
 
     # -- design 91a: several systems -----------------------------------------
+    def _identified(self, frame, requested, systems):
+        """_helo_system for its worker, which answers it: a refusal of design
+        114 is counted, and audited, here and once."""
+        try:
+            return self._helo_system(frame, requested, systems, self.peer, self.secured)
+        except TlsRefused as exc:
+            tls = getattr(self.store, 'etp2_tls', None)
+            if tls is not None:
+                tls.refused(identity_system(frame.session), exc.reason, str(exc), self.peer,
+                            self.secured, f'{frame.device:04X}')
+            raise
+
     @staticmethod
-    def _helo_system(frame, requested, systems, peer=None):
+    def _helo_system(frame, requested, systems, peer=None, secured=None):
         """Design 91a (91.5 variant D', 91.13b): the system a HELO names,
         for a server that names systems: CAP_SYSTEM asked, the identity's
         bytes 8-15 a name (blank padded) and one of the configuration's.
@@ -1182,7 +1353,9 @@ class DriveService:
         an identity (an STC of today) is never taken as some default
         system (the user, question 4).  Design 91.18: a system with
         "addresses" is served only from them (the connection's peer: a
-        name is what the host says, the address is where it comes from)."""
+        name is what the host says, the address is where it comes from).
+        Design 114.10: before them, its "tls" against how it came, and the
+        certificate that it showed (secured) against the system."""
         if not requested & CAP_SYSTEM:
             raise SystemRefused('SYSTEM IDENTITY REQUIRED')
         name = identity_system(frame.session)
@@ -1190,6 +1363,9 @@ class DriveService:
             raise SystemRefused('INVALID SYSTEM IDENTITY')
         if name not in systems:
             raise SystemRefused(f'UNKNOWN SYSTEM {name}')
+        refused = tls_refusal(name, systems[name], secured)
+        if refused is not None:
+            raise TlsRefused(*refused)
         addresses = getattr(systems[name], 'addresses', ()) or ()
         if addresses and not peer_in(peer, addresses):
             raise SystemRefused(f'ADDRESS NOT OF SYSTEM {name}')
@@ -1349,10 +1525,15 @@ class DriveService:
                 store = self.router.store_for_device(device)
             else:
                 store = self.router.store_for_device(device, self.system)
+        else:
+            self._begin_again()
         reserve = getattr(store, 'reserve_scratch', None)
         if reserve is None:
             result, volume = SCRA_NOT_STANDALONE, None
         else:
+            full = self._no_scratch_for(device)
+            if full is not None:
+                raise RequestError(full)            # design 180: 5, as when it cannot be read
             of = {} if self.system is None else {'system': self.system}
             try:
                 result, volume = reserve(device, **of)
@@ -1366,6 +1547,16 @@ class DriveService:
                          else 'not a stand-alone unit')
         return encode_scra(result, volume)
 
+    def _no_scratch_for(self, device):
+        """Design 180: why the stand-alone library of this unit gives no
+        scratch volume now, or None (it is of another library too)."""
+        if self.router is None:
+            return None
+        store = (self.router.store_for_device(device) if self.system is None
+                 else self.router.store_for_device(device, self.system))
+        return (None if getattr(store, 'standalone', None) is None
+                else self.router.no_scratch(store))
+
     def _rmm(self, command, payload):
         """32e (design 32.11): RMMQ hands out the next RMM step of the
         retained volumes, RMMR takes its result.  Only with CAP_RMM and
@@ -1374,12 +1565,13 @@ class DriveService:
             raise UnsupportedRequest()
         if self.owner is not None:
             raise RequestError('MOUNTED SESSION')
-        agent = self.store.rmm
+        orders = self._orders()                 # D255
+        agent = orders.rmm
         if command == b'RMMQ':
             if payload:
                 raise RequestError('INVALID RMMQ')
             try:
-                step = bounded(self.store, agent.next_step)
+                step = bounded(orders, agent.next_step)
             except NotNow:
                 step = None
             return per_drive_rmmflow.encode_step(step)
@@ -1387,7 +1579,7 @@ class DriveService:
             fields = per_drive_rmmflow.decode_result(payload)
         except ValueError as exc:
             raise RequestError('INVALID RMMR') from exc
-        return bytes([bounded(self.store, lambda: agent.result(*fields))])
+        return bytes([bounded(orders, lambda: agent.result(*fields))])
 
     def _audit(self, payload):
         """M1 (design 42): AUDT, the audit records of the OCE exit, kept
@@ -1416,10 +1608,14 @@ class DriveService:
             raise UnsupportedRequest()
         if self.owner is not None:
             raise RequestError('MOUNTED SESSION')
+        arrived = time.time()
         try:
             epoch, records = per_drive_audit.decode_payload(payload)
         except ValueError as exc:
             raise RequestError('INVALID AUDT') from exc
+        clocks = getattr(self.router, 'clocks', None)       # design 181.5
+        if clocks is not None:
+            clocks.audit(self.system, payload, arrived)
         for record in records:
             self._remount_opened(epoch, record)
         try:
@@ -1431,6 +1627,14 @@ class DriveService:
             logging.error('ETP2 AUDT not saved device=%04X: %s', self.device, exc)
             raise RequestError('AUDIT NOT SAVED') from exc
         return count.to_bytes(4, 'big')
+
+    def _orders(self):
+        """D255: who takes a library order that names a volume (SCRV, RMMQ,
+        RMMR).  The STC sends it on the control session and, without it, on
+        an idle unit session that it borrows (ETAPETCP TC2SCRV, TDRMMX): it
+        is for the library of its volume, of any this system has, never for
+        the one of the unit that carries it."""
+        return self.store if self.router is None else self.router.control(self.system)
 
     def _scrv(self, payload):
         """32b-2: SCRV, one volume RMM is returning to scratch (EDG_EXIT200).
@@ -1459,25 +1663,29 @@ class DriveService:
             local = int(digits[8:10]) < per_drive_scratchsync.UTC_HOUR
             said = f' at {digits} (z/OS local time)' if local else f' at {utc_stamp(rmm_time)}'
         name = volume.decode('ascii')
+        orders = self._orders()
+        scratch = orders.scratch
+        missing = isinstance(self.store if self.router is None else
+                             self.router.store_for_volume(name, self.system), AwaitedLibrary)
 
         def retained():
             try:
                 return (name in test_refused_volumes()
-                        or bounded(self.store, lambda: self.store.retains(name)))
+                        or bounded(orders, lambda: orders.retains(name)))
             except OSError as exc:
                 # Not known now (D206): a 4 would take a good volume out of
                 # RMM's scratch; the STC sends the notice again.
                 raise RequestError('SCRATCH VOLUME CANNOT BE READ NOW') from exc
-        if getattr(self.store.scratch, 'standalone', False):
+        if scratch is None or getattr(scratch, 'standalone', False):
             # Design 69: a stand-alone library has no RMM; its catalog
             # is its own (the control session's leaves it out too).
             result = 2
-        elif name in self.store.scratch.volumes and retained():
+        elif name in scratch.volumes and retained():
             # 32d-1 (11-10): RMM returns to scratch a volume this server
             # refuses: 4, not marked SCRATCH, so the STC's scratch
             # selector skips it (a library's error category).
             result = 4
-        elif name in self.store.scratch.volumes and self._mounted(name):
+        elif name in scratch.volumes and self._mounted(name, orders):
             # D98 (#360): a volume in a drive now is never put in the
             # scratch category: 3, ignored, as a notice older than a mount.
             # If RMM really has it in scratch, the safety net (SCRDELTA)
@@ -1485,15 +1693,16 @@ class DriveService:
             result = 3
         else:
             try:
-                result = bounded(self.store, lambda: self.store.scratch.released(
+                result = bounded(orders, lambda: scratch.released(
                     name, rmm_time=rmm_time))
             except OSError as exc:
                 raise RequestError('SCRATCH STATE NOT SAVED') from exc
         logging.info('ETAPE scratch notice %s%s: %s', name, said,
+                     'not applied: its library is not open' if missing and result == 3 else
                      ('marked SCRATCH', 'already SCRATCH', 'not in the library',
                       'ignored: in use now, in the last 10 minutes or after that return',
                       'retained by this server: not marked')[result])
-        if local and result == 3:
+        if local and result == 3 and not missing:
             # Its zone is not known, so it was judged at the earliest instant
             # it can be: the return may be a good one.  Not status 5: the STC
             # would stop every notice for a minute, the exit's too.  What to do
@@ -1512,9 +1721,12 @@ class DriveService:
         this write is ignored (released(), 3).  At the write, not at the
         mount: z/OS mounts nearly every tape write-enabled, an input one
         too (D98RD, mode=W open=INPUT), and only written data needs it.
-        Not again within MOUNT_REFRESH.  Logged, never refused."""
+        Not again within MOUNT_REFRESH, but in a stand-alone library: there
+        its operator's return to scratch names the stamp that he saw, and a
+        write that did not change it would be lost.  Logged, never refused."""
         state = getattr(self.store, 'scratch', None)
-        if state is None or state.fresh_mount(volume):
+        if state is None or (getattr(self.store, 'standalone', None) is None
+                             and state.fresh_mount(volume)):
             return
         try:
             state.claimed(volume)
@@ -1522,9 +1734,9 @@ class DriveService:
             logging.error('ETAPE scratch state of %s not saved at its first write: %s',
                           volume, exc)
 
-    def _mounted(self, volume):
+    def _mounted(self, volume, store=None):
         """D98 (#360): a session of the server has volume mounted now."""
-        mounted = getattr(self.store, 'mounted', None)
+        mounted = getattr(self.store if store is None else store, 'mounted', None)
         return bool(mounted is not None and mounted(volume))
 
     @staticmethod
@@ -1544,7 +1756,7 @@ class DriveService:
             raise RequestError('INVALID BATCH COUNT')
         # Blocks are views of the one payload buffer (see aws_format.ImageReader).
         offset, blocks, view = 4, [], memoryview(payload).toreadonly()
-        expanded, packed = bytearray(), []
+        expanded, packed, streams = bytearray(), [], 0
         for _ in range(count):
             if offset + 4 > len(payload):
                 raise RequestError('TRUNCATED BATCH')
@@ -1575,6 +1787,7 @@ class DriveService:
                 packed.append((len(blocks), len(expanded), logical, stored))
                 expanded += data
                 blocks.append(None)
+                streams += 4 + length           # its logical length and its stream
                 offset += length
                 continue
             if length > limit and offset + length <= len(payload):
@@ -1585,6 +1798,9 @@ class DriveService:
             offset += length
         if offset != len(payload):
             raise RequestError('TRAILING BATCH BYTES')
+        # The tape's bytes of the batch, for the metrics: all but the lengths
+        # and the streams, and what the streams expand to.
+        progress.carried(len(payload) - 4 - 4 * count - streams + len(expanded), count)
         if packed:
             # One buffer for the batch's expanded blocks (T82: views).
             data = memoryview(expanded).toreadonly()
@@ -1624,6 +1840,15 @@ class SystemRefused(RequestError):
     """Design 91a: a HELO refused for its system identity (status 5:
     SYSTEM IDENTITY REQUIRED, INVALID SYSTEM IDENTITY, UNKNOWN SYSTEM n;
     design 91.18: ADDRESS NOT OF SYSTEM n)."""
+
+
+class TlsRefused(SystemRefused):
+    """Design 114.7: refused for how it came, in clear or over TLS, or for its
+    certificate; reason, one of per_drive_tls.REFUSALS."""
+
+    def __init__(self, reason, text):
+        super().__init__(text)
+        self.reason = reason
 
 
 class RemountLoopRefused(RequestError):

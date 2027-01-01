@@ -1,6 +1,6 @@
 # Emuframe Tape Server (ETAPE): known limits of the beta
 
-What ETAPE 0.1.6 does not do yet, what is not measured, and what to know
+What ETAPE 0.1.9 does not do yet, what is not measured, and what to know
 before putting it in front of real work.  Each point says what happens,
 what to do and where the detail is.  ETAPE is not an IBM product: IBM
 neither supports nor endorses it (`ETAPE_ZOS_INTERFACES.en.md`, 4).
@@ -49,6 +49,13 @@ Espanol: `ETAPE_BETA_LIMITS.md`.
   in a container, with two test stores on the same machine and with a provider's
   store, with tapes of 200 MB.  With another provider, begin with
   `etape_cloud.py probe` and with copies, without `evict` (guide, 4.3.3).  The archive classes are not accepted.
+- **Metrics and alerts** are tested with receivers of our own.  Not with a real
+  Prometheus, Grafana, chat or log collector.  Before relying on them, check the
+  examples with their own tools and send a test to each destination
+  (`ETAPE_ADMIN_GUIDE.en.md`, 8.2 and 8.3).
+- **The MCP server** (`tools/etape_mcp.py`), for an AI assistant, is tested with the
+  messages of the protocol and in our laboratory.  No particular client is promised: try
+  the one that will be used, first with reads only (`ETAPE_ADMIN_GUIDE.en.md`, 7.8).
 - **Container:** the image is built from the repository
   (`docker/Dockerfile`, `INSTALL.en.md` 5.2); there is no published image
   and no deployment for orchestrators.
@@ -60,16 +67,26 @@ Espanol: `ETAPE_BETA_LIMITS.md`.
 
 ## 2. Security
 
-- **ETP2 without encryption or authentication of its own.**  The
-  connection between ETAPESRV and the server carries the tape data in the
-  clear; the network protects it: a segment only for z/OS and the server,
-  the firewall and the address list of each system
-  (`ETAPE_ADMIN_GUIDE.en.md`, 4.5.1).  TLS with z/OS AT-TLS is planned for
-  after the beta (4.5.2).
+- **ETP2 in the clear while TLS is not turned on.**  The connection between
+  ETAPESRV and the server carries the tape data; by default, with no
+  encryption or authentication, and the network protects it: a segment only
+  for z/OS and the server, the firewall and the address list of each system
+  (`ETAPE_ADMIN_GUIDE.en.md`, 4.5.1).  TLS with z/OS AT-TLS is turned on
+  system by system (4.5.2); not yet with high availability.  It was tested
+  with programs in the place of z/OS, not yet with the AT-TLS of a z/OS.
 - **ETAPE does not encrypt the copies in the cloud.**  They travel over
   HTTPS, and in the bucket they are the tape images as they are: turn on the
   store's own encryption and limit who can read the bucket
   (`ETAPE_ADMIN_GUIDE.en.md`, 4.3.3).
+- **An alert that is sent leaves the machine.**  It carries the name of the
+  server, of the library and of the z/OS system, and VOLSERs and unit numbers; never
+  a job, a user or a data set.  Syslog by UDP or TCP goes in the clear.  A webhook
+  has a token or a signature, not a client certificate
+  (`ETAPE_ADMIN_GUIDE.en.md`, 8.3).
+- **What an AI assistant reads leaves the installation.**  Through the MCP server, the
+  names of jobs, users and data sets go to the provider of its model.  A person confirms
+  each change, but that does not protect from a client that answers by itself, nor from an
+  assistant that can read the file of the key (`ETAPE_ADMIN_GUIDE.en.md`, 7.8.4).
 - **RACF not documented.**  The authorizations the STC's user needs
   (DFSMSrmm through EDGXCI, the VARY of its units, the command the RMM
   exit issues through MGCRE) have not been measured with a restricted
@@ -183,9 +200,30 @@ Espanol: `ETAPE_BETA_LIMITS.md`.
 - **Never a manual VARY ONLINE** of an ETAPE unit with the STC active: it
   is left ready without a tape and its mount fails.  The ACTIVATE varies
   the units online (`ETAPE_ADMIN_GUIDE.en.md`, 9.6).
+- **If the network folder of a library is missing when the server starts**, the others
+  are served and the mounts of its tapes wait.  But none is served if the missing one is
+  that of the first library (put it on a local disk) nor, with high availability, if any
+  is missing.  A job that asks for a scratch tape of the missing one does not wait: it
+  ends in error.  A folder that is mounted on the machine after the server started is not
+  seen in a container, and with systemd that is not tried yet: if it is not seen, restart
+  the server (`ETAPE_ADMIN_GUIDE.en.md`, 4.3.2).
+- **A server that is dead tells nobody.**  Its alerts stop with it: somebody has to
+  look from outside, or miss its heartbeat, which is asked for with
+  `heartbeat_minutes` (`ETAPE_ADMIN_GUIDE.en.md`, 8.3).
+- **With high availability, the certificates of the node that waits are not in the
+  alerts**, which are those of the one that serves: its log and its
+  `GET /api/v1/ha` have them (`ETAPE_ADMIN_GUIDE.en.md`, 4.4).
+- **A z/OS whose clock is behind is only seen as it connects.**  What it sends later
+  may arrive late, and that looks the same as a clock that is behind
+  (`ETAPE_ADMIN_GUIDE.en.md`, 8.3).
+- **The alerts go to a webhook or to a syslog**, with no outgoing proxy.  There is no
+  mail nor SNMP: a program that receives the webhook can do either.  By UDP and TCP
+  nobody knows whether they arrived.
 - **High availability of the server:** the takeover with two nodes needs
   a `fence_command` that the installation writes for its environment
-  (`ETAPE_ADMIN_GUIDE.en.md`, 4.4).
+  (`ETAPE_ADMIN_GUIDE.en.md`, 4.4).  The libraries of a store with `ha` never go in a
+  server without it, which does not always see the node that serves them: both would write
+  the same tapes (4.3.2).
 - **Sizes:** blocks of up to 65,535 bytes on 3480 and 3490E and 262,144
   on 3590; a cartridge of up to 4 TB (`ETAPE_ADMIN_GUIDE.en.md`, 4.2 and
   6.6).

@@ -118,16 +118,20 @@ def load_counted(directory):
 
 class Keeper:
     """Saves the libraries' evidence every `every` seconds and at close, so
-    a restart after a crash reads only what changed since the last save."""
+    a restart after a crash reads only what changed since the last save: that
+    of these folders or, with pairs() (start), of the libraries that are open
+    then."""
 
-    def __init__(self, directories, every=600.0):
+    def __init__(self, directories=(), every=600.0):
         self.directories = [Path(d) for d in directories]
         self.every = every
+        self._pairs = None
         self._stop = threading.Event()
         self._thread = None
 
     def _save_all(self):
-        for directory in self.directories:
+        for directory in self.directories if self._pairs is None else [
+                config.tape_directory for config, _ in self._pairs()]:
             try:
                 save(directory)
             except fence.Fenced:
@@ -143,7 +147,10 @@ class Keeper:
                 logging.error('ETAPE evidence keeper ends: %s', exc)
                 return
 
-    def start(self):
+    def start(self, pairs=None):
+        """pairs(): the [(LibraryConfiguration, store)] that are open now
+        (LibraryRouter.open)."""
+        self._pairs = pairs
         self._thread = threading.Thread(target=self._run, daemon=True, name='etape-evidence')
         self._thread.start()
         return self

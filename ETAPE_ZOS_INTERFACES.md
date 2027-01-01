@@ -3,7 +3,7 @@
 Para programadores de sistemas z/OS y para quien revise ETAPE desde IOS o
 DFSMS.  Cuenta que usa ETAPE de z/OS, por que entra en la E/S por la
 entrada de STARTIO, con que salvaguardas, y que se puede esperar de IBM y
-de ETAPE.  Version del producto: 0.1.6, beta publica.
+de ETAPE.  Version del producto: 0.1.9, beta publica.
 English: `ETAPE_ZOS_INTERFACES.en.md`.
 
 Reglas de este documento:
@@ -41,14 +41,14 @@ inventario, campo a campo, que no se publica.
 | Interfaz | Para que la usa ETAPE | Publicacion de IBM |
 |---|---|---|
 | Salidas OCE dinamicas `OCE_VOLUMEMOUNT`, `OCE_FILESTART` y `OCE_FILEEND` (el modulo `IFG019VM` de ETAPE) y su lista de parametros `IFGTEP` | Verificar cada montaje y recoger, en cada OPEN y CLOSE de cinta, el trabajo, el paso, el DSN y el fichero | z/OS DFSMS Installation Exits, SC23-6850-60, cap. 3, "Open, Close, End-of-Volume Tape Management Exits", p. 76 |
-| `SETPROG EXIT` y `D PROG,EXIT` (operador); `CSVDYNEX REQUEST=LIST` | Poner `IFG019VM` en las tres salidas y comprobar que es el unico modulo activo | z/OS MVS System Commands, SA38-0666-60, cap. 4; Authorized Assembler Services Reference ALE-DYN, SA23-1372-60, cap. 38 |
+| `SETPROG EXIT` y `D PROG,EXIT` (operador); `CSVDYNEX REQUEST=LIST` | Poner `IFG019VM` en las tres salidas y comprobar, en el ACTIVATE y cada 10 segundos, que es el unico modulo activo | z/OS MVS System Commands, SA38-0666-60, cap. 4; Authorized Assembler Services Reference ALE-DYN, SA23-1372-60, cap. 38 |
 | Salida `EDG_EXIT200` de DFSMSrmm (el modulo `ETAPUX20`) y su lista `EDGPL200` | Saber que volumenes devuelve RMM a scratch | z/OS DFSMSrmm Implementation and Customization Guide, SC23-6874-60, cap. 11 y apendice A |
 | `EDGXCI` | Consultar y cambiar en RMM los volumenes que el servidor de cintas retiene | z/OS DFSMSrmm Application Programming Interface, SC23-6872-60, cap. 1 |
 | `CBRXLCS` (mapas `CBRLCSPL` y `CBRTVI`) | Consultar en OAM un volumen de una libreria | z/OS DFSMS OAM Planning, Installation, and Storage Administration Guide for Tape Libraries, SC23-6867-60, cap. 6, p. 185 |
 | `EZASMI` | La conexion TCP/IP con el servidor de cintas | z/OS Communications Server: IP Sockets Application Programming Interface Guide and Reference, SC27-3660-60, cap. 12, p. 193 |
 | `IEEVARYD` (mapas `IEEZB833` e `IEEZB834`) | Poner ONLINE sus unidades en el ACTIVATE y OFFLINE en el DEACTIVATE | z/OS MVS Programming: Authorized Assembler Services Reference EDT-IXG, SA23-1373-60, cap. 88, p. 859 |
 | `UCBLOOK`, `UCBPIN`, `UCBSCAN`, `UCBINFO` | Hallar, fijar y leer la UCB de cada unidad | Authorized Assembler Services Reference SET-WTO, SA23-1375-60, caps. 26 a 29 |
-| `IOSCMXR` | La extension comun de la UCB (el contador de sense) | SA23-1373-60, cap. 105 |
+| `IOSCMXR` | La extension comun de la UCB (el contador de sense; `UCBASID`, el espacio que tiene la unidad, para nombrar su trabajo en los mensajes) | SA23-1373-60, cap. 105 |
 | `NUCLKUP` | Comprobar, antes de cambiar nada, que IOCSSCQ tiene la direccion de la rutina IOSVSSCQ de IBM | Authorized Assembler Services Reference LLA-SDU, SA23-1374-60, cap. 16, p. 131 |
 | `DATOFF INDCDS` | Cambiar la palabra IOCSSCQ de forma atomica | SA23-1372-60, cap. 43, p. 509 |
 | `RESMGR`, `ESTAEX`, `SETFRR`, `CALLRTM` | Recuperacion: acabar las E/S de un trabajo o de la STC que terminan | SA23-1374-60, cap. 34; SA23-1373-60, cap. 6; SA23-1375-60, cap. 2; SA23-1372-60, cap. 17 |
@@ -624,13 +624,13 @@ etiqueta) y lo que no hace:
   la da por EDGXCI (ETAPEMN, ETAPRMX).  **No se hace:** comprobar que ese
   VOLSER es de una libreria de ETAPE.  Lo limita la autorizacion de
   DFSMSrmm del usuario de la STC, que no esta medida (punto 2).
-- **Sin cifrado ni autenticacion.**  ETP2 viaja en claro y z/OS no
-  autentica al servidor: confia en lo que contesta en
+- **Sin cifrado ni autenticacion por defecto.**  ETP2 viaja en claro y z/OS
+  no autentica al servidor: confia en lo que contesta en
   `SERVERIP:SERVERPORT`.  El servidor puede limitar, por sistema, de que
   direcciones acepta una sesion (ETAPE_ADMIN_GUIDE.md 4.5.1); eso protege
   al servidor, no a z/OS, y no distingue nada detras de un NAT o un rele.
-  TLS con AT-TLS de z/OS esta previsto despues de la beta (4.5.2).  Hasta
-  entonces, un segmento de red solo entre z/OS y el servidor.
+  Con TLS de AT-TLS (4.5.2) se autentican los dos y ETP2 va cifrado.  Sin
+  el, un segmento de red solo entre z/OS y el servidor.
 
 **2. Quien puede dar las ordenes del operador.**
 
@@ -677,7 +677,7 @@ Authorized Assembler Services Guide, SA23-1371-60, cap. 10, tablas 28 y
 | ECT (40 KB) | La configuracion activa y el estado de ETAPE | Subpool 228, CSA fija (ETAPEINI, INIT) | No | Hasta el IPL; la reutiliza la STC siguiente |
 | Tabla de E/S de las unidades (256 KB) | La copia del codigo que corre bajo IOS y el estado de cada unidad | Subpool 228 (ETAPSIOI, SIOINEW) | No | Se conserva; la reutiliza la STC siguiente |
 | Bloque de paso (8 KB) | La entrada de IOCSSCQ y su filtro | Subpool 228, alineado a pagina (ETAPSIOI, SIOTRBN) | No | Hasta el IPL (3.5) |
-| Copia de IFG019VM (12 KB) | El codigo que el bloque de paso, Post Status y el fin de la STC usan con las interrupciones cerradas: z/OS carga el modulo de las salidas en CSA paginable (subpool 241) | Subpool 228 (ETAPOCRG, OCERFIX) | No | Hasta el IPL; una por cada version distinta del modulo |
+| Copia de IFG019VM (13 KB) | El codigo que el bloque de paso, Post Status y el fin de la STC usan con las interrupciones cerradas: z/OS carga el modulo de las salidas en CSA paginable (subpool 241) | Subpool 228 (ETAPOCRG, OCERFIX) | No | Hasta el IPL; una por cada version distinta del modulo |
 | Tabla de unidades | Cada unidad y su volumen montado | Subpool 228 (ETAPEDEV, DEVSCAN) | No | Se libera en el DEACTIVATE |
 | Nucleo de canal | La copia de ETAPCHN y el area de cada unidad | Subpool 228 (ETAPEMN, MGRCHNI) | No | Se conserva; la reutiliza la STC siguiente del mismo build |
 | Cache de datos (512 KB por unidad) | Los bloques de cinta que se leen y se escriben | IARV64 GETCOMMON, DREF, `FPROT=YES`, por encima de la barra (ETAPEMN, MGRC6GT) | Si | Se libera en el DEACTIVATE, o la libera la STC siguiente si la anterior murio |
@@ -751,7 +751,8 @@ Authorized Assembler Services Guide, SA23-1371-60, cap. 10, tablas 28 y
   nada de una instancia anterior y no crea ningun par (`ETAP745W`).
 
 Respuesta adecuada como declaracion: dice que se hace y que no.  Siguen
-abiertos: ETP2 sin cifrar ni autenticar (TLS previsto tras la beta), las
+abiertos: ETP2 sin cifrar ni autenticar por defecto (se puede encender TLS con
+AT-TLS, y su parte de z/OS aun no esta probada), las
 autorizaciones de RACF de la STC sin medir, los pasos de RMM sin
 comprobar que el volumen es de ETAPE, y, mientras se pueda volver a un
 build anterior, la consulta de solo lectura del nombre anterior

@@ -30,13 +30,24 @@ and RMM steps of its own libraries only (one step outstanding a system: a
 lost step of one never delays another's), SCRA for its own units; the
 audit journal is the one of the primary library, each record with its
 system.  Without systems everything is as before.
+
+Design 176.3: `libraries` always has every library of the configuration.  One
+whose folder is not there yet has an AwaitedLibrary in the place of its store,
+for whoever answers z/OS or the operator.  A task that works in the folders
+gets open(), or by_name(), and asks again at each pass: publish() makes a
+library that was missing one of them.
 """
 from collections.abc import Mapping
 import threading
 import time
 
+from per_drive_awaited import AwaitedLibrary
 from per_drive_bounded import NotNow, bounded
 from per_drive_protocol import CONTROL_DEVICE, SCRA_NOT_STANDALONE
+from per_drive_tls import OFF
+from per_drive_zosclock import Clocks
+
+SCRDELTA_SENDS = 3 * 86400          # seconds: the job gives RMM's last three days again
 
 
 class _ByName(Mapping):
@@ -44,20 +55,21 @@ class _ByName(Mapping):
         self._router = router
 
     def __getitem__(self, name):
-        for config, store in self._router.libraries:
+        for config, store in self._router.open():
             if config.name == name:
                 return config, store
         raise KeyError(name)
 
     def __iter__(self):
-        return iter([config.name for config, _ in self._router.libraries])
+        return iter([config.name for config, _ in self._router.open()])
 
     def __len__(self):
-        return len(self._router.libraries)
+        return len(self._router.open())
 
 
 class LibraryRouter:
-    """[(LibraryConfiguration, PerDriveStore)], the first the primary.
+    """[(LibraryConfiguration, PerDriveStore or AwaitedLibrary)], the first the
+    primary, which is always open.
 
     Design 91a: systems, the SystemConfiguration of each system (91.6); by
     default the systems the libraries name, in their order (none: a server
@@ -70,6 +82,26 @@ class LibraryRouter:
     # Design 146: the server's cloud tier (per_drive_tier.CloudTier), or None:
     # it could not be made, and nothing is copied nor brought back.
     cloud = None
+
+    # Design 175: the server's alerts (per_drive_alerts.Alerts), or None: they
+    # could not be started.
+    alerts = None
+
+    # The disk space of the libraries (per_drive_diskspace.DiskSpaceMonitor),
+    # or None: nobody looks at it.
+    disk_space = None
+
+    # Design 181: the certificates that the server uses
+    # (per_drive_certs.Certificates), or None: nobody looks at them.
+    certificates = None
+
+    # Design 190: what each unit does (per_drive_uses.Uses), or None: nobody
+    # is told of it.
+    uses = None
+
+    # Design 114: the TLS of the ETP2 port (per_drive_tls.Etp2Tls), or None:
+    # the port is in clear, and does not look at how a connection begins.
+    etp2_tls = None
 
     def __init__(self, libraries, systems=None):
         if not libraries:
@@ -85,8 +117,14 @@ class LibraryRouter:
             systems = [_System(name) for name in names]
         # name -> SystemConfiguration (or _System), in order
         self.systems = {system.name: system for system in systems}
+        # Of _seen, and of who changes the list of the libraries: it is
+        # replaced whole, and read without it.
         self._lock = threading.Lock()
+        self._awaited = []          # 176: (config, AwaitedLibrary) of those that opened since
         self._seen = {}             # 91a: name -> the last HELO (time, unit, peer)
+        self._ended = {}            # 175: name -> how its last control session ended
+        self._last_end = {}         # and how the last one of any unit did
+        self.clocks = Clocks()      # 181.5: what each z/OS says of its clock
         if self.systems:
             unserved = [name for name in self.systems if not self._of(name)]
             if unserved:
@@ -113,6 +151,15 @@ class LibraryRouter:
         if not self.systems:
             return self.primary
         return self._of(system)[0][1]
+
+    def no_scratch(self, store):
+        """Design 180: why the library of this store takes no new scratch
+        mounts now, or None.  From memory: a mount asks no folder for it."""
+        if self.disk_space is None:
+            return None
+        name = next((config.name for config, one in self.libraries if one is store), None)
+        return (f'LIBRARY {name}: ITS DISK IS TOO FULL'
+                if name is not None and self.disk_space.refusing(name) else None)
 
     def store_for_device(self, device, system=None):
         """The store of the library that has unit `device` (design 91a: of
@@ -158,6 +205,12 @@ class LibraryRouter:
     def stores(self):
         return [store for _, store in self.libraries]
 
+    def open(self):
+        """Design 176.3: the (config, store) of the libraries that are open:
+        all that a background task may work with."""
+        return [(config, store) for config, store in self.libraries
+                if not isinstance(store, AwaitedLibrary)]
+
     def unit_count(self):
         """P25 C4: the units of every library (the session bound).  Design
         91a: of every system (a shared library's units once a system)."""
@@ -182,14 +235,37 @@ class LibraryRouter:
                    for config, _ in self.libraries_of(system))
 
     def by_name(self):
-        """Design 146.15: {name: (configuration, store)}, always as the
-        router has them now."""
+        """Design 146.15: {name: (configuration, store)} of those that are
+        open, always as the router has them now."""
         return _ByName(self)
 
     def replace_config(self, store, config):
         """Design 69: the configuration of `store` after a live change (the
         volumes a stand-alone library registered)."""
-        self.libraries = [(config if s is store else c, s) for c, s in self.libraries]
+        with self._lock:
+            self.libraries = [(config if s is store else c, s) for c, s in self.libraries]
+
+    def publish(self, name, config, store, still=lambda: True):
+        """Design 176.2: library `name`, which was missing, is served from now
+        on by `store`, which has already all that a store needs, with config
+        (its folder resolved).  still(): asked right before, under the lock,
+        so it asks nothing of the router; False (the server stops, or it is
+        not its folder any more) changes nothing.  Whether it was done."""
+        with self._lock:
+            awaited = next((s for c, s in self.libraries if c.name == name), None)
+            if not isinstance(awaited, AwaitedLibrary):
+                raise ValueError(f'Library {name} is not missing')
+            if not still():
+                return False
+            meters = getattr(self, 'meters', None)
+            if meters is not None:
+                meters.opened(awaited, store)
+            self._awaited = [*self._awaited, (config, awaited)]
+            self.libraries = [(config, store) if s is awaited else (c, s)
+                              for c, s in self.libraries]
+        awaited.opened = True           # after it: who begins again finds the store
+        awaited.say_notices('SCRDELTA' if awaited.lasted() <= SCRDELTA_SENDS else 'SCRFULL')
+        return True
 
     @property
     def audit(self):
@@ -211,11 +287,32 @@ class LibraryRouter:
             entry = self._seen.get(system)
             return dict(entry) if entry is not None else None
 
+    def note_end(self, system, device, how):
+        """Design 175: a session of `system` (None in a server that names none)
+        has ended: how, one of per_drive_meter.REASONS.  Only the thread of the
+        sockets writes it, a new entry each time: no lock."""
+        self._last_end[system] = entry = {'how': how, 'when': time.time()}
+        if device == CONTROL_DEVICE:
+            self._ended[system] = entry
+
+    def ended(self, system=None):
+        """{'how', 'when'} of the last control session of `system` that ended,
+        or None; whether it has another one now is control_connected's."""
+        entry = self._ended.get(system)
+        return dict(entry) if entry is not None else None
+
+    def last_end(self, system=None):
+        """The same of the last session that ended, of any unit."""
+        entry = self._last_end.get(system)
+        return dict(entry) if entry is not None else None
+
     def sessions_of(self, system):
         """[(device, volume)] of the live sessions of `system`, the control
-        session (0600) included, each once."""
+        session (0600) included, each once.  Design 176.3: a session stays in
+        the catalog it began in, that of a library that was missing then too
+        (the control session's, for as long as this process: ControlView)."""
         out, stores = [], []
-        for _, store in self.libraries_of(system):
+        for _, store in self.libraries_of(system) + self._awaited:
             if any(store is s for s in stores):
                 continue
             stores.append(store)
@@ -239,6 +336,7 @@ class _System:
     SystemConfiguration (tests, tools): its name only."""
     sysplex = None
     addresses = ()      # design 91.18: any address
+    tls, tls_names = OFF, ()        # design 114: in clear
 
     def __init__(self, name):
         self.name = name
@@ -254,7 +352,9 @@ class ControlView:
     """The control session's store: the primary library's sessions and
     audit journal, the library orders routed by volume.  Design 91a: with
     a system, that system's: its first library's catalog (keyed by the
-    system), its libraries' scratch notices, RMM steps and SCRA."""
+    system), its libraries' scratch notices, RMM steps and SCRA.  Design 176.3:
+    of every library, those that are missing too; and the catalog is always the
+    first one it had, for a session is not moved."""
 
     def __init__(self, router, system=None):
         self._router = router

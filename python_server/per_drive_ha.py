@@ -51,6 +51,7 @@ import threading
 import time
 import uuid
 
+import per_drive_certs as certs
 import per_drive_fence as fence
 import per_drive_lab
 import per_drive_reading as reading
@@ -236,18 +237,22 @@ def refuse_folder_locks(libraries):
 
 class LeaseHeld(Exception):
     """Review of S3, F1: a server without "ha" on a store whose lease a node
-    holds (its counter advances): it does not start."""
+    holds (its counter advances): it does not start.  silent: it does not
+    advance, and a library that comes late is not opened."""
 
-    def __init__(self, library, epoch, node):
-        super().__init__(f'ETAPE: A NODE HOLDS THE LEASE OF THIS STORE (EPOCH {epoch}, NODE {node}) '
-                         f'- START IT WITH "ha"')
-        self.library, self.epoch, self.node = library, epoch, node
+    def __init__(self, library, epoch, node, silent=False):
+        who = f'THE LEASE OF THIS STORE (EPOCH {epoch}, NODE {node})'
+        super().__init__(
+            f'A NODE HAD {who} AND HAS NOT LET IT GO.  IF IT RUNS NO MORE, START THIS SERVER AGAIN: '
+            'IT TAKES THE FOLDER THEN' if silent else
+            f'ETAPE: A NODE HOLDS {who} - START IT WITH "ha"')
+        self.library, self.epoch, self.node, self.silent = library, epoch, node, silent
 
 
 WATCH_MAX_HEARTBEAT = 60.0      # seconds: a record's H past this is not waited for
 
 
-def check_unleased(libraries, emit=None):
+def check_unleased(libraries, emit=None, late=False, sleep=None):
     """Review of S3, F1: a server without "ha", before anything of the store
     is written (FolderLock, ledgers).  A library with no etape-state/lease
     folder (every store of before): nothing, no delay.  With one, its newest
@@ -255,7 +260,11 @@ def check_unleased(libraries, emit=None):
     2H + 1 s: it advances, LeaseHeld; it does not (a crash) or it cannot be
     read, a warning.  Every library is looked at: the lease is the first
     library's of an HA configuration, which one without "ha" may list
-    elsewhere."""
+    elsewhere.  late: the server runs, and the library comes back.  What
+    brought it back may have silenced the node too, so only RELEASED, or a
+    new start, takes it: LeaseHeld for the others (silent).  RELEASED is then
+    no warning: it is asked again at every try.
+    sleep: between two reads of a counter."""
     emit = emit or emit_json
     for library in libraries:
         directory = lease_directory(library.tape_directory)
@@ -271,11 +280,12 @@ def check_unleased(libraries, emit=None):
                 direct_io, seen = False, plain
         record = seen.record
         if record is not None and record['state'] == 'RELEASED':
-            _lease_warning(emit, library, seen.epoch, record['node'], 'RELEASED', None)
+            if not late:
+                _lease_warning(emit, library, seen.epoch, record['node'], 'RELEASED', None)
             continue
         heartbeat = Times().heartbeat if record is None else float(record['h'])
         watch = watch_counter(directory, 2 * min(heartbeat, WATCH_MAX_HEARTBEAT) + 1.0,
-                              direct_io=direct_io)
+                              direct_io=direct_io, sleep=sleep)
         epoch = watch['epoch'] or seen.epoch
         node = watch['node'] or (record['node'] if record is not None else 'UNKNOWN')
         if watch['advances'] and watch['state'] != 'RELEASED':
@@ -284,7 +294,10 @@ def check_unleased(libraries, emit=None):
             verdict = 'UNREADABLE'
         else:
             verdict = 'RELEASED' if watch['state'] == 'RELEASED' else 'SILENT'
-        _lease_warning(emit, library, epoch, node, verdict, watch)
+        if not late:
+            _lease_warning(emit, library, epoch, node, verdict, watch)
+        elif verdict != 'RELEASED':
+            raise LeaseHeld(library.name, epoch, node, silent=True)
 
 
 def _lease_warning(emit, library, epoch, node, verdict, watch):
@@ -339,6 +352,8 @@ class Holder:
         # when the libraries are open) and the node RELEASED names in "to".
         self.drain = None
         self.release_to = None
+        # Design 181.3: what the node says of the certificates of its door.
+        self.certificates = certs.Told('node', certs.NODE)
 
     def start(self):
         """Steps 1-3: server.lock, the epoch, the lease thread, the permit.
@@ -509,7 +524,10 @@ class Holder:
 
     def command(self, command):
         """S5: a command of the node on the pipe (watch_parent): to the
-        drain; before the libraries are open, refused in the record."""
+        drain; before the libraries are open, refused in the record.  Or
+        what it tells of its certificates (Node.tell_dates), with no answer."""
+        if isinstance(command, dict) and 'certificates' in command:
+            return self.certificates.tell(command['certificates'])
         drain = self.drain
         if drain is not None:
             return drain.command(command)

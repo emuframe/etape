@@ -1,0 +1,119 @@
+# Rules of Prometheus for an ETAPE tape server.
+#
+# An example: put it beside prometheus.example.yml, change what is not yours, and
+# try it before Prometheus takes it:
+#
+#   promtool check rules etape-alerts.yml
+#
+# The server has alerts of its own (ETAPE_ADMIN_GUIDE.en.md, section 8.3) and can
+# send them itself.  EtapeAlert gives each of them to Prometheus as it is, so if
+# the server sends them too, somebody hears twice: leave out one of the two.  The
+# other rules are what the server cannot say of itself, or does not judge.
+
+groups:
+  - name: etape-server
+    rules:
+      # A dead server tells nobody: this is the rule that does.  With high
+      # availability only the node that holds has a server, so there the rule is
+      # of the two nodes together, in a job that has nothing else, and the summary
+      # says {{ $labels.job }}:   sum by (job) (up{job=~"etape.*"}) == 0
+      - alert: EtapeServerDown
+        expr: up{job=~"etape.*"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: 'The tape server {{ $labels.instance }} does not answer'
+          description: >-
+            Its API gives no metrics.  Look first whether the server runs (section 2
+            of the administration guide) and then at the token and the certificate.
+
+      - alert: EtapeNotReady
+        expr: etape_ready == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: 'The tape server {{ $labels.instance }} runs but cannot serve tapes'
+          description: 'etape_not_ready has the reason, and so has GET /api/v1/ready.'
+
+      # While it is active, the rules below may have nothing to look at.
+      - alert: EtapeMetricsNotCollected
+        expr: etape_metrics_up == 0 or etape_scrape_collector_success == 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'The metrics page of {{ $labels.instance }} is not whole'
+          description: >-
+            Part "{{ $labels.collector }}" was not collected (none named: the whole
+            page).  The log of the server says why, in a line with METRICS.
+
+  - name: etape-alerts
+    rules:
+      # Its labels are those of the alert: alert, severity, library and system.
+      # The server has already waited what each needs.
+      - alert: EtapeAlert
+        expr: etape_alert_active == 1
+        for: 0s
+        annotations:
+          summary: >-
+            {{ $labels.alert }} on {{ $labels.instance }}{{ if $labels.library }},
+            library {{ $labels.library }}{{ end }}{{ if $labels.system }}, system
+            {{ $labels.system }}{{ end }}
+          description: >-
+            The web of the server, "Alerts", says what it is of and since when.
+            Section 8.3 of the administration guide says what to do.
+
+  - name: etape-work
+    rules:
+      - alert: EtapeDiskFullInADay
+        expr: >-
+          predict_linear(etape_library_disk_free_bytes[6h], 86400) < 0
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: 'The disk of library {{ $labels.library }} will be full within a day'
+          description: >-
+            At the pace of the last 6 hours.  When it is full, the next write of a
+            job ends in error.
+
+      # 10 seconds: far more than a disk takes.  Jobs wait for each synchronize.
+      - alert: EtapeSlowSynchronize
+        expr: >-
+          histogram_quantile(0.99, sum by (instance, library, le)
+          (rate(etape_request_seconds_bucket{command="FSYN"}[10m]))) > 10
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'Library {{ $labels.library }} takes long to put the tapes on its disk'
+          description: '1 % of its synchronizes take over {{ $value | humanizeDuration }}.'
+
+      # A mount of a large volume may take minutes when its image must be read
+      # whole: raise it if yours do.
+      - alert: EtapeRequestStuck
+        expr: etape_oldest_request_seconds > 600
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'A request of {{ $labels.instance }} has not ended'
+          description: >-
+            It has run for {{ $value | humanizeDuration }}, library
+            "{{ $labels.library }}".  Look at whether its folder answers.
+
+  # Only a server with "ha" writes these; without it they never fire.
+  - name: etape-ha
+    rules:
+      - alert: EtapeLeaseNotRenewed
+        expr: increase(etape_ha_lease_renewal_failures_total[10m]) > 0
+        for: 0s
+        labels:
+          severity: warning
+        annotations:
+          summary: '{{ $labels.instance }} could not renew its lease'
+          description: >-
+            It writes nothing more if the shared store does not take it again in
+            time.  Look at the store and its network.

@@ -12,6 +12,9 @@ replaced atomically), but nothing RMM says changes it:
   MNTS to write a SCRATCH one   PRIVATE too (a specific write, VOL=SER=:
                                 without a tape manager the job's data
                                 makes the tape private);
+  MNTS to write any other       PRIVATE from its first write: every mount
+                                that writes gives it another "since", which
+                                the operator's return to scratch names;
   the management API            registers new volumes and returns a
                                 PRIVATE one to scratch (source ADMIN).
 
@@ -45,12 +48,14 @@ from pathlib import Path
 import per_drive_cloudstate as cloudstate
 import per_drive_cutorder as cutorder
 import per_drive_fence as fence
+import per_drive_reading as reading
 import tape_init
 from per_drive_durability import Ledger, RecoveryRequired, absent, replace_file, validate_volume
 from per_drive_layout import ledger_path, state_path
 from per_drive_ownership import OwnershipError, unit_label
 from per_drive_policy import EligibilityError
 from per_drive_protocol import SCRA_EMPTY, SCRA_RESERVED
+from per_drive_release import retained_digest
 from per_drive_replacement import (APPROVALS, QUARANTINE, _sha256, append, cut_after_moves, finish_cut,
                                    install_template, refuse_unrooted, replace_one,
                                    volume_files)
@@ -111,6 +116,8 @@ class StandaloneCatalog(ScratchState):
         try:
             loaded = read(self.path)
         except (OSError, ValueError) as exc:
+            if isinstance(exc, OSError) and reading.passing(exc, self.path.parent):
+                raise               # D258: the file is there, its folder fails now
             # No volume is scratch until the file is repaired: it is never
             # rewritten from an empty view (the operator's registrations
             # would be lost).
@@ -298,6 +305,17 @@ class StandaloneCatalog(ScratchState):
                 raise
         return True
 
+    def restored(self, volume, now=None):
+        """Design 188.  Under the lock of admit(): one that a scratch mount has
+        reserved is refused, and from here none can."""
+        with self.lock:
+            self._expire(self.clock())
+            holder = self.reserved.get(volume)
+            if holder is not None:
+                raise OwnershipError(f'{volume} IS RESERVED FOR UNIT {unit_label(holder[0])}')
+            return self._restored(volume, now, **(
+                stamps('last_used', self.used[volume]) if volume in self.used else {}))
+
     def save_again(self):
         """D200.  A file not readable at the start is never rewritten: with
         it no volume is scratch."""
@@ -436,6 +454,17 @@ def dirty_digest(directory, volume):
         return None
     return ledger.digest if ledger.latest is not None and ledger.latest['state'] == 'DIRTY' \
         else None
+
+
+def replaceable(directory, volume, digest, ledger=None):
+    """Whether the volume is in the retained state that this digest names,
+    which the operator's replacement ends (DIRTY, RECOVERY or a rejected
+    ledger); RecoveryRequired: only its copy in the cloud does.  ledger: as
+    in per_drive_release.state_of()."""
+    if retained_digest(directory, volume, ledger) != digest:
+        return False
+    refuse_unrooted(directory, volume)
+    return True
 
 
 def replace_dirty(directory, volume, digest, now=None):

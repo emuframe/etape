@@ -23,6 +23,8 @@ import time
 
 STAMP = '%Y-%m-%dT%H:%M:%S'
 FOLDER = '%Y%m%d-%H%M%S'
+MOMENT = re.compile(r'(\d{4}-\d\d-\d\d)(?:T(\d\d)(?::(\d\d)(?::(\d\d)(?:\.(\d{1,9}))?)?)?Z?)?',
+                    re.ASCII)
 # A quarantine folder: its stamp, the volume and what put it there.
 QUARANTINED = re.compile(r'(\d{8}-\d{6}Z?)-([A-Z0-9]{6})(-[a-z]+)?')
 
@@ -51,6 +53,24 @@ def _epoch(text, form):
         return time.mktime(time.strptime(text, form))
     except (ValueError, OverflowError):
         return None
+
+
+def moment(text):
+    """The microseconds since 1970 of a time of the API, in UTC with or without
+    a Z: a date, which is its first moment, or a date and a time, with as much
+    of it as there is; None of any other text.  A stamp with a fraction and one
+    without are not in the order of their texts ("00.5Z" is before "00Z"):
+    D267."""
+    match = MOMENT.fullmatch(text) if isinstance(text, str) else None
+    if match is None:
+        return None
+    day, hour, minute, second, fraction = match.groups()
+    try:
+        whole = calendar.timegm(time.strptime(
+            f'{day}T{hour or "00"}:{minute or "00"}:{second or "00"}', STAMP))
+    except (ValueError, OverflowError):
+        return None
+    return whole * 1000000 + int((fraction or '0')[:6].ljust(6, '0'))
 
 
 def epoch(text):

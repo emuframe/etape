@@ -20,7 +20,12 @@ and web/dist beside this tools/), then:
    here) and, when given, the IPv4 addresses or networks its connections
    come from: any other is refused (ETAPE_ADMIN_GUIDE 4.5.1).  Without
    them anyone who reaches the port can use the tapes: the plan and the
-   summary say so;
+   summary say so.  Three keys of it protect a new site from the first
+   day (design 179), each a question with its default: "image_scrub", the
+   periodic check of the stored tapes (every 30 days, at most 20 MB/s);
+   "quarantine_days" (30, never less than 7), after which the server
+   deletes what it put in quarantine; and "alerts", where its alerts are
+   sent (nowhere).  An answers file without them leaves them off;
 3. the volumes, the server's own way: a temporary server on 127.0.0.1
    (ports chosen by the system) and its management API, as
    tools/etape_standalone.py does: an image each (a fresh scratch tape
@@ -122,6 +127,9 @@ DEFAULT_HLQ = 'SYS2'
 DEFAULT_PROCLIB = 'SYS1.PROCLIB'
 DEFAULT_PARMLIB = 'SYS1.PARMLIB'
 DEFAULT_SUFFIX = 'ET'
+DEFAULT_SCRUB = {'days': 30, 'mb_per_second': 20}      # 50 TB fit in those days
+DEFAULT_QUARANTINE_DAYS = 30
+MIN_QUARANTINE_DAYS = 7         # a tape that was replaced or returned by mistake: a week to see it
 DEFAULT_ADMIN = 'admin'
 DEFAULT_ROLES = ('admin-seguridad',)
 DEFAULT_OPERATOR = {'en': 'operator', 'es': 'operador'}
@@ -145,8 +153,9 @@ LIBRARY_NAME = re.compile(r'[A-Z@#$][A-Z0-9@#$]{0,7}')
 NAME8 = re.compile(r'[A-Z0-9@#$]{1,8}')
 VOLSER = re.compile(r'[A-Z0-9]{6}')
 
+PROTECTIONS = ('image_scrub', 'quarantine_days', 'alerts')
 TOP_KEYS = {'language', 'data_folder', 'port', 'api_port', 'service', 'firewall',
-            'libraries', 'admin', 'operator', 'zos'}
+            'libraries', 'admin', 'operator', 'zos', *PROTECTIONS}
 TOP_REQUIRED = {'data_folder', 'port', 'service', 'libraries', 'admin', 'zos'}
 LIBRARY_KEYS = {'name', 'mode', 'drive_type', 'units', 'esoteric', 'first_volume', 'volumes',
                 'media', 'capacity_mb', 'library_id', 'scrpool', 'medianame'}
@@ -229,6 +238,22 @@ TEXT = {
         'operator_user': ('Also make a user to work with tapes and libraries (roles operador and '
                           'admin-librerias)'),
         'operator_name': 'Its name (a-z 0-9 . _ -)',
+        'scrub': ('Check every tape in the disk again every {days} days (each one is read whole, '
+                  'at {rate} MB/s at most, when no job uses it)'),
+        'quarantine': ('Days that the quarantine keeps the image of a tape that was replaced or '
+                       'returned to scratch, before the server DELETES it for good (7 or more; 0: '
+                       'it never deletes)'),
+        'alerts': ('Where to send the alerts: https://HOST/PATH (a webhook), or udp://HOST, '
+                   'tcp://HOST:PORT or tls://HOST (syslog); blank: nowhere.  An address with a '
+                   'secret in it goes in a file: leave it blank, and ETAPE_ADMIN_GUIDE.en.md, 8.3'),
+        'scrub_line': 'Periodic check of the tapes',
+        'scrub_on': 'every {days} days, at {rate} MB/s at most',
+        'scrub_off': 'off',
+        'quarantine_line': 'Quarantine',
+        'quarantine_on': 'the server DELETES what has been in it for {days} days',
+        'quarantine_off': 'the server never deletes it (look at the disk)',
+        'alerts_line': 'Alerts sent to',
+        'alerts_none': 'nowhere (the web shows them)',
         'password': 'Password of {name} (12 characters or more): ',
         'again': 'Again: ',
         'mismatch': 'The two passwords are not the same.',
@@ -270,7 +295,8 @@ TEXT = {
         'step_volumes': 'Library {lib}: {n} volumes {first}-{last} ({media}), {state}',
         'step_user': 'User {name} made ({roles}){operator}; the tools\' user {tools} ({troles}), '
                      'its service key in {path}',
-        'step_operator': ', and the operations user {name} ({roles})',
+        'step_operator': ', and the operations user {name} ({roles}), who changes the '
+                         'password at the first entrance',
         'step_zos': 'z/OS files written in {path}',
         'step_service': 'Service: {what}',
         'step_ready': 'Waiting up to {s} s for the server to be ready...',
@@ -292,8 +318,9 @@ TEXT = {
         'why_platform': 'only Linux with systemd and Windows are prepared',
         'why_spaces': 'a path has blanks, which systemd lines do not take as they are',
         'why_unreadable': 'the account {user} cannot read {path} (put ETAPE in /opt/etape)',
-        'unit_network': ('NOTE: {path} is on network storage: for the service to wait for it when '
-                         'the machine starts, add the lines of ETAPE_ADMIN_GUIDE.en.md, 4.3.2'),
+        'unit_network': ('NOTE: {path}, with the configuration in it, is on network storage: for '
+                         'the service to wait for it when the machine starts, add the lines of '
+                         'ETAPE_ADMIN_GUIDE.en.md, 4.3.2'),
         'service_done': 'installed and started ({how})',
         'ready_ok': '/api/v1/ready: OK, the server serves tapes',
         'ready_not': '/api/v1/ready: NOT READY after {s} s: {detail} (see the log: {log})',
@@ -406,6 +433,23 @@ TEXT = {
         'operator_user': ('Crear tambien un usuario para trabajar con cintas y librerias (roles '
                           'operador y admin-librerias)'),
         'operator_name': 'Su nombre (a-z 0-9 . _ -)',
+        'scrub': ('Repasar todas las cintas del disco cada {days} dias (cada una se lee entera, a '
+                  '{rate} MB/s como mucho, cuando no la usa ningun trabajo)'),
+        'quarantine': ('Dias que la cuarentena guarda la imagen de una cinta reemplazada o devuelta '
+                       'a scratch, antes de que el servidor la BORRE para siempre (7 o mas; 0: no '
+                       'borra nunca)'),
+        'alerts': ('Adonde enviar los avisos: https://MAQUINA/RUTA (un webhook), o '
+                   'udp://MAQUINA, tcp://MAQUINA:PUERTO o tls://MAQUINA (syslog); en blanco: a '
+                   'ningun sitio.  Una direccion con un secreto va en un fichero: dejarlo en '
+                   'blanco, y ETAPE_ADMIN_GUIDE.md, 8.3'),
+        'scrub_line': 'Repaso periodico de las cintas',
+        'scrub_on': 'cada {days} dias, a {rate} MB/s como mucho',
+        'scrub_off': 'apagado',
+        'quarantine_line': 'Cuarentena',
+        'quarantine_on': 'el servidor BORRA lo que lleva en ella {days} dias',
+        'quarantine_off': 'el servidor no la borra nunca (mirar el disco)',
+        'alerts_line': 'Los avisos van a',
+        'alerts_none': 'ningun sitio (los ensena la web)',
         'password': 'Contrasena de {name} (12 caracteres o mas): ',
         'again': 'Otra vez: ',
         'mismatch': 'Las dos contrasenas no son iguales.',
@@ -446,7 +490,8 @@ TEXT = {
         'step_volumes': 'Libreria {lib}: {n} volumenes {first}-{last} ({media}), {state}',
         'step_user': 'Usuario {name} hecho ({roles}){operator}; el de las herramientas, {tools} '
                      '({troles}), con su clave de servicio en {path}',
-        'step_operator': ', y el usuario para operar {name} ({roles})',
+        'step_operator': ', y el usuario para operar {name} ({roles}), que cambia la '
+                         'contrasena en la primera entrada',
         'step_zos': 'Ficheros de z/OS escritos en {path}',
         'step_service': 'Servicio: {what}',
         'step_ready': 'Esperando hasta {s} s a que el servidor este listo...',
@@ -469,9 +514,9 @@ TEXT = {
         'why_platform': 'solo estan preparados Linux con systemd y Windows',
         'why_spaces': 'una ruta tiene blancos, que las lineas de systemd no toman tal cual',
         'why_unreadable': 'la cuenta {user} no puede leer {path} (poner ETAPE en /opt/etape)',
-        'unit_network': ('AVISO: {path} esta en almacenamiento de red: para que el servicio la '
-                         'espere al arrancar la maquina, anadir las lineas de '
-                         'ETAPE_ADMIN_GUIDE.md, 4.3.2'),
+        'unit_network': ('AVISO: {path}, con la configuracion dentro, esta en almacenamiento de '
+                         'red: para que el servicio la espere al arrancar la maquina, anadir las '
+                         'lineas de ETAPE_ADMIN_GUIDE.md, 4.3.2'),
         'service_done': 'instalado y arrancado ({how})',
         'ready_ok': '/api/v1/ready: OK, el servidor sirve cintas',
         'ready_not': '/api/v1/ready: NO LISTO tras {s} s: {detail} (ver el log: {log})',
@@ -848,10 +893,84 @@ def check_operator_name(value, admin, where='operator.name'):
     return name
 
 
-def check_password(password, where='password'):
-    from per_drive_users import MIN_PASSWORD
-    if not isinstance(password, str) or len(password) < MIN_PASSWORD:
-        raise AnswerError(f'{where}: {MIN_PASSWORD} characters at least')
+def check_scrub(value, where='image_scrub'):
+    """The server's "image_scrub", or None: off."""
+    from per_drive_config import _image_scrub
+    try:
+        _image_scrub(value)
+    except ValueError as exc:
+        raise AnswerError(f'{where}: {exc}') from None
+    return None if value is None else dict(value)
+
+
+def check_quarantine(value, where='quarantine_days'):
+    """The days until the server deletes what is in the quarantine, or None
+    (0, null): never.  The server takes less than a week, but not from here:
+    a tape may be missed only days after it was returned."""
+    text = '0' if value is None else _text(value, where)
+    if text == '0':
+        return None
+    if not re.fullmatch(r'[0-9]{1,4}', text) or not MIN_QUARANTINE_DAYS <= int(text) <= 3660:
+        raise AnswerError(f'{where}: {MIN_QUARANTINE_DAYS} to 3660 days, or 0: it never deletes')
+    return int(text)
+
+
+def _destinations(value, base):
+    from per_drive_alertconfig import alerts_configuration
+    try:
+        return alerts_configuration(value, base).destinations
+    except ValueError as exc:
+        text = str(exc)
+        raise AnswerError(text if text.startswith('alerts') else f'alerts: {text}') from None
+
+
+def check_alerts(value, base):
+    """The server's "alerts" (ETAPE_ADMIN_GUIDE 8.3), or None: sent nowhere."""
+    _destinations(value, base)
+    return None if value is None else dict(value)
+
+
+def check_alert_address(value):
+    """The "alerts" with one destination, of its address: a webhook's, or a
+    syslog's as TRANSPORT://HOST:PORT.  Never with a secret: that is the
+    server's secrets_file, which this does not write."""
+    from per_drive_alertconfig import SYSLOG_PORTS
+    text = _text(value or '', 'alerts')
+    if not text:
+        return None
+    transport = text.partition('://')[0].lower()
+    entry = {'name': 'webhook', 'type': 'webhook', 'url': text}
+    if transport in SYSLOG_PORTS:
+        try:
+            parts = urllib.parse.urlsplit(text)
+            host, port = parts.hostname, parts.port
+        except ValueError:
+            host = None
+        if not host or parts.path.strip('/') or parts.query or '@' in parts.netloc:
+            raise AnswerError(f'alerts: {transport}://HOST or {transport}://HOST:PORT')
+        entry = {'name': 'syslog', 'type': 'syslog', 'host': host, 'transport': transport}
+        if port is not None:
+            entry['port'] = port
+    return check_alerts({'destinations': [entry]}, Path('.'))
+
+
+def shown_destination(one):
+    """A destination without what may be a secret of it: the path of its url."""
+    from per_drive_alertconfig import webhook_address
+    if one.type == 'syslog':
+        host = f'[{one.host}]' if ':' in one.host else one.host
+        return f'{one.transport}://{host}:{one.port}'
+    if one.url is None:
+        return one.secrets_file.name
+    return webhook_address(one.url, one.allow_http).target
+
+
+def check_password(password, name, where='password'):
+    """The rules of the server for a password of the user `name` (design 182)."""
+    from per_drive_passwords import PasswordRules, problem
+    wrong = problem(password, name, PasswordRules())
+    if wrong:
+        raise AnswerError(f'{where}: {wrong}')
     return password
 
 
@@ -1006,6 +1125,9 @@ def check_answers(raw, detect=None, language=None):
         if operator.get('password_file') is not None:
             answers['operator']['password_file'] = check_folder(operator['password_file'],
                                                                 'operator.password_file')
+    answers['image_scrub'] = check_scrub(raw.get('image_scrub'))
+    answers['quarantine_days'] = check_quarantine(raw.get('quarantine_days'))
+    answers['alerts'] = check_alerts(raw.get('alerts'), answers['data_folder'])
     zos = raw['zos']
     _keys(zos, ZOS_KEYS, ZOS_REQUIRED, 'zos')
     answers['zos'] = {'hlq': zos['hlq'], 'proclib': zos['proclib'], 'parmlib': zos['parmlib'],
@@ -1066,6 +1188,18 @@ def zos_answers(answers, language=None):
         raise AnswerError(f'zos: {exc}') from None
 
 
+def alerts_record(alerts):
+    """The "alerts" for the next machine, or None: without a webhook whose
+    address has a path, which may be the secret of it (that of a chat is)."""
+    from per_drive_alertconfig import webhook_address
+    if alerts is None:
+        return None
+    kept = [one for one in alerts.get('destinations', []) if one.get('url') is None
+            or webhook_address(one['url'], allow_http=True).path == '/']
+    return {**{key: value for key, value in alerts.items() if key != 'destinations'},
+            **({'destinations': kept} if kept else {})} or None
+
+
 def answers_record(answers):
     """The answers as a file of this installer takes them, without the
     password (setup-answers.json): the same installation elsewhere."""
@@ -1089,6 +1223,9 @@ def answers_record(answers):
     if answers.get('operator') is not None:
         record['operator'] = {'name': answers['operator']['name'],
                               'roles': answers['operator']['roles']}
+    protections = {**{key: answers[key] for key in PROTECTIONS},
+                   'alerts': alerts_record(answers['alerts'])}
+    record.update({key: value for key, value in protections.items() if value is not None})
     record['zos'] = zos
     return record
 
@@ -1131,9 +1268,10 @@ class Asker:
             except AnswerError as exc:
                 self.talk.say(f'  {str(exc).split(": ", 1)[-1]}')
 
-    def yes(self, key, default=True):
+    def yes(self, key, default=True, **words):
         while True:
-            raw = self._read(self.talk.t(key) + self.talk.t('yes_no' if default else 'no_yes'))
+            raw = self._read(self.talk.t(key, **words)
+                             + self.talk.t('yes_no' if default else 'no_yes'))
             raw = raw.strip().lower()
             if not raw:
                 return default
@@ -1153,7 +1291,7 @@ class Asker:
                 self.talk.say(f'  {self.talk.t("mismatch")}')
                 continue
             try:
-                return check_password(first)
+                return check_password(first, name)
             except AnswerError as exc:
                 self.talk.say(f'  {str(exc).split(": ", 1)[-1]}')
 
@@ -1218,6 +1356,10 @@ def interview(asker, detect=None):
         raw['operator'] = {'name': asker.value(
             'operator_name', DEFAULT_OPERATOR[talk.language],
             lambda v: check_operator_name(v, admin))}
+    raw['image_scrub'] = (dict(DEFAULT_SCRUB) if asker.yes(
+        'scrub', True, days=DEFAULT_SCRUB['days'], rate=DEFAULT_SCRUB['mb_per_second']) else None)
+    raw['quarantine_days'] = asker.value('quarantine', DEFAULT_QUARANTINE_DAYS, check_quarantine)
+    raw['alerts'] = asker.value('alerts', '', check_alert_address)
     raw['service'] = True                   # asked later, when it can be done
     raw['language'] = talk.language
     return raw
@@ -1384,6 +1526,13 @@ def server_configuration(answers, way=None):
     commands = restart_commands(way) if answers.get('service') else []
     if commands and all(len(c) <= MAX_RESTART_LENGTH for c in commands):
         config['service'] = {'restart': commands}
+    if answers['image_scrub'] is not None:
+        config['image_scrub'] = answers['image_scrub']
+    if answers['quarantine_days'] is not None:      # and no return to scratch is reclaimed
+        config['scratch_reclaim'] = {'grace_hours': None,
+                                     'quarantine_days': answers['quarantine_days']}
+    if answers['alerts'] is not None:
+        config['alerts'] = answers['alerts']
     config.update({'systems': {name: system}, 'libraries': libraries})
     return config
 
@@ -1424,7 +1573,10 @@ def restrict_windows_folder(folder, talk):
 def make_folders(answers, talk):
     """The data folder (on Windows its access narrowed when this installer
     makes it or finds it empty; one with files in it is said, not
-    changed), its log folder and a folder per library."""
+    changed), its log folder and a folder per library, with the server's own
+    in it: without that one, a library on network storage is one whose disk
+    is not there."""
+    from per_drive_layout import state_dir
     data = answers['data_folder']
     empty = not data.exists() or (data.is_dir() and not any(data.iterdir()))
     data.mkdir(parents=True, exist_ok=True)
@@ -1438,6 +1590,7 @@ def make_folders(answers, talk):
     for lib in answers['libraries']:
         folder = library_folder(answers, lib)
         folder.mkdir(exist_ok=True)
+        state_dir(folder).mkdir(0o700, exist_ok=True)
         made.append(folder)
     talk.say(talk.t('step_folders', path=', '.join(str(p) for p in made)))
 
@@ -1607,7 +1760,9 @@ def make_admin(configuration, admin, password, talk, operator=None, operator_pas
     """The first user (the API turns to users), the operations user when
     one is asked for, and a service key in the API token file, as
     tools/etape_users.py add and key do, each in the admin journal.  The
-    key replaces the token file whole (0600 on POSIX)."""
+    key replaces the token file whole (0600 on POSIX).  The operations user
+    changes the password at the first entrance (design 182): who installs
+    knows it."""
     from per_drive_api import TOKEN_FILE, USERS_FILE, AdminJournal, users_journal_mode
     from per_drive_config import load_server_configuration
     from per_drive_layout import state_dir, state_path
@@ -1630,10 +1785,11 @@ def make_admin(configuration, admin, password, talk, operator=None, operator_pas
                                 request={'name': admin['name'], 'roles': admin['roles']}))
             if operator is not None:
                 failed = operator['name']
-                store.create_user(operator['name'], operator_password, operator['roles'])
+                store.create_user(operator['name'], operator_password, operator['roles'],
+                                  given=True)
                 journal.record(dict(operator=who, client='local', method='CLI',
                                     path='etape_setup add', status=200, result={'done': 'add'},
-                                    request={'name': operator['name'],
+                                    request={'name': operator['name'], 'given': True,
                                              'roles': operator['roles']}))
             failed = TOOLS_USER
             # The tools' user: its password is never used (nor kept); it
@@ -1906,6 +2062,7 @@ def plan(answers, talk, way, why):
                  f'{zos["hlq"]}.ETAPE.LOADLIB {zos["proclib"]}(ETAPESRV) '
                  f'{zos["parmlib"]}(PROG{zos["prog_suffix"]}), {data / ZOS_FOLDER}')
     lines.append(f'  {talk.t("system_line")}: {system_text(answers, talk)}')
+    lines += protection_lines(answers, talk)
     if way == 'windows':
         rule = (talk.t('firewall_plan', rule=FIREWALL_RULE, port=answers['port'],
                        remote=remote_addresses(answers, talk))
@@ -1924,6 +2081,29 @@ def plan(answers, talk, way, why):
     lines.append(f'  {talk.t("service_line")}: {service}; API 127.0.0.1:{answers["api_port"]}, '
                  f'ETP2 0.0.0.0:{answers["port"]}')
     return lines
+
+
+def protection_lines(answers, talk):
+    scrub, days = answers['image_scrub'], answers['quarantine_days']
+    to = [f'{one.name} ({shown_destination(one)})'
+          for one in _destinations(answers['alerts'], answers['data_folder'])]
+    return [f'  {talk.t(label)}: {text}' for label, text in (
+        ('scrub_line', talk.t('scrub_off') if scrub is None else
+         talk.t('scrub_on', days=scrub['days'], rate=scrub['mb_per_second'])),
+        ('quarantine_line', talk.t('quarantine_off') if days is None else
+         talk.t('quarantine_on', days=days)),
+        ('alerts_line', ', '.join(to) or talk.t('alerts_none')))]
+
+
+def dry_configuration(answers, way):
+    """What a dry run shows of the configuration: the url of a webhook, which
+    may be a secret, only up to its port."""
+    config = json.loads(json.dumps(server_configuration(answers, way)))
+    entries = (config.get('alerts') or {}).get('destinations', [])
+    for entry, one in zip(entries, _destinations(answers['alerts'], answers['data_folder'])):
+        if entry.get('url') is not None:
+            entry['url'] = shown_destination(one)
+    return config
 
 
 def operator_text(answers, talk):
@@ -2050,7 +2230,7 @@ def _password_of(user, where, asker):
         except OSError as exc:
             raise AnswerError(f'{where}.password_file: {path} not readable '
                               f'({exc.__class__.__name__})') from None
-        return check_password(line.rstrip('\r\n'), f'{where}.password_file')
+        return check_password(line.rstrip('\r\n'), user['name'], f'{where}.password_file')
     if asker is not None:
         return asker.password(user['name'])
     raise AnswerError(f'{where}.password_file: missing answer (or --password-stdin)')
@@ -2065,13 +2245,14 @@ def obtain_password(args, answers, stdin, asker):
         line = stdin.readline()
         if not line:
             raise AnswerError('--password-stdin: no line on the standard input')
-        first = check_password(line.rstrip('\r\n'), '--password-stdin')
+        first = check_password(line.rstrip('\r\n'), answers['admin']['name'], '--password-stdin')
         if operator is None:
             return first, None
         line = stdin.readline()
         if not line:
             raise AnswerError('--password-stdin: the operator\'s password, a second line')
-        return first, check_password(line.rstrip('\r\n'), '--password-stdin (operator)')
+        return first, check_password(line.rstrip('\r\n'), operator['name'],
+                                     '--password-stdin (operator)')
     first = _password_of(answers['admin'], 'admin', asker)
     return first, (None if operator is None else _password_of(operator, 'operator', asker))
 
@@ -2213,7 +2394,7 @@ def main(argv=None, stdin=None, out=None, err=None, ask=input, secret=getpass.ge
         for line in plan(answers, talk, way, why):
             talk.say(line)
         if args.dry_run:
-            talk.say(json.dumps(server_configuration(answers, way), indent=1))
+            talk.say(json.dumps(dry_configuration(answers, way), indent=1))
             talk.say(talk.t('dry'))
             return 0
         if asker is not None and not asker.yes('proceed', True):

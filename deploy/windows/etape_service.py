@@ -19,6 +19,9 @@ does what a service manager would:
   most --restart-limit times in --restart-window seconds; never after exit
   status 2 (its configuration or its start was refused: an operator must
   fix it) or 75 (another server holds the store's lease), nor after 0;
+- starts it again at once when it ends with status 80: a restart that was
+  asked for (tools/etape_drain.py restart), which z/OS waits for some 30 s.
+  It tells the server so (ETAPE_SUPERVISOR), and it is no failure;
 - stops it in order when the stop file appears (install-etape-service.ps1
   -Stop writes it): CTRL+BREAK on Windows, SIGTERM elsewhere, the server's
   own orderly stop; after --stop-timeout seconds, ended at once.  The stop
@@ -44,6 +47,8 @@ HERE = Path(__file__).resolve().parent
 DEFAULT_SERVER = HERE.parents[1] / 'python_server' / 'per_drive_server.py'
 NO_RESTART = {0: 'an orderly end', 2: 'its configuration or its start was refused',
               75: 'another server holds the lease of its store'}
+RESTART_NOW = 80            # per_drive_planned.EXIT_RESTART
+SUPERVISOR = 'task:1'       # and how it tells the server who starts it again, in how many seconds
 POLL = 0.5
 
 
@@ -127,6 +132,7 @@ def start(args, console):
               else {'start_new_session': True})
     process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=console,
                                stderr=subprocess.STDOUT,
+                               env=dict(os.environ, ETAPE_SUPERVISOR=SUPERVISOR),
                                cwd=str(Path(args.server).resolve().parents[1]), **kwargs)
     process.etape_release = kill_with_runner(process)
     return process
@@ -186,6 +192,9 @@ def run(args):
             if status in NO_RESTART:
                 say(console, f'THE SERVER ENDED ({status}): {NO_RESTART[status]}; NOT RESTARTED')
                 return status
+            if status == RESTART_NOW:
+                say(console, f'THE SERVER ENDED ({status}): A PLANNED RESTART; STARTED AGAIN NOW')
+                continue
             now = time.monotonic()
             failures = [t for t in failures if now - t < args.restart_window] + [now]
             if len(failures) > args.restart_limit:

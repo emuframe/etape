@@ -9,8 +9,9 @@
     That runner starts python_server\per_drive_server.py, appends its
     standard output and error to the console file, restarts it when it
     fails (never after exit status 2, a configuration or start refused, nor
-    75, a lease held), and stops it in order when -Stop writes the stop
-    file.  The server's own log goes to its rotated log file (--log-file,
+    75, a lease held) or when it was asked to be (tools\etape_drain.py
+    restart, which fails no job), and stops it in order when -Stop writes
+    the stop file.  The server's own log goes to its rotated log file (--log-file,
     --log-max-bytes, --log-backups).
 
     It uses only what Windows has (Task Scheduler, icacls, local accounts)

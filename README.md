@@ -45,6 +45,8 @@ Espanol: [`README.es.md`](README.es.md).
   DSN and volume, in a journal chained with SHA-256.
 - **Administration**: API and web (Spanish and English) with users, five
   roles and a change log; the API validates each operation.
+- **Monitoring**: alerts on the web, by webhook or by syslog, and metrics for
+  Prometheus.
 
 ## Pieces
 
@@ -58,7 +60,7 @@ Espanol: [`README.es.md`](README.es.md).
  +-------------------------------+   per unit  +--------------------------+
 ```
 
-## Public beta (0.1.6)
+## Public beta (0.1.9)
 
 ETAPE is a beta: not for production.  The z/OS binary only activates, by
 default, on IBM Z Development and Test Environment or an equivalent
@@ -72,7 +74,7 @@ not an IBM product; IBM neither supports nor endorses it.
 
 Each published version is a GitHub release with:
 
-- `etape-zos-0.1.6.xmit`: the z/OS part, the load library in TSO
+- `etape-zos-0.1.9.xmit`: the z/OS part, the load library in TSO
   TRANSMIT format (the modules `ETAPESRV`, `IFG019VM`, `ETAPUX20` and
   `ETAPSCRD`);
 - the tape server and the web, which are also this repository;
@@ -104,12 +106,19 @@ How to check the download and how to install: [`INSTALL.en.md`](INSTALL.en.md).
   Vite, IBM Carbon); the server itself serves it.
 - [`tools/`](tools/): the operator tools (`etape_users.py`, `etape_standalone.py`,
   `etape_health.py`, the health probe, `etape_diag.py`, the diagnostic
-  bundle, `etape_storage.py`, which tries a folder before it holds tapes, and
-  `etape_cloud.py`, the copies in the cloud) and the installer (`etape_setup.py`, with `etape_zosgen.py`,
+  bundle, `etape_storage.py`, which tries a folder before it holds tapes,
+  `etape_cloud.py`, the copies in the cloud, `etape_drain.py`, which restarts
+  the server without failing a job, `etape_journals.py`, the old months of the
+  journals, and `etape_backup.py`, the backup
+  without stopping the server), the MCP server for an AI assistant
+  (`etape_mcp.py`) and the installer (`etape_setup.py`, with `etape_zosgen.py`,
   which writes the z/OS part).
+- [`docs/etape-openapi.json`](docs/etape-openapi.json): the description of the API
+  (OpenAPI 3.1).
 - [`docker/`](docker/): the server's container image (its `Dockerfile`).
 - [`deploy/`](deploy/): the server as a service (the systemd unit and the Windows
-  scheduled task) and the installer's answers example.
+  scheduled task), the installer's answers example and, in `deploy/monitoring/`, examples
+  for Prometheus and Grafana.
 - The root: the STC procedure ([`ETAPESRV_PROC.jcl`](ETAPESRV_PROC.jcl)), the sample
   configuration ([`ETAPECFG.cfg`](ETAPECFG.cfg)), the scratch jobs ([`EXPROC.jcl`](EXPROC.jcl),
   [`SCRDELTA.jcl`](SCRDELTA.jcl), [`SCRDALOC.jcl`](SCRDALOC.jcl), [`SCRFULL.jcl`](SCRFULL.jcl)) and the documentation.

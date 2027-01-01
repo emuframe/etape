@@ -70,14 +70,14 @@ recall-all ask the management API (--url), with the token file of
 --token-file or the one beside the primary library.  One with TLS is
 verified against the system's CAs, or --cafile; --insecure-loopback does not
 verify the certificate of a loopback address (this machine, or inside the
-server's container).  No secret is shown.
+server's container).  http, only to a loopback address.  No secret is shown.
 Plain standard library.  Exit status: 0 done; 1 refused, something is not
 right, or the server or the store does not answer; 2 usage.
 """
 import argparse
 import base64
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import replace
 import hashlib
 import json
@@ -105,7 +105,9 @@ from etape_health import add_tls_options  # noqa: E402
 from etape_standalone import (DEFAULT_URL, Refused, Unconfigured, api_sender, read_token,  # noqa: E402
                               token_path)
 from per_drive_cloudconfig import CredentialSource, cloud_configuration  # noqa: E402
-from per_drive_config import _read, expand_volumes, load_server_configuration  # noqa: E402
+from per_drive_bounded import ended_within  # noqa: E402
+from per_drive_config import (_read, expand_volumes, library_names,  # noqa: E402
+                              load_server_configuration)
 from per_drive_diskspace import size_text  # noqa: E402
 from per_drive_durability import (Ledger, RecoveryRequired, _compute_evidence, canonical,  # noqa: E402
                                   replace_file, sync_directory)
@@ -128,6 +130,7 @@ LOOK = 5.0                      # seconds between two looks at the recalls
 IDLE_LOOKS = 3                  # with nothing in course: what is left has failed
 DEAF_LOOKS = 12                 # the API may not answer for a while
 OLD = 60                        # seconds: what it says of a folder that does not answer
+ANSWER = 5.0                    # seconds for a folder to say whether it is another one
 VOLSER = re.compile('[A-Z0-9]{6}')
 STORE_ID = re.compile('[0-9A-F]{32}')
 CODE = re.compile('[0-9A-F]{8}')
@@ -249,9 +252,17 @@ def _configured(args, load):
         raise Unconfigured(f'{args.config}: {_reason(exc)}') from None
 
 
-def configuration(args):
-    """(the ServerConfiguration, the libraries asked for)."""
-    config = _configured(args, load_server_configuration)
+def configuration(args, folders=None):
+    """(the ServerConfiguration, the libraries asked for).  folders(names of
+    all): those whose folder is looked at, by default the ones asked for.  One
+    that does not answer stops no order that has nothing to do in it."""
+    def load(path):
+        names = library_names(_read(path))
+        looked = (folders(names) if folders is not None else
+                  [args.library] if args.library else names)
+        return load_server_configuration(path, missing=[name for name in names
+                                                        if name not in looked])
+    config = _configured(args, load)
     if not getattr(args, 'library', None):
         return config, list(config.libraries)
     library = config.library_named(args.library)
@@ -859,8 +870,18 @@ def room(libraries, needs):
 
 
 def recall_all(args, out, sender, wait, err, **_):
-    config, libraries = configuration(args)
+    # The server knows which libraries are there: no folder is looked at before.
+    config, libraries = configuration(args, folders=lambda names: ())
     api = Api(args, sender, err)
+    # Those that are not in service are not in the view of the cloud: what only
+    # the bucket has of them would be passed over.
+    out_of = set(api.get('/status')['libraries_missing'])
+    lost = [library.name for library in libraries if library.name in out_of]
+    if lost:
+        raise Refused(f'not in service now, so what is only in the cloud of it is not known: '
+                      f'{" ".join(lost)}.  Wait until its folder is back (the server\'s status says '
+                      'why it is not)'
+                      + ('' if args.library else ', or name the other libraries one by one'))
     view = api.get('/cloud')['libraries']
     others = sorted(name for name in view if config.library_named(name) is None)
     if others and args.library is None:
@@ -1278,7 +1299,8 @@ class Prune:
 
 
 def prune(args, out, **_):
-    config, (library,) = configuration(args)
+    # The identity of the server's copies is in the folder of the first library.
+    config, (library,) = configuration(args, folders=lambda names: [*names[:1], args.library])
     settings, directory = with_cloud(args, config.cloud), library.tape_directory
     store = stored_identity(config.primary.tape_directory)
     if store is None:
@@ -1380,10 +1402,16 @@ DONE, KEPT, REFUSED, NONE = 'done', 'kept', 'refused', 'none'
 
 
 def same_folder(one, other):
-    try:
-        return os.path.samefile(one, other)
-    except OSError:
-        return False
+    """One of them answers.  The other, when it says nothing in ANSWER
+    seconds, is another one: a file server that is off, as the one of the
+    library that is built again may be."""
+    said = []
+
+    def ask():
+        with suppress(OSError):
+            said.append(os.path.samefile(one, other))
+    ended_within(ANSWER, {'samefile': ask})
+    return said == [True]
 
 
 def stores_of(client, settings, library):

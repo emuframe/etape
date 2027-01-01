@@ -237,6 +237,9 @@ class _Session:
     # Design 91a: the z/OS system of the session (None: a server that names
     # no systems, as before).  One live session a (system, device).
     system: str | None = None
+    # Design 187: whose the mounted volume is, as its MNTS said, and since when.
+    job: dict = field(default_factory=dict)
+    since: float = 0.0
 
     @property
     def key(self):
@@ -273,6 +276,7 @@ class OwnershipCatalog:
     # scratch reclaim, under 2 s per volume) waits this long, then fails.
     MAINTENANCE_WAIT = 60.0
     RETIREMENT_WAIT = 10.0      # under the 15 s an MNTS has with SERVERIP2
+    READER_WAIT = 5.0           # a reader lets go within a second (reading())
 
     def __init__(self):
         self._lock = threading.Lock()
@@ -281,15 +285,52 @@ class OwnershipCatalog:
         self._volumes = {}
         self._retiring_devices = set()
         self._maintenance = set()
+        self._readers = {}          # volume -> how many read its image in the background
 
     def hold_for_maintenance(self, volume):
         """32c: reserve volume while nobody owns it.  False when it is
         mounted, retained (recovery_required) or already held."""
-        with self._lock:
+        with self._condition:
             if volume in self._volumes or volume in self._maintenance:
                 return False
-            self._maintenance.add(volume)
+            self._hold(volume)
             return True
+
+    def _hold(self, volume):
+        """The caller has the lock, which others take while it waits."""
+        self._maintenance.add(volume)
+        self._condition.wait_for(lambda: volume not in self._readers, self.READER_WAIT)
+
+    def taken(self, volume):
+        """A live session has it mounted, or it is reserved."""
+        with self._lock:
+            return self._taken(volume)
+
+    def _taken(self, volume):
+        entry = self._volumes.get(volume)
+        return volume in self._maintenance or (
+            entry is not None and entry.owner.session in self._sessions)
+
+    @contextmanager
+    def reading(self, volume):
+        """Design 179: the image is read in the background (the periodic check)
+        inside this; whether it may be: nobody has the volume (taken()).  It is
+        no reservation: who reads asks taken() at each piece and lets go.  A
+        reservation waits for that (READER_WAIT at most, then as ever): Windows
+        does not rename an open file, and the orders that move one try once."""
+        with self._lock:
+            free = not self._taken(volume)
+            if free:
+                self._readers[volume] = self._readers.get(volume, 0) + 1
+        try:
+            yield free
+        finally:
+            if free:
+                with self._condition:
+                    self._readers[volume] -= 1
+                    if not self._readers[volume]:
+                        del self._readers[volume]
+                    self._condition.notify_all()
 
     def end_maintenance(self, volume):
         with self._condition:
@@ -301,19 +342,26 @@ class OwnershipCatalog:
         with self._lock:
             return volume in self._maintenance
 
+    def _left(self, volume):
+        """Nobody has the volume (the caller holds the lock)."""
+        entry = self._volumes.get(volume)
+        return volume not in self._maintenance and (entry is None or (
+            entry.recovery_required and entry.owner.session not in self._sessions))
+
+    def left(self, volume):
+        """hold_retained() would reserve it now."""
+        with self._lock:
+            return self._left(volume)
+
     def hold_retained(self, volume):
         """32e-3: reserve a retained volume for its replacement: its entry
         is recovery_required and its session is gone, or it has none (a
         startup refusal).  False when it is mounted, held or its session
         still lives.  A MNTS of it waits meanwhile, as for maintenance."""
-        with self._lock:
-            if volume in self._maintenance:
+        with self._condition:
+            if not self._left(volume):
                 return False
-            entry = self._volumes.get(volume)
-            if entry is not None and (not entry.recovery_required
-                                      or entry.owner.session in self._sessions):
-                return False
-            self._maintenance.add(volume)
+            self._hold(volume)
             return True
 
     def end_retained(self, volume, replaced):
@@ -394,7 +442,10 @@ class OwnershipCatalog:
                 and entry.owner.session != session
                 and unit_key(entry.system, entry.owner.device) in self._retiring_devices)
 
-    def mount(self, session, mount, volume, mode='R'):
+    def mount(self, session, mount, volume, mode='R', admit=None):
+        """admit(): raises what refuses the mount, asked once nobody holds the
+        volume and before it is anybody's (design 188): what a mount that waited
+        was asked for may be another tape since."""
         if not isinstance(volume, str) or not re.fullmatch(r'[A-Z0-9]{6}', volume):
             raise OwnershipError('Invalid volume')
         if type(mount) is not int or not 0 < mount < 2**64 or mode not in ('R', 'W'):
@@ -416,6 +467,8 @@ class OwnershipCatalog:
                 if remaining <= 0:
                     raise OwnershipError('VOLUME IN USE')
                 self._condition.wait(remaining)
+            if admit is not None:
+                admit()
             state = self._sessions.get(session)
             if state is None:
                 raise OwnershipError('Session closed')
@@ -435,6 +488,7 @@ class OwnershipCatalog:
                 raise OwnershipError('Stale mount identity')
             self._volumes[volume] = Mount(owner, volume, mode, system=state.system)
             state.volume, state.last_mount = volume, mount
+            state.job, state.since = {}, time.time()
             return owner
 
     def _lookup(self, owner, volume):
@@ -541,6 +595,21 @@ class OwnershipCatalog:
         with self._lock:
             return [(session.system, session.device, session.volume)
                     for session in self._sessions.values()]
+
+    def note_job(self, session, job):
+        """Design 187: whose the volume that this session has mounted is: job,
+        jobid and user, those that its MNTS had."""
+        with self._lock:
+            state = self._sessions.get(session)
+            if state is not None:
+                state.job = dict(job)
+
+    def mounted(self):
+        """Design 187: [(system, device, volume, job, since)] of the live
+        sessions with a volume."""
+        with self._lock:
+            return [(session.system, session.device, session.volume, session.job, session.since)
+                    for session in self._sessions.values() if session.volume is not None]
 
     def holder(self, volume):
         """Design 91a: (system, device) of the live session that has volume

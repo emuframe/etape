@@ -217,6 +217,17 @@ def is_current(state, image, endpoint=None, bucket=None):
             and endpoint in (None, copy['endpoint']) and bucket in (None, copy['bucket']))
 
 
+def overtaken(state):
+    """Whether a later copy of the volume than its own is in the same bucket:
+    a library built again from there takes the last one made.  Of a tape that
+    came back from quarantine and was only in the cloud (take_back()): it is
+    copied again as soon as its image is on the disk."""
+    copy = None if state is None else state['copy']
+    return copy is not None and any(
+        old['generation'] > copy['generation']
+        and all(old[name] == copy[name] for name in ('endpoint', 'bucket')) for old in state['old'])
+
+
 def pending_order(directory, volume):
     """An order of the volume cut half way left its file: it is finished, or
     removed if it had not begun (per_drive_cutorder, without looking at
@@ -334,6 +345,39 @@ def retire_copy(directory, volume, folder, now=None):
     except (RecoveryRequired, OSError, ValueError) as exc:
         logging.error('ETAPE cloud state of %s: its copy could not be noted as an old one: %s',
                       volume, exc)
+
+
+def kept_copy(state, folder, image):
+    """The old copy of what that folder of quarantine keeps (its name), when
+    it is of this image; or None."""
+    return next((copy for copy in reversed([] if state is None else state['old'])
+                 if copy.get('quarantine') == folder
+                 and all(copy['image'][name] == image[name] for name in IMAGE)), None)
+
+
+def take_back(directory, volume, folder, aside, image, labels, now=None):
+    """Design 188: `image`, that `folder` of quarantine kept, is the volume's
+    again, and so is the copy that was made of it; the copy of what the volume
+    was until now is an old one, tied to the folder `aside`.  labels: the
+    first ones of the image, or None: it is only in the cloud.  One on the
+    disk whose copy is not the last made of the volume (the library built
+    again from the bucket would take the other) is left to be copied again;
+    one that is not keeps its copy, its only image, until it is (overtaken())."""
+    def change(state):
+        if state is None or (state['copy'] is not None and is_current(state, image)):
+            return None                         # done before a cut
+        back = kept_copy(state, folder, image)
+        old = list(state['old'])
+        if state['copy'] is not None:
+            old.append(dict(state['copy'], since=utc_stamp(now), quarantine=aside))
+        if back is None or (labels is not None and back['generation'] < state['generation']):
+            return dict(state, copy=None, labels=None, old=old)
+        old.remove(back)
+        return dict(state, labels=labels, old=old, copy={
+            name: value for name, value in back.items() if name not in ('since', 'quarantine')})
+    if not reading.absent(path(directory, volume)):
+        return update(directory, volume, change)
+    return None
 
 
 def _settle_evicted(directory, volume, leftover, abort=None):

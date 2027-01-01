@@ -23,6 +23,7 @@ import per_drive_lab
 import per_drive_progress as progress
 import per_drive_rawio as rawio
 import per_drive_reading as reading
+import per_drive_room as room
 import per_drive_writepoint
 from etape_server import AWSTape, TapeBlock
 from per_drive_durability import (EvidenceAborted, Ledger, RecoveryRequired, forget_evidence, gone,
@@ -102,10 +103,10 @@ class _WriteThrough:
     are not known yet although sure is past them, or None; grouped: its
     flushes wait for a group, so what is past sure has to be read back;
     flushed: up to where a local folder was asked to have the bytes on its
-    disk (D207)."""
+    disk (D207); index: a candidate's, until the tape takes it."""
     __slots__ = ('kind', 'path', 'start', 'end', 'digest', 'snapshots', 'last_tm',
                  'original', 'original_at', 'committed_size', 'written', 'sure', 'owed',
-                 'grouped', 'flushed')
+                 'grouped', 'flushed', 'index')
     SNAPSHOT = 8 << 20
 
     def __init__(self, kind, path, start, end, digest, original=b'', committed_size=0):
@@ -121,6 +122,7 @@ class _WriteThrough:
         self.owed = None
         self.grouped = False
         self.flushed = end
+        self.index = None
 
 
 class _Sink:
@@ -600,23 +602,25 @@ class PerDriveStore:
                     # its end is not read at every pass for ever.
                     self._again[volume] = now + 10 * (now - began)
 
-    def _claim_volume(self, session, mount, volume, mode):
+    def _claim_volume(self, session, mount, volume, mode, admit=None):
         """The catalog's mount; D206: of a volume that waits for its folder,
         after reading it, or a temporary refusal (an OSError), never the
         RECOVERY REQUIRED that makes a read recovery give up."""
         if volume in self._unread and not self._verify_unread(volume):
             self._await_reading(volume)
         try:
-            return self.catalog.mount(session, mount, volume, mode)
+            return self.catalog.mount(session, mount, volume, mode,
+                                      **({} if admit is None else {'admit': admit}))
         except OwnershipError as exc:
             if volume in self._unread and 'RECOVERY' in str(exc):
                 raise self._not_yet(volume) from exc
             raise
 
-    def mount(self, session, mount, volume, mode='R'):
+    def mount(self, session, mount, volume, mode='R', admit=None):
+        """admit: as the catalog's."""
         with self._call():
             self._policy.require_volume(volume)
-            owner = self._claim_volume(session, mount, volume, mode)
+            owner = self._claim_volume(session, mount, volume, mode, admit)
             half = False                # its MOUNTED record is on the disk, or may be
 
             def not_loaded(cause):
@@ -1086,7 +1090,12 @@ class PerDriveStore:
         and payloads, compressed as stored): the persisted records by their
         index, the tail in memory by its blocks.  The tape's length used,
         what a real drive's position on the tape is."""
-        blocks = tape.blocks
+        return PerDriveStore._size_of(tape.blocks)
+
+    @staticmethod
+    def _size_of(blocks, raw=True):
+        """The bytes of these records in an image; raw False: without those
+        that are still to be compressed, which nobody knows."""
         if isinstance(blocks, aws_index.IndexedBlocks):
             size, tail = blocks.index.end(blocks.persisted), blocks.tail
         else:
@@ -1094,6 +1103,8 @@ class PerDriveStore:
         for block in tail:
             if block.is_tapemark:
                 size += aws_format.HEADER_SIZE
+                continue
+            if not (raw or block.stored):
                 continue
             payload = len(block.stored) if block.stored else block.length
             segments = aws_format.segment_lengths(payload)
@@ -1137,15 +1148,57 @@ class PerDriveStore:
             entries = [(base+i, self._entry_block(b)) for i, b in enumerate(blocks)]
             if tape.write_entries_rejection_reason(entries):
                 return False
-            self._note_write(volume, tape, ledger, owner, base)
-            if ledger.latest['state'] != 'DIRTY':
-                ledger.append('DIRTY', ledger.latest['image'], owner)
-            if not tape.write_entries_at(entries):
-                raise RecoveryRequired('RECOVERY REQUIRED: absolute batch rejected')
+            first, ready = ledger.latest['state'] != 'DIRTY', None
+            if first:
+                try:
+                    ready = self._before_first(volume, tape, ledger, base)
+                except room.NoRoom as exc:
+                    return exc              # nothing of the volume has changed
+            try:
+                self._note_write(volume, tape, ledger, owner, base)
+                if first:
+                    ledger.append('DIRTY', ledger.latest['image'], owner)
+                if not tape.write_entries_at(entries):
+                    raise RecoveryRequired('RECOVERY REQUIRED: absolute batch rejected')
+            except BaseException:
+                if ready is not None and ready.kind == 'candidate':
+                    self._drop(ready.path)
+                raise
             if self._write_through:
-                self._wt_write(volume, tape, ledger)
+                self._wt_write(volume, tape, ledger, ready)
             return True
-        return self._operate(owner, volume, mutate)
+        done = self._operate(owner, volume, mutate)
+        if isinstance(done, room.NoRoom):
+            logging.error('ETAPE ERROR: VOLUME %s IS NOT WRITTEN: %s: THE VOLUME IS AS IT WAS',
+                          volume, done)
+            raise room.WriteRefused('ITS DISK HAS NO ROOM TO COPY THE TAPE') from done
+        return done
+
+    def _before_first(self, volume, tape, ledger, base):
+        """D279 (design 180): before the DIRTY record of the first write since
+        the commit, the destination of what it writes, and whole the copy of
+        the tape that it may need (_wt_open).  A copy that does not fit
+        (NoRoom) or fails leaves a volume with nothing uncommitted, and none
+        of its bytes is in the disk.  None: the copy, if any, is made later,
+        and here its room is only asked for."""
+        blocks = tape.blocks
+        indexed = isinstance(blocks, aws_index.IndexedBlocks)
+        if self._write_through and indexed:
+            ready = self._wt_open(volume, tape, ledger, base)
+            if ready is not None:
+                return ready
+        if (base < tape.persisted_blocks - 1 or not self._sync_append
+                or getattr(tape, 'committed_hash', None) is None):
+            room.check(self.directory, blocks.index.end(base) if indexed
+                       else self._size_of(blocks[:base], raw=not self._compression.active))
+        return None
+
+    @staticmethod
+    def _drop(path):
+        """The file of a copy that failed, out of the disk at once: for the
+        next publication of its volume it may be days."""
+        with suppress(OSError):
+            fence.remove(path)
 
     # -- where the writes since the last commit began (per_drive_writepoint) --------
 
@@ -1185,21 +1238,23 @@ class PerDriveStore:
 
     # -- S1 (design 62): what a WBAS writes goes to disk as it arrives ---------------
 
-    def _wt_write(self, volume, tape, ledger):
-        """Put the tail of a mounted tape in its write-through destination:
-        the end of VOLSER.aws for an append, else a candidate image.  The
-        tail waits in memory (as before design 62) only while the mount's
-        PrefixHasher is still computing the committed image's hash."""
+    def _wt_write(self, volume, tape, ledger, ready=None):
+        """Put the tail of a mounted tape in its write-through destination
+        (ready: the one that _before_first opened): the end of VOLSER.aws for
+        an append, else a candidate image.  The tail waits in memory (as
+        before design 62) only while the mount's PrefixHasher is still
+        computing the committed image's hash."""
         blocks = tape.blocks
         if not isinstance(blocks, aws_index.IndexedBlocks) or not blocks.tail:
             return
         wt = getattr(tape, 'write_through', None)
         try:
             if wt is None:
-                wt = self._wt_open(volume, tape, ledger)
+                wt = ready or self._wt_open(volume, tape, ledger, blocks.persisted)
                 if wt is None:
                     return
                 tape.write_through = wt
+                self._wt_adopt(blocks, wt)
             self._wt_relies(wt)
             if blocks.persisted < wt.start:
                 # A rewrite under what is not committed (DISP=MOD before
@@ -1207,7 +1262,9 @@ class PerDriveStore:
                 # file goes back to its committed image, the rest to a
                 # candidate.
                 self._wt_restore(wt)
-                wt = tape.write_through = self._wt_candidate(volume, tape, blocks.persisted)
+                wt = tape.write_through = self._wt_candidate(volume, tape, blocks.persisted,
+                                                             first=False)
+                self._wt_adopt(blocks, wt)
             fence.under_lock(wt.path, lambda: self._wt_put(wt, blocks))
             blocks.persisted = len(blocks.index)
             blocks.tail = []
@@ -1336,16 +1393,16 @@ class PerDriveStore:
                                        f'{exc.strerror or exc}') from exc
             raise
 
-    def _wt_open(self, volume, tape, ledger):
-        """The destination of the first write since the commit, or None
-        while the committed image's hash is not ready yet."""
+    def _wt_open(self, volume, tape, ledger, at):
+        """The destination of the first write since the commit, at record
+        `at`, or None while the committed image's hash is not ready yet."""
         hasher = getattr(tape, 'committed_hash', None)
         blocks = tape.blocks
-        at = blocks.persisted                  # the first record written
         committed = ledger.latest['image']
+        first = ledger.latest['state'] != 'DIRTY'
         if isinstance(hasher, aws_index.PrefixHasher):
             if hasher.alive():
-                return self._wt_early_candidate(volume, tape, committed, at)
+                return self._wt_early_candidate(volume, tape, committed, at, first)
             self._settle_hash(tape)
         base = tape.persisted_blocks
         path = self.directory / committed['name']
@@ -1379,9 +1436,9 @@ class PerDriveStore:
                     wt.snapshots = [(base - 1, cut[0], cut[1].copy())]
                     wt.grouped = self._read_back
                     return wt
-        return self._wt_candidate(volume, tape, at)
+        return self._wt_candidate(volume, tape, at, first)
 
-    def _wt_early_candidate(self, volume, tape, committed, at):
+    def _wt_early_candidate(self, volume, tape, committed, at, first):
         """While the committed image's hash is being computed: a candidate
         for a write near its end that cannot be an append (a DISP=MOD goes
         over the last labels), or None.  Without it the copy waited for the
@@ -1395,7 +1452,7 @@ class PerDriveStore:
         source, start = self.directory / committed['name'], index.offsets[at]
         tape.committed_hash.cancel()
         tape.committed_hash = tape.committed_cut = None
-        wt = self._wt_candidate(volume, tape, at)
+        wt = self._wt_candidate(volume, tape, at, first)
 
         def committed_with(seen, start):
             with reading.open_read(source) as stream:
@@ -1410,39 +1467,60 @@ class PerDriveStore:
             return seen.hexdigest() == committed['sha256']
         # The copy may have stored some blocks another way, also in as many
         # bytes (the segments of another program): then the image itself says.
-        if not (wt.end == start and committed_with(wt.digest.copy(), start)
-                or committed_with(hashlib.sha256(), 0)):
-            raise RecoveryRequired('RECOVERY REQUIRED: committed image changed')
+        try:
+            if not (wt.end == start and committed_with(wt.digest.copy(), start)
+                    or committed_with(hashlib.sha256(), 0)):
+                raise RecoveryRequired('RECOVERY REQUIRED: committed image changed')
+        except BaseException:
+            self._drop(wt.path)
+            raise
         return wt
 
     EARLY_REST = 64 << 20
 
-    def _wt_candidate(self, volume, tape, upto):
+    def _wt_candidate(self, volume, tape, upto, first):
         """A candidate image holding records [0, upto) of the tape, written
-        the way a sync writes them (the same compression decisions), and
-        the tape's index made the candidate's.  For the first file of a
-        scratch upto is 1: the VOL1."""
+        the way a sync writes them (the same compression decisions), with
+        its index: the tape's once it is taken (_wt_adopt).  For the first
+        file of a scratch upto is 1: the VOL1.  first: nothing is uncommitted,
+        and a copy that does not fit is refused before it begins (NoRoom); else
+        it is tried.  The file of one that fails goes."""
         blocks = tape.blocks
         self._wt_forget_reads(blocks)          # what the append wrote is gone
         path = self.directory / f'.{volume}.{uuid.uuid4().hex}.etape-image.aws'
         wt = _WriteThrough('candidate', path, 0, 0, hashlib.sha256())
         wt.grouped = self._read_back
-        index = aws_index.Index()
-        # own_name: no lock, which a cut may take away, and the copy with it.
-        with fence.open_write(path, 'xb', own_name=True) as stream:
-            wt.end = self._wt_serialize(stream, wt, index, (blocks[k] for k in range(upto)), 0, 0)
-            if self._read_back and wt.end >= self._flush_group():
-                # A tape of gigabytes, copied by one request of z/OS: what it
-                # copied is read back by the synchronize, another request.
-                stream.fsync()
-                wt.sure = wt.owed = (wt.end, wt.digest.copy())
-            else:
-                self._wt_settle(stream, wt)
-        blocks.index = index
-        blocks.path = path
-        blocks.persisted = upto
-        self._wt_forget_reads(blocks)
+        wt.index = index = aws_index.Index()
+        with room.reserved(self.directory, blocks.index.end(upto), lambda: wt.written,
+                           refuse=first):
+            try:
+                # own_name: no lock, which a cut may take away, and the copy with it.
+                with fence.open_write(path, 'xb', own_name=True) as stream:
+                    wt.end = self._wt_serialize(stream, wt, index,
+                                                (blocks[k] for k in range(upto)), 0, 0)
+                    if self._read_back and wt.end >= self._flush_group():
+                        # A tape of gigabytes, copied by one request of z/OS: what it
+                        # copied is read back by the synchronize, another request.
+                        stream.fsync()
+                        wt.sure = wt.owed = (wt.end, wt.digest.copy())
+                    else:
+                        self._wt_settle(stream, wt)
+            except BaseException as exc:
+                self._drop(path)
+                if room.is_full(exc):
+                    raise room.NoRoom(wt.written) from exc
+                raise
         return wt
+
+    def _wt_adopt(self, blocks, wt):
+        """The tape is read from now on in the candidate, which holds what is
+        before the tail."""
+        if wt.index is None:
+            return
+        blocks.index, wt.index = wt.index, None
+        blocks.path = wt.path
+        blocks.persisted = len(blocks.index)
+        self._wt_forget_reads(blocks)
 
     WT_CHUNK = 4 << 20                 # serialized bytes written (and hashed) at once
 
@@ -1645,34 +1723,35 @@ class PerDriveStore:
             self.fsyn[wt.kind] += 1
         return dict(ledger.latest['image'])
 
-    def _write_candidate(self, volume, blocks, compression, drop=False):
+    def _write_candidate(self, volume, blocks, compression, needed=0):
         """Write blocks to a new candidate image of volume, fsynced, and
         return (path, evidence, digest).  P13 F1 (design 26): the candidate's
         evidence (the SHA-256 of the bytes written, their size and records:
         what image_evidence reads back) is taken in the same pass that
         writes them, not by a second walk over memory and a re-read.
         P21-4: digest is that running SHA-256, for a later append.
-        drop: a candidate that fails is removed here (else by the sweep of
-        the volume's next publication)."""
+        needed: its bytes, as far as they are known, for the other copies of
+        its disk to count (D279).  The file of one that fails goes."""
         name = f'.{volume}.{uuid.uuid4().hex}.etape-image.aws'
         path = self.directory / name
         digest = hashlib.sha256()
-        try:
-            with fence.open_write(path, 'xb', own_name=True) as stream:
-                sink = _Sink(stream, digest)
-                cut = self._write_noting_cut(sink, blocks, 0, compression,
-                                             lambda: (sink.size, digest.copy()))
-                stream.fsync()
-            actual = dict(name=name, sha256=digest.hexdigest(), size=sink.size,
-                          records=len(blocks))
-            if os.stat(path).st_size != actual['size']:
-                raise RecoveryRequired('RECOVERY REQUIRED: candidate mismatch')
-            self._confirm(path, 0, hashlib.sha256(), sink.size, digest)
-        except BaseException:
-            if drop:
-                with suppress(OSError):
-                    fence.remove(path)
-            raise
+        sink = _Sink(None, digest)
+        with room.reserved(self.directory, needed, lambda: sink.size, refuse=False):
+            try:
+                with fence.open_write(path, 'xb', own_name=True) as sink.stream:
+                    cut = self._write_noting_cut(sink, blocks, 0, compression,
+                                                 lambda: (sink.size, digest.copy()))
+                    sink.stream.fsync()
+                actual = dict(name=name, sha256=digest.hexdigest(), size=sink.size,
+                              records=len(blocks))
+                if os.stat(path).st_size != actual['size']:
+                    raise RecoveryRequired('RECOVERY REQUIRED: candidate mismatch')
+                self._confirm(path, 0, hashlib.sha256(), sink.size, digest)
+            except BaseException as exc:
+                self._drop(path)
+                if room.is_full(exc):
+                    raise room.NoRoom(sink.size) from exc
+                raise
         record_evidence(path, actual)
         return path, actual, digest, cut
 
@@ -1776,7 +1855,9 @@ class PerDriveStore:
                 ledger.append('MOUNTED', actual, owner)
                 _fault_append('mounted', actual['size'])
             else:
-                _, actual, digest, cut = self._write_candidate(volume, tape.blocks, self._compression)
+                _, actual, digest, cut = self._write_candidate(
+                    volume, tape.blocks, self._compression,
+                    self._size_of(tape.blocks, raw=not self._compression.active))
                 ledger.append('MOUNTED', actual, owner)
             with self._committed(ledger):
                 published = publish_committed(ledger)
@@ -1814,7 +1895,10 @@ class PerDriveStore:
         return self._operate(owner, volume, lambda tape, ledger: self._sync(owner, volume, tape, ledger))
 
     def unmount(self, owner, volume):
+        """The bytes of its image at the end."""
         with self._call():
+            mounted = self._mounted.get(volume)
+
             def persist():
                 _, tape, ledger = self._mounted[volume]
                 before = ledger.latest
@@ -1841,6 +1925,13 @@ class PerDriveStore:
                 return True
             self.catalog.detach(owner, volume, persist)
             self._used(volume)
+            return None if mounted is None else mounted[2].latest['image']['size']
+
+    def image_size(self, volume):
+        """The bytes of the image of a mounted volume in its last record; None
+        when it is not mounted.  Only memory is looked at."""
+        mounted = self._mounted.get(volume)
+        return None if mounted is None else mounted[2].latest['image']['size']
 
     @staticmethod
     def _same_blocks(left, right):
@@ -1926,8 +2017,7 @@ class PerDriveStore:
             try:
                 owner = self.catalog.mount(session, 1, volume, 'W')
                 try:
-                    path, actual, _, _ = self._write_candidate(volume, blocks, compression,
-                                                               drop=True)
+                    path, actual, _, _ = self._write_candidate(volume, blocks, compression)
                     check = AWSTape(volume, path)
                     if (not check.load() or not self._same_blocks(tape.blocks, check.blocks)
                             or self._digest(check) != actual['sha256']):

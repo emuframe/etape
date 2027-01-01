@@ -12,6 +12,9 @@
     python tools/etape_standalone.py release LIB3490 ET9005     # back to its last commit
     python tools/etape_standalone.py rollback LIB3490 ET9005    # a cut write: what it would lose
     python tools/etape_standalone.py rollback LIB3490 ET9005 --writer-ended --operator ANA
+    python tools/etape_standalone.py quarantine LIB3490         # what it holds, until when
+    python tools/etape_standalone.py restore LIB3490 ET9005     # what could come back
+    python tools/etape_standalone.py restore LIB3490 ET9005 --folder NAME --operator ANA
 
 Stand-alone units (MODE=STANDALONE in ETAPECFG) are in no tape library: no
 RMM and no OAM.  The server's catalog says which volumes exist and which
@@ -62,6 +65,17 @@ effect at once, without a restart:
            cut image is kept in quarantine.  When files would come back,
            --overwritten-returns K names the first of them: all of them
            (1) when the write began in the first file.
+  quarantine (any library) what it keeps of the tapes that went back to
+           scratch, were replaced or released: the size, the first data set
+           and when each folder is deleted.  With a VOLSER, only its own.
+  restore  (any library) a tape returned to scratch by mistake, back from
+           quarantine.  Alone it only shows: the folders that can come back,
+           their files, and what is to be done in z/OS before and after (in a
+           library of RMM's, RMM first).  With --folder NAME (one of those)
+           and --operator NAME it does it: the server reads the image whole,
+           and the volume is PRIVATE again; what it was goes to quarantine.
+           When the volume was written since, --newer-image SHA256 (the view
+           says it) lets that image go to quarantine too: nothing is deleted.
 
 The bearer token is read from the token file and never shown: --token-file,
 else the primary library's etape-state/.etape-api-token of the server's
@@ -69,7 +83,7 @@ configuration (--config, else ETAPE_CONFIG; the installer's tools key is
 there).  With neither, it says so and ends (2).  An API with TLS is
 verified against the system's CAs, or --cafile; --insecure-loopback does not
 verify the certificate of a loopback address (this machine, or inside the
-server's container).  No proxy is used.
+server's container).  No proxy is used, and http only to a loopback address.
 Plain standard library.  Exit status: 0 done, 1 refused by the server or
 the server not reachable, 2 usage.
 """
@@ -96,6 +110,11 @@ OPERATOR = re.compile(r'[A-Za-z0-9 ._@-]{1,32}')    # the server's (per_drive_ap
 MAX_ADD = 1000
 ROLLBACK_TIMEOUT = 1800         # seconds: it reads the whole image, and writes it again
 RELEASE_TIMEOUT = 1800          # it reads it too, twice when files would come back
+SHA256 = re.compile(r'[0-9a-f]{64}')
+# Why a folder of quarantine has no date (per_drive_quarantine).
+STAYS = {'OFF': 'never (quarantine_days is not set)', 'ORDER': 'an order has not ended',
+         'UNREAD': 'not known: a journal cannot be read',
+         'UNCOUNTED': 'its days begin at the next purge', 'OTHER': 'never (not the server\'s)'}
 WARNINGS = {
     'MEMORY': 'blocks the server had only in memory may be lost too; the job knows them',
     'EXTENDED': 'the cut job was extending the first file that comes back (DISP=MOD): it is the '
@@ -112,7 +131,8 @@ class Refused(Exception):
 
 
 class Unconfigured(Exception):
-    """No token file can be found, or no CA read: a usage error (2)."""
+    """No token file can be found, no CA read, or a --url that the key does
+    not go to: a usage error (2)."""
 
 
 def parse(argv=None):
@@ -167,6 +187,18 @@ def parse(argv=None):
     rollback.add_argument('--operator', help='who asks for it (needed with --writer-ended)')
     rollback.add_argument('--overwritten-returns', type=int, metavar='K',
                           help='files from K on, which the cut job was writing over, come back')
+    held = commands.add_parser('quarantine', help='what the library keeps in quarantine')
+    held.add_argument('library')
+    held.add_argument('volume', metavar='VOLSER', nargs='?', help='only of this volume')
+    restore = commands.add_parser(
+        'restore', help='a tape returned to scratch by mistake, back from quarantine')
+    restore.add_argument('library')
+    restore.add_argument('volume', metavar='VOLSER')
+    restore.add_argument('--folder', metavar='NAME',
+                         help='the folder of quarantine to take back: do it (else only show)')
+    restore.add_argument('--newer-image', metavar='SHA256', type=str.lower,
+                         help='what was written on the volume since goes to quarantine')
+    restore.add_argument('--operator', help='who asks for it (needed with --folder)')
     args = parser.parse_args(argv)
     args.library = args.library.upper()
     if args.command == 'add':
@@ -186,12 +218,18 @@ def parse(argv=None):
             args.body = {'volumes': operands}
         if args.media:
             args.body['media'] = args.media
-    elif args.command in ('scratch', 'replace', 'release', 'rollback'):
+    elif args.command != 'list' and args.volume is not None:
         args.volume = args.volume.upper()
         if not VOLSER.fullmatch(args.volume):
             parser.error(f'{args.volume} is not a VOLSER (six of A-Z 0-9)')
     if args.command == 'rollback' and args.writer_ended and not args.operator:
         parser.error('--writer-ended needs --operator NAME: the order is journalled with it')
+    if args.command == 'restore':
+        if args.folder and not args.operator:
+            parser.error('--folder needs --operator NAME: the order is journalled with it')
+        if args.newer_image is not None and not (args.folder
+                                                 and SHA256.fullmatch(args.newer_image)):
+            parser.error('--newer-image is the SHA-256 that the view says, and goes with --folder')
     if args.command == 'release' and args.overwritten_returns is not None and not args.operator:
         parser.error('--overwritten-returns needs --operator NAME: what is accepted is journalled '
                      'with it')
@@ -232,11 +270,13 @@ def token_path(args):
         raise Unconfigured('no token file: give --token-file FILE, or --config FILE '
                            "(the server's configuration), or set ETAPE_CONFIG")
     sys.path.insert(0, str(ROOT / 'python_server'))
-    from per_drive_config import load_server_configuration
+    from per_drive_config import _read, library_names, load_server_configuration
     from per_drive_fileowner import why_not
     from per_drive_layout import state_dir
     try:
-        config = load_server_configuration(Path(args.config))
+        # Only the folder of the first library is looked at: it has the token.
+        config = load_server_configuration(
+            Path(args.config), missing=library_names(_read(Path(args.config)))[1:])
     except (OSError, ValueError) as exc:
         raise Unconfigured(f'{args.config}: the configuration cannot be read '
                            f'({why_not(exc)})') from exc
@@ -255,6 +295,9 @@ def read_token(path):
 
 def api_sender(args, err):
     """send() as --cafile and --insecure-loopback say (etape_health)."""
+    refused = etape_health.key_refused(args.url)
+    if refused:
+        raise Unconfigured(f'--url {refused}')
     verify, note = etape_health.verified(args.url, args.insecure_loopback)
     if note:
         print(f'NOTE: {note}', file=err)
@@ -490,6 +533,124 @@ def rollback(args, token, sender, out, err):
     return 0
 
 
+def show_quarantine(answer, out):
+    print(f'Library {answer.get("library")}: {answer.get("count")} folders in quarantine, '
+          f'{answer.get("bytes")} bytes', file=out)
+    print(f'{"PUT THERE (UTC)":<21}{"VOLSER":<7}{"BY":<12}{"BYTES":>14}  {"FIRST DATA SET":<18}'
+          'DELETED (UTC), FOLDER', file=out)
+    for row in answer.get('folders', []):
+        when = row.get('delete_at') or STAYS.get(row.get('stays'), row.get('stays'))
+        print(f'{row.get("at") or "-":<21}{row["volume"]:<7}{row["event"]:<12}{row["bytes"]:>14}  '
+              f'{row.get("dataset") or "-":<18}{when}  {row["folder"]}', file=out)
+    for each in (answer.get('last_purge') or {}).get('failed', []):
+        print(f'NOTE: {each["folder"]} could not be deleted: {each["reason"]}', file=out)
+
+
+def show_steps(steps, when, out):
+    for command in (steps or {}).get(when, []):
+        print(f'    {command}', file=out)
+
+
+def show_restore(answer, out):
+    """The view of a restore."""
+    alone = answer.get('standalone')
+    print(f'Library {answer.get("library")}: {answer.get("volume")} is {answer.get("status")}'
+          + (' and still has what it had: that is not in quarantine' if answer.get('in_place') else
+             ', and has been written since' if answer.get('written') else ''), file=out)
+    if answer.get('in_place') and not alone:
+        print(f'  To keep what it has: RMM CHANGEVOLUME {answer.get("volume")} STATUS(USER) HOLD\n'
+              '  and then catalog its data sets again (RMM LISTVOLUME ... ALL says their names)',
+              file=out)
+    half = (answer.get('pending') or {}).get('folder')
+    if half:
+        print(f'  HALF WAY: {half} began to come back, and nobody can mount the volume until it '
+              f'does.\n  The same order ends it: --folder {half} --operator NAME', file=out)
+    elif not answer.get('folders'):
+        print('  Nothing of it that a return to scratch left is in quarantine', file=out)
+    for row in answer.get('folders', []):
+        print(f'  {row["folder"]}: {row["bytes"]} bytes'
+              + (', its image only in the cloud' if row.get('where') == 'cloud' else '')
+              + (f'; deleted {row["delete_at"]}' if row.get('delete_at') else ''), file=out)
+        for file in row.get('files', []):
+            print(f'    file {file["number"]:<5}{file.get("dsn") or file.get("name") or "-":<45}'
+                  f'{file["blocks"]:>9} blocks' + ('' if file['complete'] else ' INCOMPLETE'),
+                  file=out)
+        if half:
+            continue
+        if row.get('why'):
+            print(f'    It cannot come back: {row["why"]}', file=out)
+            continue
+        steps = row.get('zos') or {}
+        if not alone:
+            print('    In z/OS, first' + (' (the server\'s RMM agent does it too, after the order)'
+                                          if answer.get('rmm_agent') else '') + ':', file=out)
+            show_steps(steps, 'before', out)
+            if not any(' DELETEDATASET ' in command for command in steps.get('after', [])):
+                print('    If its file 1 is not the first data set of this folder, RMM has those '
+                      'of a later use,\n    which have to go first: DELETEDATASET and ADDDATASET '
+                      '(the guide, 6.3.1)', file=out)
+        print(f'    Then: --folder {row["folder"]} --operator NAME'
+              + (f' --newer-image {answer["image"]["sha256"]}'
+                 if answer.get('written') and answer.get('image') else ''), file=out)
+        show_after(steps, out)
+    if answer.get('why'):
+        print(f'  Not now: {answer["why"]}', file=out)
+    print('  Nothing was changed', file=out)
+
+
+def show_after(steps, out):
+    if steps.get('after') or steps.get('by_hand'):
+        print('    In z/OS, after it:', file=out)
+        show_steps(steps, 'after', out)
+    if any(' ADDDATASET ' in command for command in steps.get('after', [])):
+        print('    DELETEDATASET: the name that LISTVOLUME gives for file 1.  ADDDATASET: every '
+              'file, in this\n    order and with none left out, or RMM refuses the ones after it; '
+              'dsn: a name not known here', file=out)
+    if steps.get('by_hand'):
+        print(f'    and {steps["by_hand"]} data sets more, whose whole name is not known here or '
+              'that are in more volumes: catalog them by hand', file=out)
+
+
+def quarantine(args, token, sender, out, err):
+    """The two commands of design 188."""
+    base = (args.url.rstrip('/') + '/api/v1/libraries/'
+            + urllib.parse.quote(args.library, safe=''))
+    if args.command == 'quarantine':
+        status, answer = sender('GET', f'{base}/quarantine'
+                                + (f'?volume={args.volume}' if args.volume else ''), token, None)
+        done = show_quarantine
+    elif args.folder is None:
+        status, answer = sender('GET', f'{base}/volumes/{args.volume}/restore', token, None,
+                                timeout=ROLLBACK_TIMEOUT)
+        done = show_restore
+    else:
+        body = {'folder': args.folder}
+        if args.newer_image is not None:
+            body['newer_image'] = args.newer_image
+        status, answer = sender('POST', f'{base}/volumes/{args.volume}/restore', token, body,
+                                operator=args.operator, timeout=ROLLBACK_TIMEOUT)
+        done = show_restored
+    if not 200 <= status < 300:
+        print(f'etape_standalone: refused ({status}): {answer.get("error", answer)}', file=err)
+        if answer.get('newer_image'):
+            print(f'etape_standalone: to accept it: --newer-image {answer["newer_image"]}', file=err)
+        return 1
+    done(answer, out)
+    return 0
+
+
+def show_restored(answer, out):
+    print(f'Library {answer.get("library")}: {answer.get("volume")} is back from quarantine, '
+          f'PRIVATE (what it was is in {answer.get("quarantine")})', file=out)
+    if answer.get('where') == 'cloud':
+        print('  Its image is in the cloud: the first mount brings it back', file=out)
+    if not answer.get('standalone'):
+        print('  Until RMM has it out of scratch the server refuses its scratch mounts'
+              + ('; its RMM agent does it now' if answer.get('rmm_agent') else
+                 f': RMM CHANGEVOLUME {answer.get("volume")} STATUS(USER) HOLD'), file=out)
+    show_after(answer.get('zos') or {}, out)
+
+
 def retained_text(row):
     """The RETAINED column: no, or YES and the ledger's state (DIRTY,
     RECOVERY, REJECTED...)."""
@@ -507,6 +668,8 @@ def retained_row(sender, url, token, library, volume):
         raise Refused(f'refused ({status}): {answer.get("error", answer)}')
     row = next((r for r in answer.get('volumes', [])
                 if r.get('volume') == volume and r.get('library') == library), None)
+    if row is None and library in answer.get('libraries_missing', ()):
+        raise Refused(f'{library} is not in service: what it retains is not known until it is')
     if row is None or not (row.get('ledger') or {}).get('digest'):
         raise Refused(f'{volume} is not a retained volume of {library}')
     return row
@@ -519,6 +682,8 @@ def main(argv=None, sender=None, out=sys.stdout, err=sys.stderr):
         sender = sender or api_sender(args, err)
         if args.command == 'rollback':
             return rollback(args, token, sender, out, err)
+        if args.command in ('quarantine', 'restore'):
+            return quarantine(args, token, sender, out, err)
         if args.command == 'replace':
             # The exact DIRTY state, read now: the replacement names it.
             library = urllib.parse.quote(args.library, safe='')

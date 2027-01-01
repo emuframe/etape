@@ -33,6 +33,12 @@
   ],
   "password_file": "/root/etape-operator-password.txt"
  },
+ "image_scrub": {
+  "days": 30,
+  "mb_per_second": 20
+ },
+ "quarantine_days": 30,
+ "alerts": null,
  "zos": {
   "hlq": "SYS2",
   "proclib": "SYS1.PROCLIB",

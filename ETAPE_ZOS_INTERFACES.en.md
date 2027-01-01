@@ -3,7 +3,7 @@
 For z/OS system programmers and for anyone who reviews ETAPE from the IOS
 or DFSMS side.  It says what ETAPE uses from z/OS, why it enters the I/O
 path at the STARTIO entry, with which safeguards, and what to expect from
-IBM and from ETAPE.  Product version: 0.1.6, public beta.
+IBM and from ETAPE.  Product version: 0.1.9, public beta.
 Spanish (the reference text): `ETAPE_ZOS_INTERFACES.md`.
 
 Rules of this document:
@@ -41,14 +41,14 @@ an inventory, field by field, which is not published.
 | Interface | What ETAPE uses it for | IBM publication |
 |---|---|---|
 | Dynamic OCE exits `OCE_VOLUMEMOUNT`, `OCE_FILESTART` and `OCE_FILEEND` (ETAPE's module `IFG019VM`) and their parameter list `IFGTEP` | Verify each mount and record, for each tape OPEN and CLOSE, the job, step, DSN and file | z/OS DFSMS Installation Exits, SC23-6850-60, ch. 3, "Open, Close, End-of-Volume Tape Management Exits", p. 76 |
-| `SETPROG EXIT` and `D PROG,EXIT` (operator); `CSVDYNEX REQUEST=LIST` | Put `IFG019VM` in the three exits and check it is the only active module | z/OS MVS System Commands, SA38-0666-60, ch. 4; Authorized Assembler Services Reference ALE-DYN, SA23-1372-60, ch. 38 |
+| `SETPROG EXIT` and `D PROG,EXIT` (operator); `CSVDYNEX REQUEST=LIST` | Put `IFG019VM` in the three exits and check, at the ACTIVATE and every 10 seconds, that it is the only active module | z/OS MVS System Commands, SA38-0666-60, ch. 4; Authorized Assembler Services Reference ALE-DYN, SA23-1372-60, ch. 38 |
 | DFSMSrmm exit `EDG_EXIT200` (module `ETAPUX20`) and its list `EDGPL200` | Learn which volumes RMM returns to scratch | z/OS DFSMSrmm Implementation and Customization Guide, SC23-6874-60, ch. 11 and appendix A |
 | `EDGXCI` | Query and change in RMM the volumes the tape server holds | z/OS DFSMSrmm Application Programming Interface, SC23-6872-60, ch. 1 |
 | `CBRXLCS` (mappings `CBRLCSPL` and `CBRTVI`) | Query OAM about a library volume | z/OS DFSMS OAM Planning, Installation, and Storage Administration Guide for Tape Libraries, SC23-6867-60, ch. 6, p. 185 |
 | `EZASMI` | The TCP/IP connection to the tape server | z/OS Communications Server: IP Sockets Application Programming Interface Guide and Reference, SC27-3660-60, ch. 12, p. 193 |
 | `IEEVARYD` (mappings `IEEZB833` and `IEEZB834`) | Vary its units ONLINE at ACTIVATE and OFFLINE at DEACTIVATE | z/OS MVS Programming: Authorized Assembler Services Reference EDT-IXG, SA23-1373-60, ch. 88, p. 859 |
 | `UCBLOOK`, `UCBPIN`, `UCBSCAN`, `UCBINFO` | Find, pin and read the UCB of each unit | Authorized Assembler Services Reference SET-WTO, SA23-1375-60, ch. 26 to 29 |
-| `IOSCMXR` | The UCB common extension (the sense byte count) | SA23-1373-60, ch. 105 |
+| `IOSCMXR` | The UCB common extension (the sense byte count; `UCBASID`, the address space that has the unit, to name its job in the messages) | SA23-1373-60, ch. 105 |
 | `NUCLKUP` | Check, before changing anything, that IOCSSCQ holds the address of IBM's IOSVSSCQ routine | Authorized Assembler Services Reference LLA-SDU, SA23-1374-60, ch. 16, p. 131 |
 | `DATOFF INDCDS` | Change the word IOCSSCQ atomically | SA23-1372-60, ch. 43, p. 509 |
 | `RESMGR`, `ESTAEX`, `SETFRR`, `CALLRTM` | Recovery: complete the I/O of a job or of the STC that ends | SA23-1374-60, ch. 34; SA23-1373-60, ch. 6; SA23-1375-60, ch. 2; SA23-1372-60, ch. 17 |
@@ -610,13 +610,14 @@ does not do:
   issues it through EDGXCI (ETAPEMN, ETAPRMX).  **Not done:** checking
   that the VOLSER belongs to an ETAPE library.  The DFSMSrmm authority of
   the STC's user limits it, and that is not measured (point 2).
-- **No encryption or authentication.**  ETP2 travels in the clear and
+- **No encryption or authentication by default.**  ETP2 travels in the clear and
   z/OS does not authenticate the server: it trusts whatever answers at
   `SERVERIP:SERVERPORT`.  The server can restrict, per system, the
   addresses it accepts a session from (ETAPE_ADMIN_GUIDE.en.md 4.5.1); that
   protects the server, not z/OS, and distinguishes nothing behind a NAT or
-  a relay.  TLS with z/OS AT-TLS is planned after the beta (4.5.2).
-  Until then, a network segment only between z/OS and the server.
+  a relay.  With the TLS of AT-TLS (4.5.2) both are authenticated and ETP2
+  is encrypted.  Without it, a network segment only between z/OS and the
+  server.
 
 **2. Who may issue operator commands.**
 
@@ -663,7 +664,7 @@ Authorized Assembler Services Guide, SA23-1371-60, ch. 10, tables 28 and
 | ECT (40 KB) | The active configuration and ETAPE's state | Subpool 228, fixed CSA (ETAPEINI, INIT) | No | Until the IPL; the next STC reuses it |
 | Units' I/O table (256 KB) | The copy of the code that runs under IOS and each unit's state | Subpool 228 (ETAPSIOI, SIOINEW) | No | Kept; the next STC reuses it |
 | Pass-through block (8 KB) | The IOCSSCQ entry and its filter | Subpool 228, page-aligned (ETAPSIOI, SIOTRBN) | No | Until the IPL (3.5) |
-| Copy of IFG019VM (12 KB) | The code that the pass-through block, Post Status and the end of the STC run disabled for interruptions: z/OS loads the exits' module in pageable CSA (subpool 241) | Subpool 228 (ETAPOCRG, OCERFIX) | No | Until the IPL; one for each different version of the module |
+| Copy of IFG019VM (13 KB) | The code that the pass-through block, Post Status and the end of the STC run disabled for interruptions: z/OS loads the exits' module in pageable CSA (subpool 241) | Subpool 228 (ETAPOCRG, OCERFIX) | No | Until the IPL; one for each different version of the module |
 | Unit table | Each unit and its mounted volume | Subpool 228 (ETAPEDEV, DEVSCAN) | No | Freed at DEACTIVATE |
 | Channel core | The copy of ETAPCHN and each unit's area | Subpool 228 (ETAPEMN, MGRCHNI) | No | Kept; the next STC of the same build reuses it |
 | Data cache (512 KB per unit) | The tape blocks read and written | IARV64 GETCOMMON, DREF, `FPROT=YES`, above the bar (ETAPEMN, MGRC6GT) | Yes | Freed at DEACTIVATE, or by the next STC if the previous one died |
@@ -735,8 +736,9 @@ Authorized Assembler Services Guide, SA23-1371-60, ch. 10, tables 28 and
   earlier instance and creates no pair (`ETAP745W`).
 
 Adequate answer as a statement: it says what is done and what is not.
-Still open: ETP2 without encryption or authentication (TLS planned after
-the beta), the STC's RACF authorities not measured, RMM steps without a
+Still open: ETP2 without encryption or authentication by default (TLS with
+AT-TLS can be turned on, and its z/OS side is not proved yet), the STC's RACF
+authorities not measured, RMM steps without a
 check that the volume is ETAPE's, and, while an earlier build can be
 rolled back to, the read-only lookup of the former name `ETPLDGR1`.
 

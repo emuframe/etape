@@ -63,8 +63,10 @@ def machine():
         return socket.gethostname(), f'{uuid.getnode():012x}'
 
 
-def _runs(pid):
-    """Whether that process, another one of this system, is there."""
+def _runs(pid, since=None):
+    """Whether that process, another one of this system, is there.  since: the
+    time of its record; one that began later only has its number (Windows,
+    where machine() is the same after a restart of it)."""
     if not isinstance(pid, int) or pid <= 0 or pid == os.getpid():
         return False
     if os.name == 'nt':
@@ -74,13 +76,25 @@ def _runs(pid):
         kernel.OpenProcess.restype = wintypes.HANDLE
         kernel.OpenProcess.argtypes = wintypes.DWORD, wintypes.BOOL, wintypes.DWORD
         kernel.GetExitCodeProcess.argtypes = wintypes.HANDLE, wintypes.LPDWORD
+        kernel.GetProcessTimes.argtypes = (wintypes.HANDLE,) + 4 * (
+            ctypes.POINTER(wintypes.FILETIME),)
         kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
         handle = kernel.OpenProcess(0x1000, False, pid)     # PROCESS_QUERY_LIMITED_INFORMATION
         if not handle:
             return ctypes.get_last_error() == 5             # ERROR_ACCESS_DENIED: it is there
         try:
             code = wintypes.DWORD()
-            return bool(kernel.GetExitCodeProcess(handle, code)) and code.value == 259
+            if not kernel.GetExitCodeProcess(handle, code) or code.value != 259:
+                return False
+            began, *others = (wintypes.FILETIME() for _ in range(4))
+            if not kernel.GetProcessTimes(handle, began, *others):
+                return True
+            ticks = (began.dwHighDateTime << 32) + began.dwLowDateTime      # of 100 ns
+            try:
+                written = datetime.datetime.fromisoformat(since).timestamp()
+            except (TypeError, ValueError):
+                return True
+            return ticks / 1e7 - 11644473600 <= written + 1     # 1601 to 1970; it has no parts
         finally:
             kernel.CloseHandle(handle)
     try:
@@ -124,6 +138,35 @@ def left(directory):
                 and os.stat(path).st_mtime_ns == os.stat(path.parent).st_mtime_ns)
     except OSError:
         return False
+
+
+def is_of(directory, claim):
+    """Whether the owner record of the folder is the one of the Claim of this
+    id.  The process would not tell: in containers it is often the same one."""
+    return (_found(directory) or {}).get('id') == claim
+
+
+def kept(directory):
+    """Design 176.2: the text of a server that has a folder to which this one
+    comes late, or None.  A file server that starts again lets the lock of that
+    one go for a moment, and to take the folder then would end it whole: so its
+    record decides, while it does not say that it let the folder go.  One of
+    this machine does while its process runs.  OSError: the folder does not say."""
+    path, (host, system) = state_path(directory, FILE), machine()
+    if reading.absent(path):
+        return None
+    try:
+        record = json.loads(reading.read_bytes(path))
+    except ValueError:                      # of whom, nobody can tell: Claim.take waits
+        return None
+    if not isinstance(record, dict) or record.get('released') is True:
+        return None
+    if record.get('host') == host and not (record.get('system') == system
+                                           and _runs(record.get('pid'), record.get('time'))):
+        return None
+    return (f'{text_of(record)}, HAS NOT LET IT GO.  IF NO SERVER RUNS THERE ANY MORE, START THIS '
+            'ONE AGAIN ONCE THE FILE SERVER HAS LET THE LOCK OF THAT ONE GO: IT TAKES THE FOLDER '
+            'THEN')
 
 
 def who_holds(directory):
@@ -223,7 +266,8 @@ class Claim:
                             text_of(found or {}), TAKE)
         elif found is not None and found.get('released') is not True and (
                 (found.get('host'), found.get('system'))
-                != (self.record['host'], self.record['system']) or _runs(found.get('pid'))):
+                != (self.record['host'], self.record['system'])
+                or _runs(found.get('pid'), found.get('time'))):
             self.until = time.monotonic() + TAKE
             logging.warning('ETAPE LIBRARY %s: the last server of %s (%s) did not end well, or '
                             'is still there without the folder\'s lock: nothing is written for '

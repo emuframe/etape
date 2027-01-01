@@ -19,7 +19,7 @@ In scope: the z/OS part (the load modules), the tape server, its API and
 web, the operator tools, the container image and the release process.
 Known limits that are not vulnerabilities in themselves are listed in
 `ETAPE_BETA_LIMITS.en.md` (for example: the connection between z/OS and the
-tape server has no encryption of its own in this beta).
+tape server goes in the clear while TLS is not turned on).
 
 ## Supply chain
 
@@ -30,7 +30,7 @@ install must be exactly what was published.
 
 ```
 sha256sum -c SHA256SUMS --ignore-missing
-gh attestation verify etape-zos-0.1.6.xmit --repo emuframe/etape
+gh attestation verify etape-zos-0.1.9.xmit --repo emuframe/etape
 ```
 
 - `SHA256SUMS` proves the file is complete and unchanged.

@@ -57,6 +57,10 @@ class StorageRefused(ValueError):
     """A folder that cannot hold a library; its text says why."""
 
 
+class NotMounted(StorageRefused):
+    """The folder is the place where the network one goes, without it."""
+
+
 # -- which storage ---------------------------------------------------------------
 
 def _unescape(text):
@@ -130,6 +134,12 @@ def _describe_windows(path, drive_type):
     return Storage(kind, name, drive, (), drive)
 
 
+def is_share(path):
+    """Whether a path of Windows is of another machine by its name
+    (\\\\server\\share), which is all that is looked at."""
+    return os.name == 'nt' and _describe_windows(str(path), lambda root: 0).kind == NETWORK
+
+
 def describe(path, *, windows=None, mountinfo=None, drive_type=None):
     """The Storage of a folder that exists.  windows, mountinfo and
     drive_type are for the tests."""
@@ -154,11 +164,11 @@ def settle(name, directory, declared=None, storage=None):
     library, and then a second one."""
     storage = describe(directory) if storage is None else storage
     if storage.fstype == AUTOMOUNT:
-        raise StorageRefused(
+        raise NotMounted(
             f'LIBRARY {name}: NOTHING IS MOUNTED ON {directory} (AN AUTOMOUNT THAT COULD NOT MOUNT '
             'IT): DOES THE FILE SERVER ANSWER?')
     if declared == NETWORK and storage.kind == LOCAL:
-        raise StorageRefused(
+        raise NotMounted(
             f'LIBRARY {name}: "storage" IS "network" BUT {directory} IS ON A LOCAL FILE SYSTEM '
             f'({storage.fstype} {storage.source}): IS THE NETWORK FOLDER MOUNTED?')
     if declared == LOCAL and storage.kind == NETWORK:

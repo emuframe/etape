@@ -14,6 +14,7 @@ next ones are not even begun and are told at once.  The work given up ends by
 itself when the folder answers; what it did is what an order whose answer was
 lost did before.
 """
+from collections import deque
 import logging
 import threading
 import time
@@ -30,6 +31,15 @@ class NotNow(OSError):
     def __init__(self, text, silent):
         super().__init__(text)
         self.silent = silent
+
+
+class Crowded(OSError):
+    """As many as may be are at work, and others wait before this one."""
+
+
+class Busy(NotNow):
+    """The folder may answer well: most of the time of who asked went in the
+    orders that were before it (design 190)."""
 
 
 def ended_within(seconds, works):
@@ -72,14 +82,15 @@ class Bounded:
         self._began = None              # when the work in course did
         self._said = False
 
-    def run(self, work):
+    def run(self, work, wait=None):
         """What work() gives or raises; NotNow when it, or the one before it,
-        does not end in time."""
-        wait = WAIT if self.wait is None else self.wait
+        does not end in time.  wait: the seconds of this one alone."""
+        if wait is None:
+            wait = WAIT if self.wait is None else self.wait
         end, done = self.clock() + wait, []
         with self._cond:
             while self._began is not None:
-                self._wait_until(min(end, self._began + wait))
+                self._wait_until(min(end, self._began + wait), wait)
             self._began = self.clock()
 
         def go():
@@ -98,7 +109,7 @@ class Bounded:
             go()
         with self._cond:
             while not done:
-                self._wait_until(end)
+                self._wait_until(end, wait)
         result, error = done[0]
         if error is not None:
             raise error
@@ -109,15 +120,97 @@ class Bounded:
         with self._cond:
             return self._began is not None
 
-    def _wait_until(self, end):
-        """A change, or NotNow at `end` (with _cond held)."""
+    def _wait_until(self, end, wait):
+        """A change, or NotNow at `end` (with _cond held): Busy when what is in
+        course has not had even half of the time that there is for one."""
         now = self.clock()
         if now < end:
             self._cond.wait(end - now)
             return
         silent = now - self._began
+        if silent < wait / 2:
+            logging.info('ETAPE %s: one was given up, for those before it took its time', self.name)
+            raise Busy(f'{self.name}: others were before', silent)
         if not self._said:
             self._said = True
             logging.error('ETAPE %s: its folder has not answered in %.0f s: %s until it does',
                           self.name, silent, self.lost)
         raise NotNow(f'{self.name}: its folder does not answer', silent)
+
+
+class Several:
+    """As Bounded, for up to `most` works at once: those that only read, and
+    that a person waits for (design 189).  It tells two things apart: a folder
+    that does not answer, which is a work that has been in it for `wait`
+    seconds, and a turn that has not come, which is no trouble of the folder.
+    They wait for their turn in a line of `line` at most, and `wait` seconds at
+    most: Crowded."""
+
+    def __init__(self, name, most, wait, lost, line=8, clock=time.monotonic):
+        self.name, self.most, self.wait, self.lost = name, most, wait, lost
+        self.line, self.clock = line, clock
+        self._cond = threading.Condition()
+        self._began = {}                # {each work in course: when it did}
+        self._waiting = deque()
+        self._said = False
+
+    def run(self, work):
+        """What work() gives or raises; NotNow, or Crowded."""
+        me, done = object(), []
+        with self._cond:
+            began = self._enter(me)
+
+        def go():
+            try:
+                done.append((work(), None))
+            except BaseException as exc:        # the caller's, whatever it is
+                done.append((None, exc))
+            with self._cond:
+                del self._began[me]
+                said, self._said = self._said, False
+                self._cond.notify_all()
+            if said:
+                logging.warning('ETAPE %s: its folder answers again', self.name)
+        try:
+            threading.Thread(target=go, name=f'etape-order-{self.name}', daemon=True).start()
+        except RuntimeError:                    # the system gives no more: here
+            go()
+        with self._cond:
+            while not done:
+                left = began + self.wait - self.clock()
+                if left <= 0:
+                    raise self._silent(began)
+                self._cond.wait(left)
+        result, error = done[0]
+        if error is not None:
+            raise error
+        return result
+
+    def _enter(self, me):
+        """Its turn, and when it came (with _cond held)."""
+        end = self.clock() + self.wait
+        self._waiting.append(me)
+        try:
+            while True:
+                now = self.clock()
+                oldest = min(self._began.values(), default=now)
+                if now - oldest >= self.wait:
+                    raise self._silent(oldest)
+                if self._waiting[0] is me and len(self._began) < self.most:
+                    self._began[me] = now
+                    return now
+                if now >= end or len(self._waiting) > self.line:
+                    raise Crowded(f'{self.name}: {self.most} at work and {len(self._waiting) - 1} '
+                                  'waiting')
+                self._cond.wait(min(end, oldest + self.wait) - now)
+        finally:
+            self._waiting.remove(me)
+            self._cond.notify_all()
+
+    def _silent(self, began):
+        silent = self.clock() - began
+        if not self._said:
+            self._said = True
+            logging.error('ETAPE %s: its folder has not answered in %.0f s: %s until it does',
+                          self.name, silent, self.lost)
+        return NotNow(f'{self.name}: its folder does not answer', silent)

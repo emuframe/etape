@@ -48,7 +48,9 @@ import re
 import threading
 import time
 import uuid
+from functools import partial
 from pathlib import Path
+from typing import NamedTuple
 
 import per_drive_cloudstate as cloudstate
 import per_drive_fence as fence
@@ -63,7 +65,7 @@ from per_drive_release import (as_left, holds_again, old_use, own_hold, retentio
                                was_scratch)
 from per_drive_replacement import (APPROVALS, ORDERS, REPLACED, RMM_ERRORS as ERRORS,
                                    RMM_JOURNAL as JOURNAL, append, carried_out, mark_key, ordered,
-                                   orders, whole_lines)
+                                   orders, read_lines)
 from per_drive_times import epoch, utc_stamp
 
 RETAINED = '.etape-retained.json'
@@ -183,36 +185,24 @@ def command_text(verb, volume):
 
 # -- journals ------------------------------------------------------------------
 
-# S8 (review of 23-10): each journal kept parsed while its file keeps its
-# size and modification time; path -> (mtime_ns, size, records).
-_LINES = {}
-_LINES_LOCK = threading.Lock()
+class Journals:
+    """The journals of a library as one pass over many of its volumes reads
+    them: each file once, and of each volume only its own records."""
 
+    def __init__(self):
+        self._read = {}             # path -> {volume: its records}
 
-def read_lines(path):
-    """The JSON records of a journal, one a line ([] without the file).
-    S8: the agent read every journal again at each RMMQ (~1,300 records,
-    5 ms, in the laboratory's 3480 library); now only a file that changed
-    is read.  The stat comes before the read, so a record appended in
-    between is read now and the next call, seeing another size, reads it
-    again.  The list is shared: callers never change it nor its records.
-    D172: whole lines only (per_drive_replacement.whole_lines)."""
-    path = Path(path)
-    stat = reading.stat(path)
-    if stat is None:
-        return []
-    key, mark = str(path), (stat.st_mtime_ns, stat.st_size)
-    with _LINES_LOCK:
-        cached = _LINES.get(key)
-    if cached is not None and cached[0] == mark:
-        return cached[1]
-    try:
-        records = whole_lines(reading.read_bytes(path), path)
-    except FileNotFoundError:
-        return []
-    with _LINES_LOCK:
-        _LINES[key] = (mark, records)
-    return records
+    def of(self, volume):
+        """read_lines() for what is asked of this volume alone."""
+        return partial(self._of, volume)
+
+    def _of(self, volume, path):
+        if path not in self._read:
+            kept = {}
+            for record in read_lines(path):
+                kept.setdefault(str(record.get('volume')), []).append(record)
+            self._read[path] = kept
+        return self._read[path].get(volume, [])
 
 
 def append_lines(path, records):
@@ -307,8 +297,9 @@ class RmmFlow:
         # compared as instants (a journal of 0.1.1 has local times).
         return {v: e for v, e in volumes.items() if not replaced_at.get(v, 0.0) > listed}
 
-    def journal(self):
-        return {r['volume']: r for r in read_lines(self.path(JOURNAL))}
+    # lines, here and below: as in per_drive_replacement.ordered().
+    def journal(self, lines=read_lines):
+        return {r['volume']: r for r in lines(self.path(JOURNAL))}
 
     def errors(self):
         return {(r['volume'], r.get('digest')) for r in read_lines(self.path(ERRORS))}
@@ -357,18 +348,18 @@ class RmmFlow:
         return (state not in ('CLEAN', 'NONE')
                 and (digest != step.get('digest') or self.replaced(step)))
 
-    def every(self, volume):
+    def every(self, volume, lines=read_lines):
         """Its steps, of this retention and of those before."""
-        return [r for r in read_lines(self.path(JOURNAL)) if r['volume'] == volume]
+        return [r for r in lines(self.path(JOURNAL)) if r['volume'] == volume]
 
-    def steps(self, volume):
+    def steps(self, volume, lines=read_lines):
         """Its steps in this retention."""
-        return retention(self.every(volume))
+        return retention(self.every(volume, lines))
 
-    def taken_back(self, volume, after=0.0):
+    def taken_back(self, volume, after=0.0, lines=read_lines):
         """Files that the operator took back (after that instant) are on it
         still."""
-        return per_drive_rollback.taken_back(self.directory, volume, read_lines, after)
+        return per_drive_rollback.taken_back(self.directory, volume, lines, after)
 
     def tell(self, volume, fields, why, back=None):
         """In the log, the commands that leave RMM as it was, and what to
@@ -482,27 +473,27 @@ class RmmFlow:
         except UNREAD:
             return False
 
-    def half_way(self, volume, digest):
+    def half_way(self, volume, digest, lines=read_lines):
         """That order is of a DIRTY volume: an operator's order to replace one
         in another state came after it, and stands."""
-        return (per_drive_rollback.half_way(self.directory, volume, digest)
-                and ordered(self.directory, volume, digest, read_lines) is None)
+        return (per_drive_rollback.half_way(self.directory, volume, digest, lines=lines)
+                and ordered(self.directory, volume, digest, lines) is None)
 
-    def own_hold(self, volume, steps):
+    def own_hold(self, volume, steps, lines=read_lines):
         """own_hold(), unless the operator gave the volume back to service
         after the server put it and it is retained again (rmm_agent was off
         meanwhile): whose the HOLD of now is, is not known."""
         own = own_hold(steps)
-        if own and volume in self.retained():
+        if own:
             put = epoch(own.get('t')) or 0.0
-            given = (*read_lines(self.path(per_drive_release.RELEASED)),
-                     *per_drive_rollback.done(self.directory))
+            given = (*lines(self.path(per_drive_release.RELEASED)),
+                     *per_drive_rollback.done(self.directory, lines))
             if any(line.get('volume') == volume and (epoch(line.get('t')) or 0.0) > put
-                   for line in given):
+                   for line in given) and volume in self.retained():    # it reads the whole list
                 return {}
         return own
 
-    def files_back(self, volume, fields):
+    def files_back(self, volume, fields, lines=read_lines):
         """RMM shows no data set on it because it never knew the files that
         the operator took back, and has not given it up since: it does not
         say that nobody needs them.  Nor do those that it had as scratch; nor
@@ -511,9 +502,9 @@ class RmmFlow:
         as he was told.  Only one that the server put on a volume in use is
         not."""
         if (fields.get('status') == 'SCRATCH' or fields.get('availability') == 'Pending Release'
-                or not self.taken_back(volume)):
+                or not self.taken_back(volume, lines=lines)):
             return False
-        every = self.every(volume)
+        every = self.every(volume, lines)
         own = own_hold(retention(every))
         return fields.get('datasets') == 0 or (fields.get('status') == 'USER' and (
             old_use(every, fields) or (fields.get('hold') == 'Y' and (
@@ -831,6 +822,16 @@ class OrderRefused(per_drive_release.ReleaseRefused):
     HTTP one) and the text."""
 
 
+class Refusal(NamedTuple):
+    """Design 181.4: a command that RMM refuses for a volume.  From since to
+    last it was so, with z/OS asking all that time."""
+    since: float
+    last: float
+    times: int                      # since then, with none that was done
+    rc: int
+    reason: int
+
+
 class RmmAgent:
     """Hands the STC one step at a time (RMMQ) and takes its result (RMMR);
     takes the operator's orders to replace a volume (order, cancel).
@@ -844,6 +845,8 @@ class RmmAgent:
     CONFIRM_AGE = 3600.0      # design 99: a listing is RMM's word this long
     UNLISTED_AFTER = 3        # P3-5: failed listings before the reclaim lets a volume be
     UNLISTED_AGAIN = 86400.0  # P3-5: and how long it is let be before it is asked again
+    REFUSED_LATE = 1800.0     # 181.4: how late a command may be tried again
+    SILENCE = 300.0           # 181.4: with no RMMQ for this long, z/OS was away
     WATCH = 900.0             # a volume listed again to see the installation's HOLD removed
 
     def __init__(self, directory, enabled=False, retained=None, clock=time.time, retained_path=None,
@@ -866,6 +869,10 @@ class RmmAgent:
         self.watch = {}             # volume: until when its HOLD is looked at (an order refused)
         self.failed = {}            # volume: {t, text} of what RMM last refused
         self.unknown = {}           # volume: listings in a row that said RMM has none
+        self.refused = {}           # 181.4: (volume, verb): its Refusal
+        self.let_be = {}            # 181.4: volume: when the reclaim passed over it, unlisted
+        self.reclaim_every = 0.0    # 181.4: seconds between two passes of it (ScratchMaintenance)
+        self.asking = None          # 181.4: (the first RMMQ, the last one), as in _asks()
 
     def next_step(self):
         """(step id, volume, verb), or None: nothing to do now."""
@@ -873,6 +880,7 @@ class RmmAgent:
             return None
         with self.lock:
             now = self.clock()
+            self._asks(now)
             if self.outstanding is not None:
                 if now - self.outstanding[4] < self.STEP_TIMEOUT:
                     return None
@@ -901,6 +909,61 @@ class RmmAgent:
                     continue
                 return self._issue(volume, LIST, None, now)
             return None
+
+    def _asks(self, now):
+        """An RMMQ.  The time in which z/OS did not ask (it was down, or the
+        STC) is taken out of what is known of the refusals: in it RMM refused
+        nothing, and nothing was forgotten."""
+        began, last = self.asking or (now, now)
+        away = now - last
+        if not 0 <= away <= self.SILENCE:           # or this clock was put back
+            began += away
+            self.refused = {key: one._replace(since=one.since + away, last=one.last + away)
+                            for key, one in self.refused.items()}
+        self.asking = began, now
+        self._forget_refusals(now)
+
+    def _refusal(self, volume, verb, rc=0, reason=0):
+        """RMM refused that verb of the volume, or (RC 0) it is done."""
+        before = self.refused.pop((volume, verb), None)
+        if rc:
+            now = self.asking[1] if self.asking else self.clock()
+            self.refused[volume, verb] = Refusal(before.since if before else now, now,
+                                                 before.times + 1 if before else 1, rc, reason)
+
+    def _needs_only(self, volume, decision):
+        """What the volume needs now, as RMM has it: a command that was refused
+        and is not that one was done by hand, or is needed no more.  But the
+        write error, which waits its turn while the others go on."""
+        for key in [key for key in self.refused if key[0] == volume
+                    and key[1] not in (ERROR, decision and decision.verb)]:
+            del self.refused[key]
+
+    def _forget_refusals(self, now):
+        """What nobody asks for any more is not refused: a command is tried
+        again each PENDING_EVERY at the latest, but a listing of a volume that
+        the reclaim leaves alone, which is refused for as long as the reclaim
+        goes on wanting it, at each of its passes."""
+        limit = now - self.flow.PENDING_EVERY - self.REFUSED_LATE
+        passed = now - max(self.flow.PENDING_EVERY, self.reclaim_every) - self.REFUSED_LATE
+        for volume in [volume for volume, when in self.let_be.items() if when < passed]:
+            del self.let_be[volume]
+        for volume, verb in [key for key, one in self.refused.items() if one.last < limit
+                             and not (key[1] == LIST and key[0] in self.let_be)]:
+            del self.refused[volume, verb]
+
+    def refusals(self):
+        """Design 181.4, for the alerts: {volume: its Refusal, the one that has
+        lasted the longest} of what RMM refuses now; {}, nothing; None: it has
+        not been asked for long enough to say so.  With no lock."""
+        if self.asking is None:
+            return None
+        found, (began, now) = {}, self.asking
+        for (volume, _), one in self.refused.copy().items():
+            if (volume not in found
+                    or one.last - one.since > found[volume].last - found[volume].since):
+                found[volume] = one
+        return found if found or now - began > self.flow.PENDING_EVERY + self.REFUSED_LATE else None
 
     def _stands(self, volume, action, ledger):
         """A step that gives a volume up is sent only while the volume is in
@@ -969,27 +1032,62 @@ class RmmAgent:
                 self.flow.came_back[volume] = self.clock() + self.WATCH
                 self._again(volume)
 
-    def _step(self, volume):
+    def _step(self, volume, lines=read_lines):
         """The last step of its present retention, or {}."""
-        last = self.flow.journal().get(volume, {})
+        last = self.flow.journal(lines).get(volume, {})
         return {} if last.get('action') in per_drive_release.ENDED else last
 
-    def _not_ours(self, volume):
+    def _not_ours(self, volume, lines=read_lines):
         """RMM has a HOLD on it that the server has no record of having put,
         or has changed the volume since."""
         fields = self._listed(volume)
-        if as_left(self.flow.own_hold(volume, self.flow.steps(volume)), fields or {}):
+        if as_left(self.flow.own_hold(volume, self.flow.steps(volume, lines), lines),
+                   fields or {}):
             return False
-        return (per_drive_release.had_hold(self._step(volume)) if fields is None else
+        return (per_drive_release.had_hold(self._step(volume, lines)) if fields is None else
                 fields.get('hold') == 'Y')
 
-    def _too_late(self, volume, digest):
+    def _too_late(self, volume, digest, lines=read_lines):
         """RMM gave it up for its replacement, or was asked to."""
         sent = [self.unverified.get(volume)]
         if self.outstanding is not None and self.outstanding[1] == volume:
             sent.append(self.outstanding[3])
         return (any(action is not None and action.verb == RELEASE for action in sent)
-                or per_drive_rollback.given_up(self.flow.directory, volume, digest) is not None)
+                or per_drive_rollback.given_up(self.flow.directory, volume, digest,
+                                               lines) is not None)
+
+    def _orderable(self, volume, state):
+        """True, or OrderRefused: no order replaces a volume in this state
+        (its name, state_of()'s), or none here."""
+        if not self.enabled:
+            raise OrderRefused(409, 'The RMM agent of this library (rmm_agent) is not enabled: '
+                                    'nothing would carry the order out')
+        if state == 'DIRTY':
+            waits, step = self._not_ours(volume), self._step(volume).get('action')
+            raise OrderRefused(409, f"{volume} is DIRTY: RMM's flow replaces it by itself, no "
+                                    f'order is needed (its step: {step or "none yet"})' + (
+                                        '.  It waits: it has a HOLD in RMM that the server has '
+                                        'no record of having put, or RMM has changed the volume '
+                                        'since.  If its data may expire, remove it (RMM '
+                                        f'CHANGEVOLUME {volume} NOHOLD) and it goes on within '
+                                        'minutes' if waits else ''))
+        if state not in ('RECOVERY', 'REJECTED'):
+            raise OrderRefused(409, f'{volume} is {state}: no order replaces it.  If its image '
+                                    'is its last committed one, release it (it is read whole '
+                                    'and verified); if not, put its good image back from a '
+                                    'copy, with the server stopped')
+        if cloudstate.unrooted_copy(self.flow.directory, volume) is not None:
+            # Design 146.5: refused here, before RMM gives the volume up.
+            raise OrderRefused(409, f'{volume}: {cloudstate.rebuild_text(volume)} (its ledger '
+                                    'is not valid): it is not replaced')
+        return True
+
+    def orderable(self, volume, state):
+        """order() takes a volume in this state, if it is not ordered yet and
+        but for a HOLD that is not the server's (replacement()'s waiting): it
+        is that refusal what has RMM listed again (watch)."""
+        with self.lock:
+            return self._orderable(volume, state)
 
     def order(self, volume, digest, operator):
         """The operator orders the replacement of a RECOVERY or REJECTED
@@ -999,32 +1097,11 @@ class RmmAgent:
         nothing is written."""
         with self.lock:
             state = self._named(volume, digest)
-            if not self.enabled:
-                raise OrderRefused(409, 'The RMM agent of this library (rmm_agent) is not enabled: '
-                                        'nothing would carry the order out')
-            if state == 'DIRTY':
-                waits = self._not_ours(volume)
-                if waits:
-                    self.watch[volume] = self.clock() + self.WATCH
-                raise OrderRefused(409, f"{volume} is DIRTY: RMM's flow replaces it by itself, no "
-                                        'order is needed (its step: '
-                                        f'{self._step(volume).get("action") or "none yet"})' + (
-                                            '.  It waits: it has a HOLD in RMM that the server has '
-                                            'no record of having put, or RMM has changed the volume '
-                                            'since.  If its data may expire, remove it (RMM '
-                                            f'CHANGEVOLUME {volume} NOHOLD) and it goes on within '
-                                            'minutes' if waits else ''))
-            if state not in ('RECOVERY', 'REJECTED'):
-                raise OrderRefused(409, f'{volume} is {state}: no order replaces it.  If its image '
-                                        'is its last committed one, release it (it is read whole '
-                                        'and verified); if not, put its good image back from a '
-                                        'copy, with the server stopped')
+            if state == 'DIRTY' and self.enabled and self._not_ours(volume):
+                self.watch[volume] = self.clock() + self.WATCH
+            self._orderable(volume, state)
             if not operator:
                 raise OrderRefused(400, 'The operator that orders it is needed (X-ETAPE-Operator)')
-            if cloudstate.unrooted_copy(self.flow.directory, volume) is not None:
-                # Design 146.5: refused here, before RMM gives the volume up.
-                raise OrderRefused(409, f'{volume}: {cloudstate.rebuild_text(volume)} (its ledger '
-                                        'is not valid): it is not replaced')
             order = ordered(self.flow.directory, volume, digest)
             already = order is not None
             if not already:
@@ -1069,7 +1146,7 @@ class RmmAgent:
             return {'marked': True if left['step'] == 'mark' else None,
                     'commands': left['commands'], 'notes': left['notes']}
 
-    def replacement(self, volume, state):
+    def replacement(self, volume, state, lines=read_lines):
         """Who replaces a retained volume (state: per_drive_release.state_of)
         and where it is: {agent: enabled, by: 'flow' (DIRTY), 'order' or None
         (it may be ordered), operator, since (of the order), step, basis,
@@ -1081,16 +1158,16 @@ class RmmAgent:
         cancel: the order may still be cancelled, error: {t, text} of RMM or
         None}."""
         with self.lock:
-            order = ordered(self.flow.directory, volume, state['digest'], read_lines) or {}
-            last, waiting = self._step(volume), None
+            order = ordered(self.flow.directory, volume, state['digest'], lines) or {}
+            last, waiting = self._step(volume, lines), None
             dirty = state['state'] == 'DIRTY'
-            if dirty and self.flow.half_way(volume, state['digest']):
+            if dirty and self.flow.half_way(volume, state['digest'], lines):
                 waiting = 'ROLLBACK'
             elif dirty and last.get('action') in ('hold', 'observed') and self.flow.files_back(
-                    volume, self._listed(volume) or {}):
+                    volume, self._listed(volume) or {}, lines):
                 waiting = 'RETURNED'
             elif ((state['state'] in per_drive_release.RETAINED_STATES
-                   or last.get('action') == 'mark') and self._not_ours(volume)):
+                   or last.get('action') == 'mark') and self._not_ours(volume, lines)):
                 waiting = 'HOLD'                            # no order replaces another state
             elif last.get('action') == 'mark' and (self._listed(volume) or {}).get(
                     'availability') == 'Open':
@@ -1100,7 +1177,8 @@ class RmmAgent:
                     'operator': order.get('operator'), 'since': order.get('t'),
                     'step': last.get('action'), 'basis': last.get('basis'),
                     'waiting': waiting,
-                    'cancel': bool(order) and not self._too_late(volume, state['digest']),
+                    'cancel': bool(order) and not self._too_late(volume, state['digest'],
+                                                                 lines),
                     'error': self.failed.get(volume)}
 
     def scratch_word(self, volume, since, now=None):
@@ -1127,6 +1205,10 @@ class RmmAgent:
                 self.asked[volume] = asked = [since, 0, None]
             if asked[1] >= self.UNLISTED_AFTER:
                 if now - asked[2] < self.UNLISTED_AGAIN:
+                    self.let_be[volume] = now
+                    one = self.refused.get((volume, LIST))
+                    if one is not None:             # it still wants it, and still has not got it
+                        self.refused[volume, LIST] = one._replace(last=self.asking[1])
                     return UNLISTED, None
                 asked[1] = 0                    # a day on: asked again
             self.wanted.setdefault(volume, now)
@@ -1176,6 +1258,7 @@ class RmmAgent:
             action = self.flow.unknown(volume)
             if action is not None and self._commit(volume, action, None, now):
                 del self.unknown[volume]
+                self._refusal(volume, LIST)
 
     def _issue(self, volume, verb, action, now):
         step = self.next_id
@@ -1203,6 +1286,8 @@ class RmmAgent:
                 logging.warning('ETAPE RMM step %d %s: RMM RC %d reason %d (%s)', step, volume,
                                 change_rc, change_reason, command_text(verb, volume))
                 self.retry[volume] = now + self.flow.RETRY_GAP
+                self._refusal(volume, verb, change_rc, change_reason)
+            self._refusal(volume, LIST, list_rc, list_reason)
             try:
                 if list_rc:
                     raise ValueError(f'LISTVOLUME RC {list_rc} reason {list_reason}')
@@ -1236,6 +1321,7 @@ class RmmAgent:
                                 ' '.join(i.hex() for i, _ in sfis(stream)))
             late = self.unverified.pop(volume, None)
             if late is not None and verified(fields, late.expect):
+                self._refusal(volume, late.verb)
                 if not self._commit(volume, late, step, now):   # done before; seen now
                     return 0
                 logging.warning('ETAPE RMM %s %s verified late', volume, late.kind)
@@ -1251,6 +1337,7 @@ class RmmAgent:
                     return 0
             if action is not None:
                 if not change_rc and verified(fields, action.expect):
+                    self._refusal(volume, verb)
                     if not self._commit(volume, action, step, now):
                         return 0
                     logging.warning('ETAPE RMM %s %s done (%s)', volume, action.kind,
@@ -1262,6 +1349,8 @@ class RmmAgent:
                     return 0
             for _ in range(self.MAX_PASSIVE):
                 decision = self.flow.decide(volume, fields, now)
+                if decision is None or decision.verb != NONE:
+                    self._needs_only(volume, decision)
                 if decision is None:
                     return 0
                 if decision.verb == NONE:

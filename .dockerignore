@@ -10,5 +10,9 @@
 !tools/etape_diag.py
 !tools/etape_storage.py
 !tools/etape_cloud.py
+!tools/etape_backup.py
+!tools/etape_drain.py
+!tools/etape_journals.py
+!tools/etape_mcp.py
 !web/dist
 !web/dist/**

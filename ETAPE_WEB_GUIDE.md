@@ -8,8 +8,10 @@ volumenes, y deja hacer los cambios que permite el rol de cada usuario.
 Todo lo que hace la web pasa por la API de administracion, que comprueba
 cada peticion; la web nunca decide por su cuenta.
 
-Las capturas son de un servidor de prueba con dos librerias y sin z/OS
-conectado.
+Las capturas son de la version 0.1.0, de un servidor de prueba con dos librerias y sin
+z/OS conectado.  Las paginas de hoy tienen mas: **Alertas** y **Uso** en el menu, el
+campo que busca una cinta, un paso mas en la Puesta en marcha.  Donde no coincidan,
+vale el texto.
 
 ## 1. Abrir la web
 
@@ -35,11 +37,14 @@ conectado.
 - **Con usuarios** (lo normal): usuario y contrasena.  El primer usuario,
   un administrador de seguridad, se crea en la maquina del servidor:
   `python tools/etape_users.py --config CONFIGURACION.json add NOMBRE --role
-  admin-seguridad` (`CONFIGURACION.json`, el fichero de configuracion del
+  admin-seguridad --own` (`CONFIGURACION.json`, el fichero de configuracion del
   servidor; o la variable `ETAPE_CONFIG`).  La instalacion guiada ya lo
   hace, y si se pidio, tambien un usuario de operacion (`operador` y
   `admin-librerias`): el administrador de seguridad no toca cintas, y para
   trabajar con librerias y volumenes se entra con ese otro usuario.
+- **La primera vez**, si la contrasena la puso otra persona (el que creo el
+  usuario o el que la restablecio), la web pide elegir una nueva antes de nada.
+  Lo mismo si ha caducado (`ETAPE_ADMIN_GUIDE.md`, 7.2.1).
 - **Sin usuarios todavia**: el nombre del operador y el token de la API
   (el fichero `.etape-api-token` de la carpeta `etape-state` de la
   libreria principal).  Solo para una instalacion local de una persona.
@@ -68,9 +73,9 @@ La primera pagina que conviene mirar en una instalacion nueva.  Comprueba
 cada paso con lo que dice el servidor en ese momento (se refresca cada
 pocos segundos) y dice que falta y donde se hace:
 
-1. **El servidor esta listo**: tiene todas sus librerias abiertas
-   (`/api/v1/ready`) y dice donde escucha a z/OS (la direccion y el puerto
-   de ETP2).  Si solo escucha en 127.0.0.1 y z/OS no esta conectado, el
+1. **El servidor esta listo**: puede servir cintas (`/api/v1/ready`) y dice
+   donde escucha a z/OS (la direccion y el puerto de ETP2).  Si hay
+   librerias sin servicio (abajo, 5), las nombra.  Si solo escucha en 127.0.0.1 y z/OS no esta conectado, el
    paso falla: z/OS no podria conectar nunca (arrancarlo con
    `--host 0.0.0.0` o la direccion que da a z/OS).  Con z/OS conectado
    por un reenvio de ese puerto, el paso esta hecho y lo dice.
@@ -135,7 +140,8 @@ equivocado.  `MEDIANAME` es el de RMM: comprobarlo.
 
 El estado del servidor de un vistazo: librerias, unidades, sesiones,
 volumenes montados y retenidos, espacio en disco, reinicio pendiente,
-conexion con z/OS y cuanto lleva en marcha; los volumenes scratch por tipo
+conexion con z/OS (con varios, cuantos estan conectados y cuales no),
+alertas activas (8) y cuanto lleva en marcha; los volumenes scratch por tipo
 de unidad y medio (una cinta de una 3590 no sirve a una 3490E: nunca se
 suman); y la tabla de librerias con sus volumenes por estado y el disco.
 
@@ -144,7 +150,10 @@ Los avisos salen arriba:
 - **Instalacion: N de M pasos** (ambar), mientras falte algun paso de
   Puesta en marcha (los del dia a dia no, una vez que una cinta tiene
   datos), con su enlace.
-- **Disco**: amarillo al 85 % usado, rojo al 95 % (por defecto).
+- **Disco**: amarillo al 85 % usado, rojo al 95 % (por defecto).  Si la configuracion
+  pide no dar cintas scratch nuevas desde un porcentaje (`refuse_scratch_percent`,
+  `ETAPE_ADMIN_GUIDE.md`, 4.3.1), un aviso rojo dice que librerias ya no las dan, lo que
+  les queda libre y hasta cuanto hay que bajar.  Se quita solo al liberar espacio.
 - **Pocas scratch** (librerias stand-alone): amarillo cuando un medio
   baja de su umbral (por defecto el 10 % de sus volumenes, al menos 2),
   tambien a 0 si otro medio de la libreria tiene scratch (un montaje
@@ -156,6 +165,8 @@ Los avisos salen arriba:
   "Anadir volumenes" de esa libreria; el umbral se cambia en Modificar
   (`ETAPE_ADMIN_GUIDE.md`, 6.4).  En una libreria de SMS el aviso es el
   de OAM.
+- **Librerias sin servicio** (abajo, 5): cuales, por que y desde cuando, con el
+  enlace a la pagina que dice que hacer.
 - **Reinicio pendiente** (abajo, 5).
 
 ## 5. Librerias
@@ -166,7 +177,17 @@ La pagina de cada libreria: su tipo y modo, las unidades (sin sesion,
 listas, con volumen; z/OS solo puede montar en una con sesion, que abre
 ETAPESRV en su ACTIVATE), los volumenes por estado, la capacidad de cada
 medio (la de IBM o la que se le dio), la carpeta de imagenes y su espacio
-en disco; y la lista de volumenes, con filtro por estado y prefijo.
+en disco; y la lista de volumenes, con filtro por estado y prefijo.  "Que
+significa cada estado", encima de cada lista, lo explica (tambien en las
+demas paginas con estados).  Tambien:
+
+- desde que porcentaje de disco la libreria deja de dar cintas scratch nuevas, si la
+  configuracion lo dice, y si ahora no las da;
+- la **comprobacion periodica** de sus imagenes (`image_scrub`, `ETAPE_ADMIN_GUIDE.md`,
+  6.5): cada cuanto se lee cada una, cuantas se han leido y cuantas no, la que lleva mas
+  tiempo sin leerse, si va con retraso, y la ultima que no era la que se escribio.
+  Apagada, lo dice;
+- **Ver la cuarentena** (abajo), con `operador`, `admin-librerias` o `auditor`.
 
 Segun el rol:
 
@@ -178,8 +199,32 @@ Segun el rol:
   una libreria, en el siguiente arranque del servidor.
 - `operador`: en una libreria stand-alone, devolver un volumen a scratch;
   volver atras, liberar y sustituir volumenes retenidos (abajo); comprobar
-  una imagen.
+  una imagen.  En cualquiera, recuperar de la cuarentena una cinta devuelta a
+  scratch por error (abajo).
 - `admin-librerias` y `auditor` tambien pueden comprobar una imagen.
+
+**Una libreria sin servicio.**  La carpeta de red de una libreria puede faltar
+cuando arranca el servidor.  Las demas se sirven igual, y esa entra sola cuando su
+carpeta vuelve.  Mientras, su nombre lleva debajo "Sin servicio" y el motivo, y su
+pagina dice desde cuando y que hacer:
+
+- *su carpeta no contesta o no esta*: mirar el NAS, la red y el permiso de la
+  cuenta del servicio;
+- *el recurso de red no esta montado en su carpeta*: montarlo;
+- *su carpeta contesta, pero esta vacia*: esperar a que el NAS monte su disco.  Solo si
+  la libreria es nueva, crear en ella la carpeta `etape-state`;
+- *la tiene otro servidor*: pararlo, si la tiene que servir este.  Si acabo sin
+  soltarla, reiniciar este cuando el servidor de ficheros haya soltado su bloqueo, no
+  antes (la pagina dice cuanto tarda);
+- *no se ha podido abrir*: corregir lo que dice el servidor.
+
+En z/OS los trabajos que piden sus cintas esperan (`ETAP633I`), y los que piden una
+scratch suya fallan (`ETAP213E`).  En la pagina se ve lo que dice la configuracion, no
+el estado de sus volumenes, y no se le pueden anadir.  "Modificar" vale, menos donde
+esta la carpeta.  Sus volumenes retenidos no se cuentan: Retenidos, Resumen y Servidores
+dicen "No se sabe de LIB3490 (sin servicio)" o, si otras tienen alguno, "sin contar
+LIB3490".  Tampoco sale en la tabla de Nube, que la nombra en un aviso.  Todo, en
+`ETAPE_ADMIN_GUIDE.md`, 4.3.2.
 
 **Devolver a scratch** (stand-alone): si el volumen tiene datos (PRIVATE)
 o no se sabe (UNKNOWN), hay que escribir su VOLSER para confirmarlo.
@@ -188,6 +233,31 @@ Antes, descatalogar en z/OS los data sets de esa cinta (por ejemplo
 cinta vacia.  La imagen va a la cuarentena de la libreria y se borra
 pasados los dias de cuarentena del servidor, o se queda alli hasta que se
 borre a mano si el servidor no tiene ese plazo.
+
+**La cuarentena** ("Ver la cuarentena", en la pagina de la libreria): lo que
+habia en los volumenes antes de volver a scratch, de sustituirse o de volver
+atras.  De cada carpeta, el volumen, por que esta alli, desde cuando, el
+primer data set (los 17 ultimos caracteres de su nombre, los de la etiqueta),
+lo que ocupa y cuando se borra, o por que no se borra.  Encima, lo que ocupa
+todo y el ultimo borrado.  Se filtra por un VOLSER entero.
+
+**Recuperar una cinta devuelta a scratch por error**, con `operador`, mientras
+siga en esa lista: "Recuperar" en su fila.  La web lee la cuarentena y el
+volumen, sin cambiar nada, y ensena:
+
+1. lo que hay ahora en el volumen y lo que vuelve: la carpeta (si hay varias se
+   elige), su huella y sus ficheros con sus nombres;
+2. los mandatos de RMM que hay que dar **antes** en z/OS, si la libreria es de RMM,
+   con una casilla para decir que ya estan dados;
+3. los de **despues** (el catalogo y los dias que hay que guardarla), para copiarlos.
+
+Se confirma escribiendo el VOLSER.  El servidor lee la imagen entera, la pone en su
+sitio y el volumen queda PRIVATE; lo que tuviera va a su vez a la cuarentena: no se
+borra nada.  Lo que no se puede recuperar no se ofrece, y dice por que: la cinta esta
+montada, un trabajo ya ha escrito en ella, su imagen no es la de su diario.  Lo que se
+sustituyo, se libero o se guardo al volver atras se ve en la lista, pero no vuelve.  Si
+la imagen aun no ha ido a la cuarentena, no hay nada que recuperar: la web da el mandato
+que saca el volumen de scratch en RMM.  Todo, en `ETAPE_ADMIN_GUIDE.md`, 6.3.1.
 
 **Comprobar la imagen** (el menu de cada volumen): el servidor lee la
 imagen entera y la compara con la huella confirmada de su diario.  Si no
@@ -241,16 +311,142 @@ del DEACTIVATE, el cambio de ETAPECFG con ETAPESRV parada (`UNITS=`,
 `DRIVETYPE=`, `MODE=STANDALONE` o `LIBRARY=`/`MEDIANAME=`/`SCRPOOL=`) y
 `S ETAPESRV` (`ETAP005I`) antes del ACTIVATE (`ETAPE_ADMIN_GUIDE.md`, 2.3).
 Una unidad nueva necesita tambien su sitio en el IODF (`INSTALL.md`, 2.1).
+Cuando ninguna libreria cambia nada de ETAPECFG, el desplegable lo dice y lleva al
+reinicio planificado (abajo), que no necesita ese orden.  Si se han cambiado las
+direcciones o el TLS de un z/OS (`systems`), comprobar antes que valen para como se
+conecta ahora: si no, el servidor lo rechaza al volver (`ETAPE_ADMIN_GUIDE.md`, 4.2.1 y
+4.5.2).
 
-Otras paginas: **Unidades** (cada unidad, su sesion y su volumen),
-**Auditoria** (montajes y trabajos, con el rol de auditoria),
-**Cambios** (el diario de administracion), **Configuracion** (la
+**Reinicio planificado.**  En **Servidores**, "Reiniciar o parar", con el rol
+`admin-seguridad` y si el servidor no es de un par de nodos.  El servidor espera a
+que no haya ninguna cinta montada, acaba en orden y vuelve a arrancar: ningun trabajo
+falla ni hay que hacer nada en z/OS.
+
+- Antes de pedirlo, la web pregunta al servidor si puede: cuanto faltaria, quien lo
+  arranca otra vez y cuantas cintas hay montadas.  Lo que lo impide (la configuracion
+  guardada no vale) no deja pedirlo.  Lo que es un riesgo (no consta que nadie lo
+  arranque otra vez, tardaria demasiado, hay cambios que piden parar ETAPESRV) se
+  explica y hay que aceptarlo.  Una parada se puede pedir tambien con una configuracion
+  que no vale: la web avisa de que despues no arrancaria.
+- Se elige reiniciar, o parar y dejarlo parado; cuantos minutos esperar (10 si no se
+  cambia); y, si siempre hay alguna cinta montada, los segundos que esperan los montajes
+  nuevos en cada intento.  Si el plazo acaba con cintas montadas, o con una orden de la
+  API en curso, no se fuerza nada: el servidor sigue como estaba.
+- Mientras espera lo dice un aviso en todas las paginas, para todos los usuarios.  En
+  Servidores se ve quien lo pidio, hasta cuando espera, que cintas y en que unidades, y
+  "Cancelar el reinicio".  Los trabajos y los usuarios, con `operador`,
+  `admin-librerias` o `auditor`: son los que ven la auditoria.
+- Mientras el servidor no esta, la web lo dice y sigue sola cuando vuelve: la sesion
+  sigue valiendo.  Si pasan 30 segundos y no ha vuelto, el aviso es rojo: los montajes que
+  se piden entonces fallan.  Si dejo de contestar con cintas montadas, la web no sabe si es
+  el reinicio o un fallo, y lo dice.
+- **Una parada** deja el servidor parado: los montajes que z/OS pida entonces fallan a
+  los 30 segundos.  Un contenedor de Docker vuelve a arrancar solo si su politica de
+  reinicio no es `no`.
+- No pedirlo durante la expiracion de RMM (EXPROC).  Todo, en `ETAPE_ADMIN_GUIDE.md`, 2.4.
+
+**Buscar una cinta.**  El campo de la cabecera, en todas las paginas (en una
+pantalla estrecha, debajo de ella): de una a seis letras del VOLSER, y salen las
+cintas que empiezan asi, de todas las librerias, con su libreria y su estado.  Se
+baja a ellas con las flechas, y Intro abre la **ficha**.  Si una libreria no esta en
+servicio, lo dice: puede faltar algo suyo.
+
+**La ficha de una cinta.**  Se llega tambien desde cualquier lista que muestre su
+VOLSER, y tiene su propia direccion.  Dice su estado y lo que significa, lo que se
+puede hacer con ella (los mismos botones que en su libreria o en Retenidos, segun
+los roles), la unidad que la tiene o la espera y que hace, cuanto ocupa y cuanto le
+cabe, la ultima comprobacion de su imagen, los ficheros que hay en ella, sus
+ultimos montajes, sus copias en la nube y sus imagenes en cuarentena.
+
+- Los ficheros y los montajes salen de la auditoria: hace falta `operador`,
+  `admin-librerias` o `auditor`.  Si no llega a cuando se empezo a escribir en la cinta,
+  la ficha dice que puede haber otros anteriores, y que meses faltan si es por eso.
+- Si su imagen no esta en la carpeta de la libreria, lo avisa: sin ella la cinta no se
+  puede montar.
+- De lo que no se sabe dice por que: la libreria no esta en servicio, su carpeta no
+  contesta, o el servidor atiende a otros y se vuelve a pedir sola.
+- Solo se refresca sola mientras la cinta esta en uso, o si el servidor no contesto; si
+  no, con **Actualizar**.
+
+**Unidades.**  Bajo la rejilla, una tabla dice que hace cada unidad: el trabajo, su
+paso y su data set, si lee o escribe, cuanto lleva y desde cuando.  Primero, las que
+esperan una cinta y por que, y las que han visto rechazado su montaje.  La flecha de
+cada fila abre el resto: el usuario, el JOBID, los ficheros que ha abierto y la cinta
+de antes.  Se busca por unidad, VOLSER o trabajo.
+
+- Una unidad lista y sin nada que hacer esta solo en la rejilla; en la tabla sale si
+  se busca por su numero o se elige "Lista".
+- El trabajo no se sabe hasta que abre el primer fichero.  Si el montaje sigue otro
+  que se corto, el que se ve es el ultimo que se conoce, y se dice.
+- Los bytes son los que mueve z/OS, sin comprimir.
+
+**Totales de una libreria.**  En su pagina, **Ver los totales**: cuantos volumenes y
+cuanto ocupan por estado, las cintas mas grandes, las que llevan mas tiempo sin
+usarse y lo que crece cada dia (los ultimos 31, en UTC).  El servidor los mira como
+mucho cada 5 minutos.
+
+**Uso** (con `operador`, `admin-librerias` o `auditor`).  Quien ha usado las cintas y
+cuanto: montajes, tiempo de unidad y datos, sumados por trabajo, usuario, sistema,
+libreria, unidad, volumen, dia (UTC) o JOBID, y por dos de ellos a la vez.  Se elige entre
+que dias y de quien (nombres exactos) y se pulsa **Hacer el informe**: no se hace ni se
+refresca solo, porque el servidor lee la auditoria de esos dias, 5 segundos como mucho.
+Si no llega a todos lo dice, y hay que pedir menos dias; si falta un mes archivado, dice
+cual (`ETAPE_ADMIN_GUIDE.md`, 8.4).  Cuenta los montajes que acabaron desde que el
+servidor los apunta; si el primero es posterior al dia que se pide, lo dice.
+
+**Auditoria** (con `operador`, `admin-librerias` o `auditor`): los ficheros que se
+abrieron y se cerraron, los montajes que se rechazaron y, en `USE`, cada montaje que
+acabo: cuanto estuvo en la unidad, cuantos ficheros abrio, cuanto leyo y escribio y cuanto
+crecio su imagen. Se filtra por volumen, unidad, trabajo, data set, libreria, suceso y,
+con varios z/OS, sistema.  **Cambios** es el diario de administracion: quien pidio cada
+cambio y, si fue con una clave de API, con cual; se filtra por quien lo hizo, por el
+metodo y por si se acepto o se rechazo.  En las dos:
+
+- Lo que se escribe es exacto; con un `*` al final, los que empiezan asi.
+- Primero los mas recientes o, con **Orden**, los mas antiguos.
+- **Ver mas antiguos** (o mas recientes) trae los siguientes, sin repetir ni saltar
+  ninguno aunque lleguen otros.  Desde entonces la lista esta quieta, hasta
+  **Volver a los mas recientes**.
+- Una busqueda se para a los 2 segundos: lo dice, y **Seguir buscando** continua.
+- Dice en que meses de los pedidos no puede buscar: se archivaron y su fichero
+  ya no esta en el servidor, o esta danado (`ETAPE_ADMIN_GUIDE.md`, 8.4).
+
+**Descargar**, en Auditoria, Cambios, Uso y los volumenes de una libreria: todo lo
+que cumple los filtros de la pagina, no solo lo que se ve.  En CSV con comas, en CSV
+con punto y coma (el que espera una hoja de calculo en espanol) o, menos en Uso, en
+JSON.  Se puede seguir trabajando mientras llega, y **Dejarlo**.  Un fichero que se
+corta no se guarda: se dice y se puede pedir otra vez.  El servidor envia dos a la
+vez como mucho; si esta ocupado, dice a que hora lo vuelve a pedir.  Tambien dice que
+meses faltan, si su fichero archivado no esta en el servidor o esta danado.  Uso no da
+fichero de un informe que no esta entero, o de mas de 1.000 filas.  Cerrar la sesion
+corta lo que este llegando.
+
+Otras paginas: **Configuracion** (la
 configuracion guardada y lo pendiente de reinicio), **Nube** (solo en un
 servidor que la usa: como van las copias de cada libreria, lo que esta en
 curso y la cola; con `operador` o `admin-librerias`, parar las copias y
 reanudarlas; y, en el menu de cada volumen, copiarlo, traerlo o quitarlo del disco:
 `ETAPE_ADMIN_GUIDE.md`, 4.3.3), **Sistemas** (con varios z/OS) y
-**Servidores** (otros servidores ETAPE registrados).
+**Servidores** (este servidor, con su nombre, sus alertas y hasta cuando valen sus
+certificados, y otros servidores ETAPE registrados).  De un certificado cuyo fichero no
+vale, si sigue el de antes, o si hasta arreglarlo fallan las copias a la nube o las
+alertas de un destino.
+
+**Si z/OS viene cifrado** (Sistemas; `ETAPE_ADMIN_GUIDE.md`, 4.5.2).  Si ningun sistema usa
+TLS, una linea lo dice, y no es un defecto: es lo normal en una red propia.  Si alguno
+lo usa, cada fila dice cuantas de sus sesiones van cifradas y cuantas no, y si para
+ese sistema es obligatorio.  Debajo, el certificado del servidor y hasta cuando vale,
+las autoridades que admite, y de cada sistema los nombres admitidos, el certificado que
+mostro y el ultimo rechazo, con su hora y su direccion.
+
+**Fechas y enlaces.**  Auditoria y Cambios se pueden pedir desde un dia hasta
+otro, los dos incluidos, en la hora de quien mira.  En Auditoria cuenta la hora en
+que el servidor recibio cada registro: si z/OS lo envio mas tarde (la red caida,
+el servidor parado), la hora de la lista puede ser de un dia anterior.  Los
+filtros de una lista y su pagina estan en la direccion del navegador: al volver
+atras siguen puestos, y copiar la direccion y enviarla a otro usuario le ensena la
+misma lista, con su propio usuario y sus roles (y, si hay fechas, con los dias de su
+propio reloj).
 
 ## 6. Mis claves de API
 
@@ -282,7 +478,8 @@ contrasena (nunca con otra clave), como mucho 10 vigentes por usuario.
 ![Usuarios](docs/web-guide/img/es-09-users.jpg)
 
 Solo para el `admin-seguridad`: crear usuarios, cambiar sus roles,
-ponerles una contrasena nueva, desbloquearlos, revocar sus claves y
+ponerles una contrasena nueva (la cambian en su siguiente entrada),
+desbloquearlos, ver sus claves con su ultimo uso y revocar una o todas, y
 desactivarlos (un usuario no se borra: su historia queda en Cambios).  El
 servidor no deja quitar el ultimo administrador de seguridad activo.  Cada
 usuario cambia su propia contrasena desde la cabecera.
@@ -299,7 +496,37 @@ usuario cambia su propia contrasena desde la cabecera.
   funcionar (401) hasta darle otra clave en la maquina del servidor
   (`ETAPE_ADMIN_GUIDE.md`, 7.4).
 
-## 8. Si algo no cuadra
+## 8. Alertas
+
+Lo que necesita a alguien ahora: una libreria sin servicio, una carpeta que no contesta,
+un disco o las scratch que se acaban, un volumen retenido, un z/OS que perdio la
+conexion...  Todas, con lo que hay que hacer en cada una: `ETAPE_ADMIN_GUIDE.md`, 8.3.  El
+numero de alertas activas esta en la cabecera, en todas las paginas, y en el Resumen; los
+dos abren esta pagina.
+
+- **Activas ahora**: cada una con su gravedad, que pasa, su libreria o su sistema, y
+  desde cuando.  Debajo de su titulo, el texto del servidor, siempre en ingles, que es
+  el de su log y el de los mensajes.  Su enlace abre la pagina donde se atiende.  Una
+  alerta termina sola cuando se arregla su causa: no hay nada que cerrar.  Debajo, que
+  significa y que hacer.  De una que la web no conoce (un servidor mas nuevo) se ve solo
+  el texto del servidor.
+- **Terminadas**: las 100 ultimas desde que arranco el servidor, y cuanto duro cada una.
+- **Destinos**: a quien se avisa ademas de esta pagina, si funciona, el ultimo error y
+  lo que espera.  No hace falta ninguno: sin ellos las alertas solo estan aqui, en el log
+  y en las metricas.  Se cambian en el fichero de configuracion del servidor y valen al
+  reiniciarlo.  Si ademas se les dice cada cierto tiempo que el servidor vive
+  (`heartbeat_minutes`), la pagina dice cada cuanto: quien deja de recibirlo sabe que esta
+  parado.
+- **Enviar una prueba**, con `operador` o `admin-librerias`: una alerta marcada como
+  prueba va a ese destino, una cada 10 segundos.
+- **Ultimas entregas**: las 50 ultimas.  **Entregada** quiere decir que el destino lo
+  dijo.  **Enviada, sin acuse de recibo**, que un syslog por UDP o TCP nunca lo dice:
+  mirar el recolector.
+- Si la pagina dice que las alertas no son de ahora, el servidor no las mira desde hace
+  un rato: ver su log.  Si no contesta en absoluto, tampoco se envia ninguna alerta: un
+  servidor muerto no avisa (`ETAPE_ADMIN_GUIDE.md`, 8.2 y 8.3).
+
+## 9. Si algo no cuadra
 
 - La cabecera dice cuando llegaron los ultimos datos; sin respuesta de la
   API lo avisa y guarda lo ultimo que vio.

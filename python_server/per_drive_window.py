@@ -1,6 +1,7 @@
 """Absolute fetch: no consumer cursor updates or implicit EOT record."""
 import struct
 
+import per_drive_progress as progress
 from per_drive_protocol import COMPRESSED, SMALL_BLOCK, BlockTooLarge
 
 
@@ -26,7 +27,7 @@ def encode_window(blocks, base, count, limit, zlib=False, max_block=SMALL_BLOCK)
     (the most a window carries, 524,288, fits a 262,144-byte block)."""
     validate_request(base, count, limit)
     # Header and data pieces go straight into one join: no per-entry copy.
-    pieces, count_out, size = [b''], 0, 12
+    pieces, count_out, size, carried = [b''], 0, 12, 0
     for block in blocks[base:base+count]:
         # P17a: the logical length without expanding; the data only when
         # the entry goes as it is (a ZREAD session takes the stream).
@@ -54,5 +55,7 @@ def encode_window(blocks, base, count, limit, zlib=False, max_block=SMALL_BLOCK)
             pieces.append(data)
         count_out += 1
         size += cost
+        carried += logical
     pieces[0] = struct.pack('!III', base, len(blocks), count_out)
+    progress.carried(carried, count_out)
     return b''.join(pieces)

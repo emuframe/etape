@@ -47,6 +47,8 @@ English: [`README.md`](README.md).
   paso, DSN y volumen, en un diario encadenado con SHA-256.
 - **Administracion**: API y web (espanol e ingles) con usuarios, cinco
   roles y diario de cambios; la API valida cada operacion.
+- **Supervision**: alertas en la web, por webhook o por syslog, y metricas para
+  Prometheus.
 
 ## Piezas
 
@@ -60,7 +62,7 @@ English: [`README.md`](README.md).
  +-------------------------------+   por unidad +--------------------------+
 ```
 
-## Beta publica (0.1.6)
+## Beta publica (0.1.9)
 
 ETAPE es una beta: no es para produccion.  El binario de z/OS solo se
 activa, por defecto, en IBM Z Development and Test Environment o en un
@@ -73,7 +75,7 @@ ETAPE no es un producto de IBM; IBM no lo soporta ni lo respalda.
 
 Cada version publicada es una release de GitHub con:
 
-- `etape-zos-0.1.6.xmit`: la parte de z/OS, la biblioteca de carga en
+- `etape-zos-0.1.9.xmit`: la parte de z/OS, la biblioteca de carga en
   formato TSO TRANSMIT (los modulos `ETAPESRV`, `IFG019VM`, `ETAPUX20` y
   `ETAPSCRD`);
 - el servidor de cintas y la web, que son tambien este repositorio;
@@ -106,12 +108,18 @@ Como comprobar la descarga y como instalar: [`INSTALL.md`](INSTALL.md).
 - [`tools/`](tools/): las herramientas del operador (`etape_users.py`,
   `etape_standalone.py`, `etape_health.py`, la sonda de salud,
   `etape_diag.py`, el paquete de diagnostico, `etape_storage.py`, que prueba una
-  carpeta antes de que guarde cintas, y `etape_cloud.py`, las copias en la nube)
-  y el instalador
+  carpeta antes de que guarde cintas, `etape_cloud.py`, las copias en la nube,
+  `etape_drain.py`, que reinicia el servidor sin hacer fallar un trabajo,
+  `etape_journals.py`, los meses antiguos de los diarios, y
+  `etape_backup.py`, la copia de seguridad sin parar el servidor),
+  el servidor MCP para un asistente de IA (`etape_mcp.py`) y el instalador
   (`etape_setup.py`, con `etape_zosgen.py`, que escribe la parte de z/OS).
+- [`docs/etape-openapi.json`](docs/etape-openapi.json): la descripcion de la API
+  (OpenAPI 3.1).
 - [`docker/`](docker/): la imagen de contenedor del servidor (su `Dockerfile`).
 - [`deploy/`](deploy/): el servidor como servicio (la unidad de systemd y la tarea
-  programada de Windows) y el ejemplo de respuestas del instalador.
+  programada de Windows), el ejemplo de respuestas del instalador y, en
+  `deploy/monitoring/`, ejemplos para Prometheus y Grafana.
 - La raiz: el procedimiento de la STC ([`ETAPESRV_PROC.jcl`](ETAPESRV_PROC.jcl)), la muestra de
   configuracion ([`ETAPECFG.cfg`](ETAPECFG.cfg)), los trabajos de scratch ([`EXPROC.jcl`](EXPROC.jcl),
   [`SCRDELTA.jcl`](SCRDELTA.jcl), [`SCRDALOC.jcl`](SCRDALOC.jcl), [`SCRFULL.jcl`](SCRFULL.jcl)) y la documentacion.

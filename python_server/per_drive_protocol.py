@@ -13,6 +13,7 @@ from aws_format import MAX_BLOCK
 
 VERSION = 2
 MAX_PAYLOAD = 16 * 1024 * 1024
+HELO_PAYLOAD = 4                        # the capabilities that a HELO asks for
 # P16b (design 29.4.2): HELO capabilities, u32.  A HELO carries 4 bytes,
 # the capabilities it asks for, and is answered with the 16-byte token and
 # the accepted subset (20 bytes).  The STC and the server are of one level
@@ -331,7 +332,7 @@ class Frame:
         if self.command == b'HELO':
             if self.request != 1:
                 raise ProtocolError('Invalid HELO request number')
-            if not self.response and len(self.payload) not in (0, 4):
+            if not self.response and len(self.payload) not in (0, HELO_PAYLOAD):
                 raise ProtocolError('HELO request has payload')
             # A request without its word (0 bytes) is still a frame: the
             # service answers it, refused (status 5).
@@ -373,6 +374,9 @@ class Decoder:
         # of its size, filled up to `filled`.
         self.payload = None
         self.filled = 0
+        # Design 114: the most that a header may announce.  That buffer is
+        # made before a client has said who it is.
+        self.limit = MAX_PAYLOAD
 
     def take(self):
         """With pipeline: the next frame among the bytes already received,
@@ -422,7 +426,7 @@ class Decoder:
         if magic != b'ETP2' or version != VERSION:
             raise ProtocolError('Incompatible protocol')
         if (flags not in (0, 1) or reserved > last_status(command) or (flags == 0 and reserved)
-                or size > MAX_PAYLOAD):
+                or size > self.limit):
             raise ProtocolError('Invalid header or oversized payload')
         self.fields = session, request, device, mount, command, flags, reserved
         self.expected = HEADER.size + size

@@ -24,8 +24,9 @@ import re
 import per_drive_cloudstate as cloudstate
 import per_drive_fence as fence
 import per_drive_reading as reading
-from per_drive_durability import Ledger, RecoveryRequired, _compute_evidence
-from per_drive_layout import ledger_path
+from per_drive_durability import (Ledger, RecoveryRequired, _compute_evidence, replace_file,
+                                  sync_directory)
+from per_drive_layout import ledger_path, state_dir
 from per_drive_times import by_age, folder_stamp
 
 QUARANTINE = 'quarantine'
@@ -186,6 +187,20 @@ def moves(directory, volume, order, tape, stamp):
                           'at or removed: %s.  The maintenance of the library, or the next start '
                           'of the server, does it', volume, pending.name, exc)
         raise
+
+
+def take_place(directory, volume, pending):
+    """The moves are done: the pending file takes the image's name.  Design
+    186: what was moved is on the disk before it, and it before the fresh
+    ledger that comes next.  A file system that does not write the names of
+    two folders in their order could leave the new tape with the old ledger
+    after a power cut, or the old one with the new: a volume retained for
+    nothing."""
+    image = Path(directory) / f'{volume}.aws'
+    sync_directory(state_dir(directory))
+    replace_file(pending, image, attempts=1)
+    sync_directory(directory)
+    return image
 
 
 def _left(directory):

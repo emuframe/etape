@@ -17,6 +17,8 @@ new image and its CLEAN ledger is rooted; every reclaim is journalled.  32c (11-
 of the server does it while the server runs, each volume held in the
 ownership catalog against mounts, and deletes quarantine folders older
 than quarantine_days (journalled first): the product's only deletion.
+Design 188: which leave, and when, is per_drive_quarantine's to say; a tape
+that went to scratch by mistake comes back from there (per_drive_restore).
 """
 import calendar
 import io
@@ -30,16 +32,15 @@ import aws_format
 import per_drive_cloudstate as cloudstate
 import per_drive_cutorder as cutorder
 import per_drive_fence as fence
+import per_drive_quarantine as quarantine
 import per_drive_reading as reading
-import per_drive_rollback
 from per_drive_durability import (Ledger, RecoveryRequired, image_evidence, replace_file,
                                   validate_volume)
 from per_drive_layout import state_path
 from per_drive_replacement import QUARANTINE, _sha256, append, volume_files
 from per_drive_retained import publish, read
 from per_drive_rmmflow import UNLISTED
-from per_drive_times import (QUARANTINED, entry_epoch, folder_epoch, folder_stamp, stamps,
-                             utc_stamp)
+from per_drive_times import QUARANTINED, entry_epoch, folder_stamp, stamps, utc_stamp
 
 FILE = '.etape-scratch.json'
 RECLAIMED = '.etape-scratch-reclaimed.jsonl'
@@ -93,12 +94,17 @@ class ScratchState:
         self.path = Path(path)
         self.volumes = frozenset(volumes)
         self.lock = threading.Lock()
+        self.unreadable = None
         try:
             loaded = read(self.path)
         except (OSError, ValueError) as exc:
-            # The next sync rebuilds it; until then every volume is UNKNOWN
-            # and nothing is reclaimed.  The file is left as it is.
+            if isinstance(exc, OSError) and reading.passing(exc, self.path.parent):
+                raise               # D258: the file is there, its folder fails now
+            # RMM's next notices rebuild it; until then every volume is
+            # UNKNOWN and nothing is reclaimed.  The file is left as it is
+            # until the first change, which keeps it aside.
             logging.error('ETAPE scratch state not read (%s): every volume UNKNOWN', exc)
+            self.unreadable = str(exc)
             loaded = {}
         self.entries = {v: dict(e) for v, e in loaded.items()
                         if v in self.volumes and _valid(e)}
@@ -127,7 +133,18 @@ class ScratchState:
     # D200: the file is older than the memory: claimed() could not write it.
     unsaved = False
 
+    def _set_aside(self):
+        """D258: the file that could not be read is not written over."""
+        aside = self.path.with_name(f'{self.path.name}.unread-{folder_stamp()}')
+        if not reading.absent(self.path):       # or somebody took it away
+            replace_file(self.path, aside)
+            logging.warning('ETAPE scratch state: the file that could not be read is kept as %s',
+                            aside.name)
+        self.unreadable = None
+
     def _adopt(self, entries):
+        if self.unreadable is not None:
+            self._set_aside()
         publish(self.path, entries)
         self.entries = entries
         self.unsaved = False
@@ -165,7 +182,8 @@ class ScratchState:
             return False
         with self.lock:
             entries = {v: dict(e) for v, e in self.entries.items()}
-            entries[volume] = dict(stamps('since', now), status=PRIVATE, source='MOUNT')
+            entries[volume] = dict(stamps('since', now), status=PRIVATE, source='MOUNT',
+                                   **({'restored': True} if self.came_back(volume) else {}))
             try:
                 self._adopt(entries)
             except OSError:
@@ -241,6 +259,42 @@ class ScratchState:
                         volume, status)
         return True
 
+    def restored(self, volume, now=None):
+        """Design 188: its old image comes back from quarantine.  PRIVATE from
+        `now`, as after a mount: a notice of the return that was a mistake
+        carries an earlier time and is ignored (released()).  RMM may still
+        have it as scratch, and z/OS ask for it as such, until the operator
+        puts RMM right: the mark "restored" refuses that mount (came_back())
+        until RMM returns the volume again.  Gives the entry that it had;
+        OSError: nothing changed."""
+        with self.lock:
+            return self._restored(volume, now)
+
+    def _restored(self, volume, now, **more):
+        before = self.entries.get(volume)
+        entries = {v: dict(e) for v, e in self.entries.items()}
+        entries[volume] = dict(stamps('since', now), status=PRIVATE, source='MOUNT',
+                               restored=True, **more)
+        self._adopt(entries)
+        return before
+
+    def came_back(self, volume):
+        """An image of it came back from quarantine and RMM has not returned
+        the volume to scratch since.  Without the lock: who asks has the
+        catalog's."""
+        entry = self.entries.get(volume)
+        return entry is not None and entry['status'] == PRIVATE and entry.get('restored') is True
+
+    def not_restored(self, volume, before):
+        """The order that restored() was for ended with nothing moved: the
+        volume has again the entry that it had (None: none)."""
+        with self.lock:
+            entries = {v: dict(e) for v, e in self.entries.items()}
+            entries.pop(volume, None)
+            if before is not None:
+                entries[volume] = dict(before)
+            self._adopt(entries)
+
     def mark_reclaimed(self, volume, when):
         with self.lock:
             entry = self.entries.get(volume)
@@ -315,6 +369,32 @@ def kept_stub(labels, volume):
     return stub if _label_group(io.BytesIO(stub), volume) == stub else None
 
 
+def label_texts(stream, volume):
+    """The first labels of an image as texts of 80 characters, or None."""
+    group = _label_group(stream, volume)
+    if group is None:
+        return None
+    one = aws_format.HEADER_SIZE + 80
+    return [group[at + aws_format.HEADER_SIZE:at + one].decode('cp037', errors='replace')
+            for at in range(0, len(group) - aws_format.HEADER_SIZE, one)]
+
+
+def _labels_and_more(path, volume):
+    """(the first label group of an image or None, whether anything follows
+    it but the trailer of a blank tape)."""
+    with reading.open_read(path) as stream:
+        group = _label_group(stream, volume)
+        return group, (group is None or len(stream.read(len(aws_format.AWS_SCRATCH_TRAILER) + 1))
+                       > len(aws_format.AWS_SCRATCH_TRAILER))
+
+
+def only_labels(path, volume):
+    """Nobody has written a data set on it: a blank tape, or the label stub of
+    a reclaim."""
+    group, more = _labels_and_more(path, volume)
+    return group is not None and not more
+
+
 def label_stub(path, volume):
     """The image a reclaim leaves: the first file's label group of the
     current image (VOL1, its HDR/UHL labels, the tapemark after them),
@@ -326,12 +406,8 @@ def label_stub(path, volume):
     initialised the volume; a blank image made every reclaimed volume
     unusable for scratch.  A real scratch cartridge keeps its old labels
     until it is overwritten; so does this one, without the data."""
-    with reading.open_read(path) as stream:
-        group = _label_group(stream, volume)
-        if group is None or (len(stream.read(len(aws_format.AWS_SCRATCH_TRAILER) + 1))
-                             <= len(aws_format.AWS_SCRATCH_TRAILER)):
-            return None                         # labels only: nothing to free
-    return group
+    group, more = _labels_and_more(path, volume)
+    return group if more else None              # labels only: nothing to free
 
 
 def _moved_digest(directory, volume, path):
@@ -391,7 +467,7 @@ def _finish_reclaim(directory, volume, now=None):
     pending = _whole_stub(directory, volume, target)
     for path in volume_files(directory, volume):
         replace_file(path, target / path.name, attempts=cutorder.tries(path))
-    replace_file(pending, image, attempts=1)
+    cutorder.take_place(directory, volume, pending)
     Ledger(directory, volume).recover()
     cloudstate.retire_copy(directory, volume, target, now)
     moved = {path.name: {'size': path.stat().st_size, 'sha256': _sha256(path), 'from': 'read'}
@@ -495,7 +571,7 @@ def reclaim_one(directory, volume, now=None):
             digest, source = _moved_digest(directory, volume, path)
             moved[path.name] = {'size': path.stat().st_size, 'sha256': digest, 'from': source}
             replace_file(path, target / path.name, attempts=cutorder.tries(path))
-        replace_file(pending, image, attempts=1)
+        cutorder.take_place(directory, volume, pending)
     Ledger(directory, volume).recover()
     cloudstate.retire_copy(directory, volume, target, now)
     record = {'volume': volume, 't': utc_stamp(now),
@@ -635,63 +711,86 @@ def reclaim_scratch(directory, state, grace_hours, now=None, limit=None, hold=No
 
 
 PURGED = '.etape-quarantine-purged.jsonl'
-# What a replacement, a reclaim and an order back to the last committed
-# file (per_drive_rollback) leave.
-PURGEABLE = (None, '-scratch', per_drive_rollback.SUFFIX)
+
+
+def _count_released(directory, root, days, now):
+    """Design 188: since when the -release folders are counted, said the
+    first time to who has some; None: not known, and none is purged."""
+    try:
+        if quarantine.counted_since(directory) is not None:
+            return quarantine.counted_since(directory)
+        since = quarantine.count_from(directory, now)
+    except fence.Fenced:
+        raise
+    except OSError as exc:
+        logging.error('ETAPE quarantine: %s not read or written (%s): no %s folder is purged',
+                      quarantine.STATE, exc, quarantine.RELEASE)
+        return None
+    kept = sum(folder.name.endswith(quarantine.RELEASE) for folder in root.iterdir())
+    if kept:
+        logging.warning('ETAPE quarantine of %s: %d folders of released volumes (%s), which '
+                        'nothing deleted before, will be deleted from %s on (quarantine_days %s)',
+                        directory, kept, quarantine.RELEASE, utc_stamp(since + days * 86400), days)
+    return since
 
 
 def purge_quarantine(directory, days, now=None, cancelled=None):
-    """32c: delete the quarantine folders older than days, by the stamp in
-    their name (P14b replacements and scratch reclaims alike).  Each one is
-    journalled before its files go; a folder holding anything but plain
-    files is left alone.  None = off.  The product's only deletion.  A
-    -rollback folder counts from the end of its order, and stays while that
-    has not ended: it may hold the only copy of the cut original."""
+    """32c: delete the quarantine folders whose days are over
+    (per_drive_quarantine.Terms).  Each one is journalled before its files go;
+    a folder holding anything but plain files is left alone.  None = off.  The
+    product's only deletion.  What it could not delete is told to who asks
+    (per_drive_quarantine.last_purge)."""
     if days is None:
         return []
+    now = time.time() if now is None else now
     root = Path(directory) / QUARANTINE
+    out, failed = [], {}
     if not root.is_dir():
-        return []
-    cutoff = (time.time() if now is None else now) - days * 86400
-    out = []
-    try:
-        ended = per_drive_rollback.folders(directory)
-    except OSError as exc:
-        logging.error('ETAPE quarantine: %s not read (%s): no -rollback folder is purged',
-                      per_drive_rollback.JOURNAL, exc)
-        ended = None
+        quarantine.purged(directory, days, now, out, failed)
+        return out
+    terms = quarantine.Terms(directory, days, _count_released(directory, root, days, now))
+    for name, exc in terms.unread:
+        logging.error('ETAPE quarantine: %s not read (%s): no folder that depends on it is purged',
+                      name, exc)
+
+    def due(terms, folder):
+        leaves, _ = terms.leaves(folder.name)
+        return leaves is not None and leaves <= now
     for folder in sorted(root.iterdir()):
         if cancelled and cancelled():
             break
         match = QUARANTINED.fullmatch(folder.name)
-        if (match is None or match.group(3) not in PURGEABLE or folder.is_symlink()
+        if (match is None or match.group(3) not in quarantine.PURGEABLE or folder.is_symlink()
                 or not folder.is_dir()):
             continue
+        if not due(terms, folder):
+            continue
         try:
-            put = folder_epoch(folder.name)
-            if match.group(3) == per_drive_rollback.SUFFIX and put is not None:
-                last = put if ended is None else ended.get(folder.name, put)
-                put = None if ended is None or last is None else max(put, last)
-            if put is None or put > cutoff:
-                continue
-            files = sorted(folder.iterdir())
-            if any(f.is_symlink() or not f.is_file() for f in files):
-                logging.error('ETAPE quarantine %s holds more than files: not purged', folder.name)
-                continue
-            record = {'folder': folder.name, 'volume': match.group(2), 't': utc_stamp(now),
-                      'files': {f.name: f.stat().st_size for f in files}}
-            append(state_path(directory, PURGED), record)
-            for f in files:
-                fence.remove(f)
-            fence.remove_dir(folder)
+            with quarantine.gate(directory):    # no restore takes it meanwhile
+                if not due(quarantine.Terms(directory, days, terms.counted), folder):
+                    continue                    # one began since
+                files = sorted(folder.iterdir())
+                if any(f.is_symlink() or not f.is_file() for f in files):
+                    logging.error('ETAPE quarantine %s holds more than files: not purged',
+                                  folder.name)
+                    failed[folder.name] = 'it holds more than files'
+                    continue
+                record = {'folder': folder.name, 'volume': match.group(2), 't': utc_stamp(now),
+                          'files': {f.name: f.stat().st_size for f in files}}
+                append(state_path(directory, PURGED), record)
+                for f in files:
+                    fence.remove(f)
+                fence.remove_dir(folder)
         except fence.Fenced:
             raise                               # HA2 2.2: the pass ends
         except (OSError, ValueError) as exc:
             logging.error('ETAPE quarantine %s not purged: %s', folder.name, exc)
+            failed[folder.name] = str(exc)
             continue
         logging.warning('ETAPE purged quarantine %s (%d bytes)', folder.name,
                         sum(record['files'].values()))
         out.append(record)
+    quarantine.purged(directory, days, now, out, failed)
     return out
 
 
@@ -726,6 +825,7 @@ class ScratchMaintenance:
         if policy.confirm == 'rmm' and policy.grace_hours is not None:
             if rmm is not None and getattr(rmm, 'enabled', False):
                 self.confirm = rmm.scratch_word
+                rmm.reclaim_every = policy.interval_minutes * 60        # design 181.4
             else:
                 self.reclaim_hours = None
                 logging.warning("ETAPE scratch reclaim of %s needs RMM's word (rmm_agent "

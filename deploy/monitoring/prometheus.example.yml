@@ -1,0 +1,49 @@
+# Prometheus reading the metrics of an ETAPE tape server.
+#
+# An example: change the addresses, put the files that it names in the folder of
+# this one, and try it before Prometheus takes it:
+#
+#   promtool check config prometheus.example.yml
+#
+# How the token of the metrics is made, and which way in is yours (the same
+# machine, TLS or a reverse proxy): ETAPE_ADMIN_GUIDE.en.md, section 8.2.
+
+global:
+  scrape_interval: 30s
+  evaluation_interval: 30s
+
+rule_files:
+  - etape-alerts.yml
+
+# alerting:
+#   alertmanagers:
+#     - static_configs:
+#         - targets: ['192.0.2.20:9093']
+
+scrape_configs:
+  # From another machine.  The API of ETAPE leaves its own only with TLS and
+  # users (--api-host, --api-tls-cert, --api-tls-key).
+  - job_name: etape
+    scheme: https
+    metrics_path: /metrics
+    # The server gives a page in 5 seconds even when a part of it does not answer:
+    # with less than that here, it would look like a dead one.
+    scrape_timeout: 10s
+    authorization:
+      # One line, the token of the metrics.  Servers with other tokens need a job
+      # each, with its own file; the rules ask for a job_name that begins "etape".
+      credentials_file: etape-metrics-token
+    tls_config:
+      # The authority that signed the certificate of the API; without it, those
+      # of the system.
+      ca_file: etape-ca.pem
+    static_configs:
+      - targets: ['192.0.2.10:3495']
+
+  # On the machine of the tape server, instead of the one above: no TLS.
+  # - job_name: etape
+  #   metrics_path: /metrics
+  #   authorization:
+  #     credentials_file: etape-metrics-token
+  #   static_configs:
+  #     - targets: ['127.0.0.1:3495']

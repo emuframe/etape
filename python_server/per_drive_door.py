@@ -76,6 +76,7 @@ import argparse
 import asyncio
 import ipaddress
 import json
+import os
 import socket
 import ssl
 import struct
@@ -85,6 +86,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import per_drive_certs as certs  # noqa: E402
 import tcp_keepalive  # noqa: E402
 from per_drive_protocol import CONTROL_DEVICE, HEADER, Frame  # noqa: E402
 
@@ -168,12 +170,59 @@ def tls_context(protocol, cert, key, ca):
     installation's CA, and the other end's certificate required (mutual)."""
     context = ssl.SSLContext(protocol)
     context.minimum_version = ssl.TLSVersion.TLSv1_2
-    context.load_cert_chain(cert, key)
+    context.load_cert_chain(cert, key, certs.no_password)
     context.load_verify_locations(ca)
     context.verify_mode = ssl.CERT_REQUIRED         # mutual: both ends show a node certificate
     if protocol == ssl.PROTOCOL_TLS_CLIENT:
         context.check_hostname = False              # the installation's CA names the nodes
     return context
+
+
+def _takes_itself(server, client):
+    """Whether a door with these two contexts and another like it would take
+    each other: a whole handshake, in memory.  ssl.SSLError: why not."""
+    to_server, to_client = ssl.MemoryBIO(), ssl.MemoryBIO()
+    ends = [client.wrap_bio(to_client, to_server, server_side=False),
+            server.wrap_bio(to_server, to_client, server_side=True)]
+    for _ in range(10):                             # TLS 1.3 needs two turns, 1.2 three
+        for end in list(ends):
+            try:
+                end.do_handshake()
+                ends.remove(end)
+            except ssl.SSLWantReadError:
+                pass
+        if not ends:
+            return
+    raise ssl.SSLError('the handshake does not end')
+
+
+def certificates(tls_cert, tls_key, tls_ca, what, take):
+    """Design 181.3: the certificates.Use of a node: its certificate, its key and the
+    installation's CA, which change together.  take: gets (the context to
+    listen, the one to connect).  A pair that no door of this installation
+    would take is not used: unless the first one was not taken either (a file
+    that has only the authority of the other node), which says nothing."""
+    files, proven = (tls_cert, tls_key, tls_ca), []
+
+    def make():
+        made = (tls_context(ssl.PROTOCOL_TLS_SERVER, *files),
+                tls_context(ssl.PROTOCOL_TLS_CLIENT, *files))
+        try:
+            _takes_itself(*made)
+        except ssl.SSLError as exc:
+            if not proven:
+                proven.append(False)
+            if proven[0]:
+                raise certs.Problem(_why_not(exc)) from exc
+        else:
+            proven[:] = [True]
+        return made
+    return certs.Use('node', files, certs.NODE, certs.node_dates, make, take, what)
+
+
+def _why_not(exc):
+    reason = certs.reason_of(exc)
+    return reason if reason in ('ended', 'not_yet') else 'untrusted'
 
 
 def query_door(endpoint, context, timeout=CONNECT_TIMEOUT):
@@ -220,14 +269,27 @@ class Door:
         self.hold_unit, self.hold_control, self.hold_look = hold_unit, hold_control, hold_look
         self.peer_hold_unit, self.peer_hold_control = peer_hold_unit, peer_hold_control
         self.emit = emit or (lambda **event: None)
-        self.server_tls = self.client_tls = None
+        # Design 181.3: who has a per_drive_certs.Certificates looks at them,
+        # and gives here the new ones.
+        self.server_tls = self.client_tls = self.certificates = None
         if tls_cert:
-            self.server_tls = tls_context(ssl.PROTOCOL_TLS_SERVER, tls_cert, tls_key, tls_ca)
-            self.client_tls = tls_context(ssl.PROTOCOL_TLS_CLIENT, tls_cert, tls_key, tls_ca)
+            self.certificates = certificates(tls_cert, tls_key, tls_ca,
+                                             'THE LINE BETWEEN THE NODES', self._take_tls)
+            self.certificates.load()
         self.addresses = {}
         self.loop = None
         self._servers = []
         self._thread = None
+
+    def _take_tls(self, made):
+        made[0].sni_callback = self._newest
+        self.server_tls, self.client_tls = made
+
+    def _newest(self, line, name, context):
+        """The listener keeps the context that it began with, whatever comes
+        later: each handshake takes here the one in service, before any
+        certificate is shown or checked.  ssl calls it with no name too."""
+        line.context = self.server_tls
 
     # -- the loop, in its own thread ------------------------------------------
     def start(self, stop=None):
@@ -304,7 +366,7 @@ class Door:
             return
         endpoint, tls = (self.server, None) if self.server else (self.forward, self.client_tls)
         try:
-            t_reader, t_writer = await self._connect(endpoint, tls)
+            t_reader, t_writer, onward = await self._connect(endpoint, tls)
         except (OSError, ssl.SSLError, asyncio.TimeoutError) as exc:
             self.emit(event='door_target_unreachable', client=client, error=str(exc) or
                       type(exc).__name__)
@@ -312,7 +374,7 @@ class Door:
             return
         t_writer.write(encode_preamble(host, port))
         self.emit(event='door_line', client=client, to='server' if self.server else 'door')
-        await self._pump(reader, writer, t_reader, t_writer, client)
+        await self._pump(reader, writer, t_reader, t_writer, onward, client)
 
     async def _client_routed(self, reader, writer, host, port, client):
         """S4 (HA2_DESIGN 3.1-3.2): a z/OS line where the route says.  S5:
@@ -340,7 +402,8 @@ class Door:
             else:
                 raise ValueError(f'A route the door does not know: {decision!r}')
             try:
-                t_reader, t_writer = await self._connect(endpoint, tls, self._connect_bound(line))
+                t_reader, t_writer, onward = await self._connect(
+                    endpoint, tls, self._connect_bound(line))
             except (OSError, ssl.SSLError, asyncio.TimeoutError) as exc:
                 self.emit(event='door_target_unreachable', client=client, to=to,
                           target=_text(endpoint), error=str(exc) or type(exc).__name__)
@@ -359,7 +422,7 @@ class Door:
         t_writer.write(prefix + encode_preamble(host, port) + (line.header or b''))
         self.emit(event='door_line', client=client, to=to, target=_text(endpoint),
                   **({'epoch': decision[2], 'node': decision[3]} if to == 'door' else {}))
-        await self._pump(reader, writer, t_reader, t_writer, client)
+        await self._pump(reader, writer, t_reader, t_writer, onward, client)
 
     async def _held_header(self, line, reader, writer, seconds):
         """The line is held: its first header read (once) and its limit set
@@ -481,7 +544,8 @@ class Door:
                 return
             endpoint = decision[1]
             try:
-                t_reader, t_writer = await self._connect(endpoint, None, self._connect_bound(line))
+                t_reader, t_writer, onward = await self._connect(
+                    endpoint, None, self._connect_bound(line))
             except (OSError, asyncio.TimeoutError) as exc:
                 self.emit(event='door_target_unreachable', peer=peer, error=str(exc) or
                           type(exc).__name__)
@@ -499,7 +563,7 @@ class Door:
         t_writer.write(original + (line.header or b''))
         self.emit(event='door_peer_line', peer=peer, client=client,
                   **({'epoch': epoch} if epoch is not None else {}))
-        await self._pump(reader, writer, t_reader, t_writer, client)
+        await self._pump(reader, writer, t_reader, t_writer, onward, client)
 
     async def _answer(self, writer, peer):
         """ETPQ: one JSON line, then close (a fixed door: closed, no answer)."""
@@ -515,13 +579,32 @@ class Door:
             writer.close()
 
     async def _connect(self, endpoint, tls, timeout=None):
-        host, port = endpoint
-        reader, writer = await asyncio.wait_for(
-            asyncio.open_connection(host, port, ssl=tls,
-                                    server_hostname=host if tls is not None else None),
+        """To the server, or to the door of the node that has it: (reader,
+        writer, its _Onward)."""
+        reader, writer, sock = await asyncio.wait_for(
+            self._onward(*endpoint, tls),
             self.connect_timeout if timeout is None else timeout)
         self._keepalive(writer)
-        return reader, writer
+        return reader, writer, sock
+
+    @staticmethod
+    async def _onward(host, port, tls):
+        loop, error = asyncio.get_running_loop(), None
+        for family, kind, proto, _, address in await loop.getaddrinfo(
+                host, port, type=socket.SOCK_STREAM):
+            sock = _Onward(family, kind, proto)
+            try:
+                sock.setblocking(False)
+                await loop.sock_connect(sock, address)
+                return (*await asyncio.open_connection(
+                    sock=sock, ssl=tls, server_hostname=host if tls is not None else None), sock)
+            except OSError as exc:              # an ssl.SSLError too
+                sock.close()
+                error = exc
+            except BaseException:               # its time is over
+                sock.close()
+                raise
+        raise error or OSError(f'{host} has no address')
 
     async def _refuse(self, reader, writer, reason, header=None, **where):
         """Answer the first frame (the HELO) with status 5 and the reason
@@ -546,9 +629,11 @@ class Door:
         finally:
             writer.close()
 
-    async def _pump(self, c_reader, c_writer, t_reader, t_writer, client):
+    async def _pump(self, c_reader, c_writer, t_reader, t_writer, onward, client):
         """Both directions until either ends; then both close, and the
-        bytes of each way are said once (door_line_closed)."""
+        bytes of each way are said once (door_line_closed).  A line of z/OS
+        that was lost is lost for the server too: what it would see without
+        this door, and what the alerts tell from an orderly end."""
         counts = {'to_server': 0, 'to_client': 0}
         ended = []
 
@@ -571,12 +656,36 @@ class Door:
         ways = [asyncio.ensure_future(one_way(c_reader, t_writer, 'to_server')),
                 asyncio.ensure_future(one_way(t_reader, c_writer, 'to_client'))]
         done, pending = await asyncio.wait(ways, return_when=asyncio.FIRST_COMPLETED)
-        for writer in (c_writer, t_writer):
-            writer.close()
+        c_writer.close()
+        if all(way.endswith((':eof', ':closed')) for way in ended):
+            t_writer.close()
+        else:
+            onward.lose()
+            t_writer.transport.abort()
         for task in pending:
             task.cancel()
         await asyncio.gather(*pending, return_exceptions=True)
         self.emit(event='door_line_closed', client=client, ended=ended, **counts)
+
+
+class _Onward(socket.socket):
+    """The socket of the door to the server."""
+    _lost = False
+
+    def lose(self):
+        """Its close, from now, is a reset."""
+        self._lost = True
+        try:
+            self.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER,
+                            struct.pack('hh' if os.name == 'nt' else 'ii', 1, 0))
+        except OSError:
+            pass                                # it is closed
+
+    def shutdown(self, how):
+        # asyncio does it on Windows before each close, and the server would
+        # see an orderly end.
+        if not self._lost:
+            super().shutdown(how)
 
 
 def _text(endpoint):
@@ -638,6 +747,7 @@ def main(argv=None):
         door = Door(args.listen, args.server, args.forward, args.peer_listen,
                     args.tls_cert, args.tls_key, args.tls_ca, args.keepalive, emit=emit)
         door.start()
+        certs.Certificates([door.certificates], says=True).start()
     except (ValueError, OSError, ssl.SSLError) as exc:
         parser.error(str(exc))
     try:

@@ -304,12 +304,13 @@ class CloudTier:
     @contextmanager
     def visit(self, library, kind):
         """This thread works in the library's folder.  False: another one is
-        at the same kind of work in it, or the folder does not answer."""
+        at the same kind of work in it, or the folder does not answer, or the
+        library was removed after this thread was given it."""
         me, mine = threading.current_thread(), None
         with self.cond:
-            if self._silence(library) is None and not any(
-                    visit.library is library and visit.kind == kind
-                    for visit in self._visits.values()):
+            if (self._libraries.get(library.name) is library and self._silence(library) is None
+                    and not any(visit.library is library and visit.kind == kind
+                                for visit in self._visits.values())):
                 mine = self._visits[me] = Visit(library, kind, self.monotonic())
         try:
             yield mine is not None
@@ -437,6 +438,12 @@ class CloudTier:
             self._orders = [order for order in self._orders if order[0] is not library]
         if library is not None:
             self.recalls.drop(library)
+
+    def inside(self, library):
+        """Whether one of these threads is still in the folder of a Library:
+        one that was removed is let go when none is."""
+        with self.cond:
+            return any(visit.library is library for visit in self._visits.values())
 
     def all(self):
         given = dict(self._given)
@@ -651,7 +658,8 @@ class CloudTier:
         elif state is not None and state['copy'] is not None and not cloudstate.is_current(
                 state, latest['image']):
             self._keep(library, f'the old copy of {volume}', self._retire, library, volume)
-        elif cloudstate.is_current(state, latest['image'], *self.where):
+        elif (cloudstate.is_current(state, latest['image'], *self.where)
+              and not (row.present and cloudstate.overtaken(state))):
             return BOTH
         # An order that a cut left pending beside the image has not begun
         # (per_drive_cutorder): the image is the tape, and it is copied,
@@ -777,8 +785,9 @@ class CloudTier:
                 transfer.bytes = count
         try:
             copy = Copy(self, library, volume, self.stopper(transfer), progress)
-            if cloudstate.is_current(cloudstate.read(library.directory, volume), copy.image,
-                                     *self.where):
+            state = cloudstate.read(library.directory, volume)
+            if (cloudstate.is_current(state, copy.image, *self.where)
+                    and not cloudstate.overtaken(state)):
                 # A file of it could not be read when the planner looked at it:
                 # when it can, the planner takes it out of the queue.
                 with self.cond:
@@ -1242,6 +1251,14 @@ class CloudTier:
         if library is None or not tierview.shown(self, library):
             return None
         seen = tierview.ask(self, library)().seen
+        return {} if seen is None else seen.places
+
+    def places_seen(self, name):
+        """places(), without waiting for its folder; {}: not known yet."""
+        library = self.of(name)
+        if library is None or not tierview.shown(self, library):
+            return None
+        seen = tierview.remembered(self, library)
         return {} if seen is None else seen.places
 
     def places_age(self, name):

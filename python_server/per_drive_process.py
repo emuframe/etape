@@ -15,8 +15,11 @@ RLIMIT_NOFILE of 1024 (a systemd unit too), which three libraries of 256
 units pass.  The start raises the soft limit to the hard one, and refuses a
 configuration whose sessions the limit (or, with select(), FD_SETSIZE)
 cannot hold, with the numbers (check_sessions).
+
+D259 (#567): the order to stop (stop_on_signals).
 """
 import os
+import signal
 
 UMASK = 0o077
 
@@ -29,6 +32,10 @@ class StartRefused(Exception):
     def __init__(self, text, passing=False):
         super().__init__(text)
         self.passing = passing
+
+
+class FolderHeld(StartRefused):
+    """Another server has the folder of a library."""
 
 
 def parse_umask(text):
@@ -52,6 +59,25 @@ def apply_umask(mask=UMASK):
     if os.name == 'nt':
         return None
     return os.umask(mask)
+
+
+def stop_on_signals(stop):
+    """The signals that end a service set `stop`, a threading.Event.  Python
+    runs a handler in the main thread, between two of its steps, and set()
+    takes the event's own lock: a main thread that is inside stop.wait(), or
+    inside the set() of a signal before, waits there for itself and never
+    ends (D259).  So the main thread asks is_set() and sleeps apart, never
+    wait(), and only the first signal sets."""
+    asked = []
+
+    def ask(*_):
+        if not asked:
+            asked.append(True)
+            stop.set()
+
+    for name in ('SIGINT', 'SIGTERM', 'SIGBREAK'):
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), ask)
 
 
 def raise_open_file_limit():

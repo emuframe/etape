@@ -845,19 +845,22 @@ class Lease:
         last = self.asks_seen.get(node)
         changed = None if last is None else (
             now if last['nonce'] != record['nonce'] else last['changed'])
-        self.asks_seen[node] = {'nonce': record['nonce'], 'state': record['state'],
-                                'door': record.get('door', ''), 'changed': changed}
+        # A new one each time: fresh_standbys() reads it without the lock.
+        self.asks_seen = {**self.asks_seen, node: {
+            'nonce': record['nonce'], 'state': record['state'], 'door': record.get('door', ''),
+            'changed': changed}}
 
     def fresh_standbys(self, within):
         """S5 (HA2_DESIGN 5): the nodes whose ask-<NODE> says STANDBY and
         whose nonce changed within `within` seconds on this clock, the
         freshest first.  A node that says MAINTENANCE or ABSTAIN (review of
-        S5, F1: it would not take the epoch) is none."""
+        S5, F1: it would not take the epoch) is none.  D257: without the
+        lock, which renew() has for as long as the record's write takes: the
+        page of the holder asks this."""
         now = self._clock()
-        with self._lock:
-            seen = [(now - ask['changed'], node) for node, ask in self.asks_seen.items()
-                    if ask['state'] == 'STANDBY' and ask['changed'] is not None
-                    and now - ask['changed'] <= within and node != self.node]
+        seen = [(now - ask['changed'], node) for node, ask in self.asks_seen.items()
+                if ask['state'] == 'STANDBY' and ask['changed'] is not None
+                and now - ask['changed'] <= within and node != self.node]
         return [node for _, node in sorted(seen)]
 
     def publish(self):

@@ -73,6 +73,23 @@ class Look:
         with self._cond:
             return self._age()
 
+    def last(self):
+        """Answer, of the last read that went well: nothing is asked."""
+        with self._cond:
+            return Answer(self._seen, self._age(), False)
+
+    def silent(self):
+        """For how many seconds it has not answered: those of the read in
+        course once they are WAIT, and 0.0 before.  It asks nothing."""
+        with self._cond:
+            lasts = 0.0 if self._began is None else time.monotonic() - self._began
+        return lasts if lasts >= WAIT else 0.0
+
+    def at_work(self):
+        """A read is in course."""
+        with self._cond:
+            return self._began is not None
+
     def _age(self):
         return None if self._at is None else max(0, int(self.clock() - self._at))
 

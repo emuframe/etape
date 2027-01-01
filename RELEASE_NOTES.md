@@ -1,145 +1,80 @@
-# ETAPE 0.1.6 (beta)
+# ETAPE 0.1.9 (beta)
 
 Espanol mas abajo.
 
 ## English
 
-Two versions together, for the public beta of Emuframe Tape Server (ETAPE), a
-virtual tape library for IBM z/OS 3.1 and 3.2: 0.1.5, which was not published,
-with the tapes on a NAS and in the cloud tested on Linux and in a container; and
-0.1.6, with what a review of the whole product found.  Not for production.
+Three versions together, for the public beta of Emuframe Tape Server (ETAPE), a virtual
+tape library for IBM z/OS 3.1 and 3.2: corrections of the z/OS part (0.1.7); alerts,
+metrics and a better start of the tape server (0.1.8); and a server that is restarted,
+copied and searched without stopping the tapes (0.1.9).  Not for production.
 
-**Published on 30 December 2026 · valid until 30 December 2027** (one year from its
+**Published on 1 January 2027 · valid until 1 January 2028** (one year from its
 publication; `LICENSE`, section 10).  A laboratory project, for
 research and learning: provided as is and without support.
 
 The release files are fixed.  The latest documentation is in the main
 branch of this repository and at https://etape.emuframe.com.
 
-**The reason to update.**  With 0.1.4, on a system short of real storage an I/O could
-end in ABEND 0C4, and a unit stopped after 16.7 million waits in one IPL.  With the
-libraries on a network folder, a cut of the network can retain a good tape as
-damaged, and two servers on two machines could write in the same folder.  On Windows, the
-service never started with the account that its script makes.  None of the defects of the
-z/OS part was seen in a job, except the one of a FORCE right after a CANCEL, in a test.
+**The reason to update.**  With 0.1.6 and earlier, an abend inside ETAPE's OCE exit
+makes z/OS take the exit out: from then on the output tapes of every job end well
+without ETAPE's confirmation, and ETAPE does not say so until the next ACTIVATE; only z/OS
+does, once, with a `CSV430I` that names `IFG019VM`.  It was never seen in normal work; it
+was forced in tests.
 
 **What is mended in the z/OS part**
 
-- **The I/O path runs in fixed storage.**  Part of the code that a STARTIO enters
-  with the interrupts off was in pageable common storage: on a system short of real
-  storage it could end in ABEND 0C4.  It takes about 12 KB of fixed ECSA, once for
-  each different `IFG019VM`, until the IPL.
-- **A unit no longer stops after 16.7 million waits** in one IPL.  Before, it then
-  refused every I/O until an IPL.
-- **A DEACTIVATE or a stop is refused when z/OS does not let a unit go offline**, for
-  example with an `IEF238D` that nobody answered (`ETAP749W`, new).  Before, ETAPE
-  went away and left the unit online with nothing behind it.
-  `F ETAPESRV,RECOVER,UNIT=dddd` also brings back a unit that stayed offline
-  (`ETAP752I`, new).
-- **A FORCE right after a CANCEL** no longer makes the next DEACTIVATE be refused
-  (`ETAP299W`).
-- **An output CLOSE at the moment when the started task dies** ends with an error
-  (`ETAP070E`, U0326) if its last blocks did not reach the server.  Before, it could end
-  well, or wait until a CANCEL.
-- **A security erase erases.**  DATA SECURITY ERASE, the order of RMM's `EDGINERS
-  ERASE`, takes out of the tape's image everything after the position; the volume label
-  stays.  Before, it ended well and the data stayed.  An erase that does not follow an
-  ERASE GAP is rejected, as on the real units.
-- **An I/O that lost its owner** is not forgotten when another address space uses the
-  unit, and if the first forced end fails it is tried again each minute (`ETAP750W`, new).
-- **A block written with more than 16 data-chained CCWs** is no longer rejected.
-- **ETAPECFG in a data set that is not `RECFM=FB LRECL=80`** is refused with its reason
-  (`ETAP751E`, new).  Before, the messages named parameters that were there.
-- The unit table no longer takes 36 KB of CSA below 16 MB.
-- A server port above 32767 is shown as it is.
-- `ETAP633I` says "FROM THE SERVER": a tape that waits is not always one of the cloud.
+- **A failure inside the OCE exit no longer removes it.**  Before, an abend in ETAPE's `IFG019VM` (for
+  example, no storage left in the job's address space) made z/OS take the exit out: that job ended well with its
+  data unconfirmed, and so did the output CLOSE of every job after it.  Now the exit stays; the job whose data was
+  at risk ends with U0326 and `ETAP753E` or `ETAP754E` (new), and the others do not notice.
+- **ETAPE says when one of its three OCE exits is missing or inactive** (`ETAP755E`, new, within 10 seconds and
+  every minute after), and when it is in place again (`ETAP756I`, new).  A refused ACTIVATE names the exit and what is
+  wrong with it (`ETAP757E`, new).  What to do is in the administration guide, 9.8, and for a refused ACTIVATE in
+  `INSTALL.en.md`, 6.1 (`ETAP104E`).
+- **An output CLOSE at the moment when the started task dies** no longer abends the exit (S602).
+- **After a job is cancelled in an output CLOSE,** the unit no longer refuses the CLOSE of the jobs that follow it
+  (U0326).
+- **An output CLOSE right after another one on the same unit** can no longer be left waiting until a CANCEL or a
+  DEACTIVATE because the end of the previous one erased its request.  No job has to be cancelled for it.
+- **`SCRDELTA` and `SCRFULL` end RC 0 only when the server has answered every notice.**  Before, they also did when
+  ETAPE stopped midway.  Now `ETAP758W` (new) and RC 8: run the job again.
+- **The audit trail no longer loses records when the units of the configuration change their order.**  With the same
+  units in another order in `UNITS=`, and no IPL between, part of the jobs left no record and gaps were announced that
+  were not there, until the next IPL or change of units.  No data, mount nor unit was affected.  The first ACTIVATE
+  mends it.
+- **What the audit trail had not sent yet is kept when the units change.**  Before, the last records before the
+  DEACTIVATE, or those of a time without the server, could be lost and nothing said so.
+- **ETAPE says when it has no storage for the audit trail** (`ETAP759W`, new) instead of leaving it out in silence.
 
-**What is new and mended in the tape server**
+- **The messages of ETAPESRV say which unit and which job** (` UNIT=dddd`, ` JOB=jjjjjjjj`, at the end), and
+  `F ETAPESRV,HELP` lists the orders.
 
-- **After a silent cut of the network, every unit comes back at once**, also with as
-  many sessions as the server admits.  Before, with all of them open, none came back
-  until the TCP keepalive ended the first of the old ones.
-- **A NAS that does not answer is no longer taken for an empty folder.**  The server
-  writes nothing until it knows that the folder is still its own, tapes in the cloud are
-  not given for lost, and a start without the NAS is tried again instead of asking for
-  the folder to be created.
-- **A tape that could not be read for a moment while the server started** is read again
-  by itself.  Before, it stayed retained until the next start, and RMM was told of a
-  write error that did not exist.
-- **RMM is told of a write error only when a write was cut**, not for a tape that was
-  only read.
-- **A tape that has to be read whole before its mount** no longer ends in S413 with
-  `SERVERIP2`: the mount waits, and the console says so (`ETAP633I`).
-- **A library whose name has `@`, `#` or `$`** can be managed from the web and the tools.
-- **When the folder of the first library does not answer**, `/health`, `/ready` and what
-  does not need the users go on; the rest answers 503 in seconds.  Before, the whole
-  API stopped for every library.
-- **The administration journal** no longer repeats a number when a tool writes beside the
-  running server, and the web shows every line.
-- **On Windows, the data folder is no longer left open to every user of the machine**:
-  the service script leaves it to the system, the administrators, who installs and the
-  account of the service, or says how to do it when it holds other files.  The server
-  warns when others can read its API token.
-- **On Windows, not every user of the machine can change the server's programs any more.**
-  Under the root of a disk the installation folder let them, and the service runs those
-  programs with its account: `install-etape-service.ps1 -Install` leaves them only the
-  right to read, or says how when the folder holds other files.
-- **On Windows, the service starts with the account that the script makes.**  With the
-  default account, `etape`, the task was registered and Windows never ran it, because the
-  account had no right to log on as a batch job; the script said that it was started.  Now
-  `-Install` gives it that right, and `-Install` and `-Start` say so when Windows does not
-  run the task.
-- **The service is installed on a Windows of any language with `LOCAL SERVICE`**, and
-  when Windows refuses the task the script says so and stops.  Before, it said that the
-  task was registered.
-- **The tape server on Linux and in a container, with the tapes on a NAS (SMB or
-  NFS 4.2) and copies in the cloud, is now tested**, and so are the copies in the
-  store of a cloud provider.
-- **A read that the network cuts** is made again for up to 30 seconds, and a read
-  that fails is never taken as a damaged tape.  Before, on Linux with an SMB folder,
-  a cut during a read could be taken as the end of the file, and a good tape could
-  be retained as damaged.
-- **The lock of a network folder** that is lost with the connection is noticed and
-  taken again, and two servers on two machines no longer write the same tapes: the
-  one that lost the folder stops.  A start that is refused says who holds it.
-- **The server writes nothing late in a folder that another one took**: after a silence
-  of the NAS it asks whose the folder is before it writes.  On NFS 4 the system also
-  drops what was waiting to be sent; in SMB that can still arrive
-  (`ETAPE_ADMIN_GUIDE.en.md`, 4.3.2).
-- **A cut of seconds on NFS 4** can take the lock of the file that is being written.
-  The server writes it again, and the job goes on.
-- **`"ha"` with the folder on NFS 4** is now tested; up to 0.1.3 no server started there.
-- **The users database** works in an SMB folder mounted on Linux.
-- **A stop with a folder that does not answer** lets go the libraries of the other
-  folders, so that another server can serve them.
-- **A scratch mount of a library on a local disk** no longer waits for a NAS that does
-  not answer.
-- **A tape that is only in the cloud** comes back to a large disk that is nearly
-  full: 20 GiB free are enough.
-- **A bucket copied to another store**, with other versions of its objects, can be
-  used: `rebuild` takes them after comparing each image.
-- **A new authority of the store (`ca_file`)** needs no restart.
-- **`rebuild` and `prune` run as root** leave their files to the owner of the folder.
-- **`tools/etape_cloud.py` and `tools/etape_standalone.py`** take `--cafile` and
-  `--insecure-loopback`, and no longer use the proxy of the environment.
-- **A start that fails by something that may pass** (the file server does not answer)
-  ends with exit status 1, and the service is tried again; 2 is left for what somebody
-  has to mend.
-- A mount that does not let the server narrow the permissions of its secrets is a
-  warning that says how to mount it.
-- **A tool that root runs on a NAS where root has no rights** says that it has to be
-  run as the account of the server.
-- **A change noted in the administration journal after a cut** is no longer lost with
-  the line that the cut left half done.
-- On Linux the service starts after its disks are mounted (`RequiresMountsFor=`), and
-  the guide gives the lines that make it wait for a NAS.  An installation that
-  already exists does not change by itself: add those lines to its unit.
-- The `docker run` commands of the guide have `--restart unless-stopped` and
-  `--stop-timeout 120`.  A container made before needs to be made again with them.
+**What is new in the tape server and the web**
+
+- **Restart or stop the server without failing a job**, from the web or with `tools/etape_drain.py`: it waits until no
+  volume is mounted and says which jobs it waits for.  An installed service needs a change (guide, 2.4).
+- **Take back a tape returned to scratch by mistake**, while its image is in quarantine: it shows what can come back and
+  the z/OS commands to give, in their order (guide, 6.3.1).
+- **Back up the server with the tapes in use**, with `tools/etape_backup.py`, and restore it in an empty folder.
+- **In the web:** which job has each unit, the card of each tape, a search box for tapes, the use by job and by user, more
+  filters in the audit, and downloads in CSV and JSON.
+- **The passwords of the management API have rules**, one that somebody else sets is changed at the first sign-in, and
+  a service key can be replaced with time to change it.  The rules are the key `security` of the configuration.
+- **TLS between z/OS and the tape server**, off by default, with AT-TLS.  Its z/OS side is not proved yet: see the limits.
+- **Alerts:** the server says what needs somebody, in the web, the API and the log, and can send it (a webhook or a
+  syslog).
+- **Metrics for Prometheus**, with an example of rules and of a dashboard.
+- **The network folder of a library can be missing when the server starts:** the others are served, and that one comes
+  in by itself (in Docker, with a `docker restart` once it is mounted).  Not the first library: the server waits for
+  its folder.  On Linux, change the lines that waited for the NAS (`ETAPE_ADMIN_GUIDE.en.md`, 4.3.2); in Docker, take
+  them out (`INSTALL.en.md`, 5.2).
+- **The API has a description for programs**, and there is an optional MCP server for an AI assistant.
 
 Every change is in `CHANGELOG.md`.
 
-**Known limits.**  The NAS was tested with a file server of another machine, by SMB
+**Known limits.**  TLS between z/OS and the tape server was tested with programs, not with
+the AT-TLS of a z/OS.  The NAS was tested with a file server of another machine, by SMB
 and NFS 4.2; NFS 3 and other makers' devices, not yet.  The cloud level was tested
 with one provider and tapes of 200 MB: with another, begin with
 `python tools/etape_cloud.py --config FILE probe` and with copies.  Adding to a
@@ -148,62 +83,50 @@ tape of many GB (`DISP=MOD`) in a slow folder can take longer than z/OS waits
 later, or one with the fix of September 2025: without it a state file of the server
 can be lost (same section).  The rest, in `ETAPE_BETA_LIMITS.en.md`.
 
-**Updating from 0.1.4** (`INSTALL.en.md`, 7): both sides together, without an IPL.
+**Updating from 0.1.6** (`INSTALL.en.md`, 7): both sides together, without an IPL.
 
-- **`IFG019VM` changes: reload its three exits** (`INSTALL.en.md`, 7.2).  `ETAPUX20`,
-  `ETAPSCRD`, `SCRDELTA` and `SCRFULL` do not change.
-- The first ACTIVATE takes about 3.1 MB of fixed ECSA for its new channel core and
-  20 KB for its other new blocks, once; the previous ones stay until the IPL.
-  Without it, the ACTIVATE is refused (`ETAP333E`).
+- **First look whether z/OS had already taken an exit out:** a `CSV430I` that names
+  `IFG019VM` in the SYSLOG, or `IFG019VM` missing or inactive in
+  `D PROG,EXIT,EXITNAME=` of `OCE_VOLUMEMOUNT`, `OCE_FILESTART` or `OCE_FILEEND`.  The
+  reload puts it back and the ACTIVATE then says nothing.  If it was out, run again the
+  jobs that closed an output tape from that `CSV430I` until the exit was in place again,
+  even if they ended RC 0.
+- **`IFG019VM` changes: reload its three exits** (`INSTALL.en.md`, 7.2).  `ETAPSCRD`
+  changes and comes in the same library; `ETAPUX20` does not, and `SCRDELTA` and
+  `SCRFULL` only in a comment.
+- The first ACTIVATE takes about 13 KB of fixed ECSA for the copy of the new exit, once, and 1 MB of ECSA for
+  the ring of the audit trail.
+  Without the 13 KB, the ACTIVATE is refused (`ETAP104E`, and `ETAP105I` with `S=11`).  Without the 1 MB, ETAPE serves
+  the tapes with no audit trail until there is some, and says so (`ETAP759W`).
 - If the previous started task ended badly (CANCEL, ABEND), first a cycle with its same
   version ("Keep the previous library").
-- On Linux, add to the unit of the service the lines that make it wait for its disks,
-  and make a container again with the new `docker run` (`INSTALL.en.md`, 5.1 and 5.2).
-- On Windows, `-Uninstall` and then `-Install` with the same account and options, noted
-  before, instead of `-Stop` and `-Start` (`INSTALL.en.md`, 7.1): `-Install` narrows the data folders that every
-  user of the machine could read, if they hold only ETAPE's files, and leaves those users
-  only the right to read the programs (5.3).
-- The configuration and the tapes do not change.
+- **The `-release` folders of the quarantine are deleted after `quarantine_days` too**, from the first purge of this
+  version on.  Its log says how many there are and from which day: look at them before.
+- The configuration and the tapes do not change.  With `security`, and with `disk_space.refuse_scratch_percent`, new
+  keys that are not needed, see the guide.
 
-**Going back to 0.1.4** (`INSTALL.en.md`, 7.3): both sides together, after a normal
-DEACTIVATE, and the three exits with the library of 0.1.4.  The configuration and the
-tapes serve both.
+**Updating from 0.1.4 or earlier**: also what the notes of 0.1.6 say, for the ECSA of the
+channel core, the service of the tape server and the libraries on a network folder.
 
-**Updating from 0.1.3** (`INSTALL.en.md`, 7): both sides together, without an
-IPL.
-
-- The same as from 0.1.4: the three exits of `IFG019VM`, the ECSA and the service.
-- If the folder of a library is already on the network (for example, with high
-  availability), try it before the update with
-  `python tools/etape_storage.py FOLDER` of this version: writing is slower now, and
-  on Linux the server does not start with mount options that can lose data
-  (`ETAPE_ADMIN_GUIDE.en.md`, 4.3.2).
-
-**Updating from 0.1.1 or 0.1.0**: also what the notes of 0.1.3 say: the three
-exits are reloaded (once), and `SCRDELTA` and `SCRFULL` are replaced.
-
-**Going back to 0.1.3** (`INSTALL.en.md`, 7.3): both sides together, after a
-normal DEACTIVATE, and the three exits with its library.  If the cloud level is used, first
-`python tools/etape_cloud.py --config FILE recall-all`, with the server
-running, until it says that every volume is on the disk or that none is only in
-the cloud: the earlier server takes a tape that is only in the cloud for a lost
-one.  Then take the keys `cloud` and `storage` out of the configuration: 0.1.3
-does not know them and does not start.  If a library is on a NAS, 0.1.3 also
-starts there, but without the protections of 4.3.2: a restart of the file
-server could lose data that a job took as good.  With the server stopped, first
-copy the whole folder of that library to a local disk and put that one in its
-`tape_directory`.
+**Going back to 0.1.6** (`INSTALL.en.md`, 7.3): both sides together, after a normal DEACTIVATE, and the three exits with
+the library of 0.1.6.  **Put that library back also in the `STEPLIB` of the last step of `SCRDELTA` and `SCRFULL`**:
+with an earlier started task, the `ETAPSCRD` of 0.1.9 ends RC 8 with `ETAP758W` whenever it sends a notice, although the
+server answered.  Take the new keys out of the configuration, if they were put in (`metrics`, `alerts`, `security`,
+`journal_reads`, `tls` and `tls_names` of a system, and `refuse_scratch_percent` of `disk_space`, also in a library),
+and the new options out of the command of the server (`--instance-name`, `--etp2-tls-cert`, `--etp2-tls-key` and
+`--etp2-tls-client-ca`): the server of 0.1.6 does not start with any of them.  The tapes serve both.  To an earlier
+version, the same and what the notes of 0.1.6 say.
 
 **Release files**
 
-- `etape-zos-0.1.6.xmit`: the z/OS part (a TSO TRANSMIT of the load
+- `etape-zos-0.1.9.xmit`: the z/OS part (a TSO TRANSMIT of the load
   library): `ETAPESRV` (the started task), `IFG019VM` (the OCE exit),
   `ETAPUX20` (the DFSMSrmm `EDG_EXIT200` exit) and `ETAPSCRD` (the
   program of the scratch jobs).
-- `etape-0.1.6.zip`: the tape server, the built web, the operator tools,
+- `etape-0.1.9.zip`: the tape server, the built web, the operator tools,
   the Dockerfile of the container image (the image is built from it),
   the sample JCL and configuration and the documentation.
-- `etape-web-0.1.6.sbom.cdx.json`: the web's SBOM.
+- `etape-web-0.1.9.sbom.cdx.json`: the web's SBOM.
 - `SHA256SUMS`, and a provenance attestation per file.
 
 **Requirements and limits**: z/OS 3.1 or 3.2; by default, only on IBM Z
@@ -217,13 +140,12 @@ is not supported in the beta (`INSTALL.en.md`, 2.3).  The rest in
 
 ## Espanol
 
-Dos versiones juntas, para la beta publica de Emuframe Tape Server (ETAPE), una
-libreria de cintas virtual para IBM z/OS 3.1 y 3.2: la 0.1.5, que no se publico,
-con las cintas en un NAS y en la nube probadas en Linux y en un contenedor; y la
-0.1.6, con lo que encontro una revision de todo el producto.  No es para
-produccion.
+Tres versiones juntas, para la beta publica de Emuframe Tape Server (ETAPE), una libreria de
+cintas virtual para IBM z/OS 3.1 y 3.2: correcciones de la parte de z/OS (0.1.7); alertas,
+metricas y un arranque mejor del servidor de cintas (0.1.8); y un servidor que se reinicia,
+se copia y se consulta sin parar las cintas (0.1.9).  No es para produccion.
 
-**Publicada el 30 de diciembre de 2026 · valida hasta el 30 de diciembre de 2027** (un ano desde su
+**Publicada el 1 de enero de 2027 · valida hasta el 1 de enero de 2028** (un ano desde su
 publicacion; `LICENSE`, apartado 10).  Proyecto de laboratorio, de
 investigacion y aprendizaje: se entrega tal cual y sin soporte.
 
@@ -231,133 +153,68 @@ Los ficheros de la release no cambian.  La documentacion mas reciente
 esta en la rama principal de este repositorio y en
 https://etape.emuframe.com.
 
-**La razon para actualizar.**  Con la 0.1.4, en un sistema con poca memoria real una E/S
-podia acabar en ABEND 0C4, y una unidad se paraba tras 16,7 millones de esperas en un
-mismo IPL.  Con las librerias en una carpeta de red, un corte de la red puede retener
-como danada una cinta buena, y dos servidores en dos maquinas podian escribir en la
-misma carpeta.  En Windows, el servicio no arrancaba nunca con la cuenta que crea su
-script.  Ninguno de los defectos de la parte de z/OS se ha visto en un trabajo, salvo el
-del FORCE justo despues de un CANCEL, en una prueba.
+**La razon para actualizar.**  Con la 0.1.6 y las anteriores, un abend dentro de la salida
+OCE de ETAPE hace que z/OS la quite: desde ese momento las cintas de salida de todos los
+trabajos acaban bien sin la confirmacion de ETAPE, y ETAPE no lo dice hasta el ACTIVATE
+siguiente; solo lo dice z/OS, una vez, con un `CSV430I` que nombra `IFG019VM`.  Nunca se vio
+en el trabajo normal; se provoco en pruebas.
 
 **Lo arreglado en la parte de z/OS**
 
-- **El camino de la E/S corre en memoria fija.**  Parte del codigo en el que entra un
-  STARTIO con las interrupciones cerradas estaba en memoria comun paginable: en un
-  sistema con poca memoria real podia acabar en ABEND 0C4.  Toma unos 12 KB de ECSA
-  fija, una vez por cada `IFG019VM` distinto, hasta el IPL.
-- **Una unidad ya no se para tras 16,7 millones de esperas** en un mismo IPL.  Antes
-  rechazaba desde ahi toda E/S hasta un IPL.
-- **Un DEACTIVATE o una parada se rechaza si z/OS no deja una unidad fuera de linea**,
-  por ejemplo con un `IEF238D` que nadie contesto (`ETAP749W`, nuevo).  Antes ETAPE se
-  iba y dejaba la unidad en linea sin nada detras.  `F ETAPESRV,RECOVER,UNIT=dddd`
-  tambien devuelve una unidad que se quedo fuera de linea (`ETAP752I`, nuevo).
-- **Un FORCE justo despues de un CANCEL** ya no hace que se rechace el DEACTIVATE
-  siguiente (`ETAP299W`).
-- **Un CLOSE de salida que coincide con la muerte de la tarea iniciada** acaba con error
-  (`ETAP070E`, U0326) si sus ultimos bloques no llegaron al servidor.  Antes podia acabar
-  bien, o esperar hasta un CANCEL.
-- **El borrado por seguridad borra.**  DATA SECURITY ERASE, la orden de `EDGINERS ERASE`
-  de RMM, quita de la imagen de la cinta todo lo que hay tras la posicion; la etiqueta
-  del volumen se queda.  Antes acababa bien y los datos seguian.  Un borrado que no
-  viene de un ERASE GAP se rechaza, como en las unidades reales.
-- **Una E/S que perdio a su dueno** no se olvida cuando otro espacio de direcciones usa la
-  unidad, y si el primer final forzado falla se intenta otra vez cada minuto (`ETAP750W`,
-  nuevo).
-- **Un bloque escrito con mas de 16 CCW encadenadas de datos** ya no se rechaza.
-- **Una ETAPECFG en un data set que no es `RECFM=FB LRECL=80`** se rechaza con su motivo
-  (`ETAP751E`, nuevo).  Antes los mensajes nombraban parametros que si estaban.
-- La tabla de unidades ya no toma 36 KB de CSA por debajo de los 16 MB.
-- Un puerto del servidor mayor que 32767 sale como es.
-- `ETAP633I` dice "FROM THE SERVER": una cinta que espera no siempre viene de la nube.
+- **Un fallo dentro de la salida OCE ya no la quita.**  Antes, un abend en el `IFG019VM` de ETAPE (por ejemplo, sin
+  memoria en el espacio del trabajo) hacia que z/OS quitara la salida: ese trabajo acababa bien con sus datos sin
+  confirmar, y tambien el CLOSE de salida de todos los que venian despues.  Ahora la salida sigue; el trabajo cuyos datos
+  corrian peligro acaba con U0326 y `ETAP753E` o `ETAP754E` (nuevos), y los demas no lo notan.
+- **ETAPE avisa cuando una de sus tres salidas OCE falta o esta inactiva** (`ETAP755E`, nuevo, en 10 segundos y cada
+  minuto despues) y cuando vuelve a su sitio (`ETAP756I`, nuevo).  Un ACTIVATE rechazado dice que salida es y que le
+  pasa (`ETAP757E`, nuevo).  Que hacer, en la guia de administracion, 9.8, y con un ACTIVATE rechazado, en
+  `INSTALL.md`, 6.1 (`ETAP104E`).
+- **Un CLOSE de salida justo cuando muere la STC** ya no acaba la salida en abend (S602).
+- **Tras cancelar un trabajo en un CLOSE de salida,** la unidad ya no rechaza el CLOSE de los trabajos que vienen
+  despues (U0326).
+- **Un CLOSE de salida justo despues de otro en la misma unidad** ya no puede quedarse esperando hasta un CANCEL o un
+  DEACTIVATE porque el final del anterior borro su peticion.  No hace falta que se cancele ningun trabajo.
+- **`SCRDELTA` y `SCRFULL` acaban RC 0 solo cuando el servidor ha contestado todos los avisos.**  Antes, tambien si
+  ETAPE se paraba a mitad.  Ahora, `ETAP758W` (nuevo) y RC 8: lanzar el trabajo otra vez.
+- **La auditoria ya no pierde registros cuando las unidades de la configuracion cambian de orden.**  Con las mismas
+  unidades en otro orden en `UNITS=`, y sin IPL en medio, parte de los trabajos no dejaban registro y se avisaba de huecos
+  que no eran, hasta el siguiente IPL o cambio de unidades.  Ningun dato, montaje ni unidad quedo afectado.  El
+  primer ACTIVATE lo arregla.
+- **Lo que la auditoria aun no habia mandado se conserva al cambiar las unidades.**  Antes, los ultimos registros antes
+  del DEACTIVATE, o los de un rato sin servidor, se podian perder sin que nada lo dijera.
+- **ETAPE avisa si no tiene memoria para la auditoria** (`ETAP759W`, nuevo), en vez de dejarla fuera sin decirlo.
 
-**Lo nuevo y lo arreglado en el servidor de cintas**
+- **Los mensajes de ETAPESRV dicen que unidad y que trabajo** (` UNIT=dddd`, ` JOB=jjjjjjjj`, al final), y
+  `F ETAPESRV,HELP` da la lista de ordenes.
 
-- **Tras un corte de red sin aviso, todas las unidades vuelven enseguida**, tambien con
-  tantas sesiones como admite el servidor.  Antes, con todas abiertas, no volvia ninguna
-  hasta que el keepalive de TCP acababa con la primera de las viejas.
-- **Un NAS que no contesta ya no se toma por una carpeta vacia.**  El servidor no escribe
-  hasta saber que la carpeta sigue siendo suya, las cintas que estan en la nube no se dan
-  por perdidas y un arranque sin el NAS se reintenta en lugar de pedir que se cree la
-  carpeta.
-- **Una cinta que no se pudo leer un momento mientras arrancaba el servidor** se lee otra
-  vez sola.  Antes quedaba retenida hasta el arranque siguiente, y RMM recibia un error
-  de escritura que no existia.
-- **RMM recibe un error de escritura solo cuando se corto una escritura**, no por una
-  cinta que solo se leia.
-- **Una cinta que hay que leer entera antes de montarla** ya no acaba en S413 con
-  `SERVERIP2`: el montaje espera y la consola lo dice (`ETAP633I`).
-- **Una libreria con `@`, `#` o `$` en el nombre** se puede administrar desde la web y las
-  herramientas.
-- **Cuando la carpeta de la primera libreria no contesta**, `/health`, `/ready` y lo que no
-  necesita a los usuarios siguen; lo demas contesta 503 en segundos.  Antes se paraba la
-  API entera para todas las librerias.
-- **El diario de administracion** ya no repite un numero cuando una herramienta escribe
-  junto al servidor en marcha, y la web ensena todas las lineas.
-- **En Windows, la carpeta de datos ya no queda abierta a todos los usuarios de la
-  maquina**: el script del servicio la deja para el sistema, los administradores, quien
-  instala y la cuenta del servicio, o dice como hacerlo si tiene otros ficheros.  El
-  servidor avisa si otros pueden leer su token de la API.
-- **En Windows, los programas del servidor ya no los puede cambiar cualquier usuario de la
-  maquina.**  En la raiz de un disco la carpeta de la instalacion lo permitia, y el servicio
-  los ejecuta con su cuenta: `install-etape-service.ps1 -Install` les deja solo el derecho a
-  leerlos, o dice como hacerlo si la carpeta tiene otros ficheros.
-- **En Windows, el servicio arranca con la cuenta que crea el script.**  Con la cuenta por
-  defecto, `etape`, la tarea se registraba y Windows no la ejecutaba nunca, porque la cuenta
-  no tenia el derecho de iniciar sesion como proceso por lotes; el script decia que habia
-  arrancado.  Ahora `-Install` le da ese derecho, y `-Install` y `-Start` lo dicen si Windows
-  no ejecuta la tarea.
-- **El servicio se instala con `LOCAL SERVICE` en un Windows de cualquier idioma**, y si
-  Windows rechaza la tarea el script lo dice y para.  Antes decia que estaba registrada.
-- **El servidor de cintas en Linux y en un contenedor, con las cintas en un NAS (SMB o
-  NFS 4.2) y copias en la nube, ya esta probado**, y tambien las copias en el almacen
-  de un proveedor de nube.
-- **Una lectura que corta la red** se repite hasta 30 segundos, y una que falla nunca
-  se toma por una cinta danada.  Antes, en Linux con una carpeta SMB, un corte
-  durante una lectura podia parecer el final del fichero, y una cinta buena podia
-  quedar retenida como danada.
-- **El candado de una carpeta de red** que se pierde con la conexion se nota y se toma
-  otra vez, y dos servidores en dos maquinas ya no escriben las mismas cintas: el que
-  perdio la carpeta para.  Un arranque rechazado dice quien la tiene.
-- **El servidor no escribe nada tarde en una carpeta que ya tomo otro**: tras un silencio
-  del NAS pregunta de quien es la carpeta antes de escribir.  En NFS 4 el sistema
-  descarta ademas lo que esperaba a mandarse; en SMB eso puede llegar todavia
-  (`ETAPE_ADMIN_GUIDE.md`, 4.3.2).
-- **Un corte de segundos en NFS 4** puede quitar el candado del fichero que se esta
-  escribiendo.  El servidor lo escribe otra vez y el trabajo sigue.
-- **`"ha"` con la carpeta en NFS 4** ya esta probado; hasta la 0.1.3 no arrancaba ningun
-  servidor.
-- **La base de usuarios** funciona en una carpeta SMB montada en Linux.
-- **Una parada con una carpeta que no contesta** suelta las librerias de las demas
-  carpetas, para que otro servidor las pueda servir.
-- **Un montaje scratch de una libreria en disco local** ya no espera a un NAS que no
-  contesta.
-- **Una cinta que solo esta en la nube** vuelve a un disco grande casi lleno: bastan
-  20 GiB libres.
-- **Un bucket copiado a otro almacen**, con otras versiones de sus objetos, se puede
-  usar: `rebuild` las acepta tras comparar cada imagen.
-- **Una autoridad nueva del almacen (`ca_file`)** no pide reiniciar.
-- **`rebuild` y `prune` ejecutados como root** dejan sus ficheros al dueno de la
-  carpeta.
-- **`tools/etape_cloud.py` y `tools/etape_standalone.py`** admiten `--cafile` e
-  `--insecure-loopback`, y ya no usan el proxy del entorno.
-- **Un arranque que falla por algo que puede pasar solo** (el servidor de ficheros no
-  contesta) acaba con codigo 1 y el servicio se reintenta; 2 queda para lo que alguien
-  tiene que arreglar.
-- Un montaje que no deja al servidor cerrar los permisos de sus secretos es un aviso
-  que dice como montarlo.
-- **Una herramienta ejecutada como root en un NAS donde root no tiene permisos** dice
-  que hay que ejecutarla con la cuenta del servidor.
-- **Un cambio anotado en el diario de administracion tras un corte** ya no se pierde
-  con la linea que el corte dejo a medias.
-- En Linux el servicio arranca despues de que se monten sus discos
-  (`RequiresMountsFor=`), y la guia da las lineas para que espere a un NAS.  Una
-  instalacion de antes no cambia sola: anadirlas a su unidad.
-- Los `docker run` de la guia llevan `--restart unless-stopped` y `--stop-timeout
-  120`.  Un contenedor de antes hay que hacerlo otra vez con ellos.
+**Lo nuevo en el servidor de cintas y la web**
+
+- **Reiniciar o parar el servidor sin que falle un trabajo**, desde la web o con `tools/etape_drain.py`: espera a que no
+  haya ningun volumen montado y dice a que trabajos espera.  Un servicio ya instalado pide un cambio (guia, 2.4).
+- **Recuperar una cinta devuelta a scratch por error**, mientras su imagen esta en la cuarentena: ensena lo que puede
+  volver y los mandatos de z/OS que hay que dar, en su orden (guia, 6.3.1).
+- **Copia de seguridad del servidor con las cintas en marcha**, con `tools/etape_backup.py`, y su restauracion en una
+  carpeta vacia.
+- **En la web:** que trabajo tiene cada unidad, la ficha de cada cinta, un buscador de cintas, el uso por trabajo y por
+  usuario, mas filtros en la auditoria, y descargas en CSV y JSON.
+- **Las contrasenas de la API de gestion tienen reglas**, la que pone otra persona se cambia en la primera entrada, y
+  una clave de servicio se cambia con tiempo para repartir la nueva.  Las reglas son la clave `security` de la
+  configuracion.
+- **TLS entre z/OS y el servidor de cintas**, apagado por omision, con AT-TLS.  Su parte de z/OS aun no esta probada:
+  ver los limites.
+- **Alertas:** el servidor dice que necesita a alguien, en la web, la API y el log, y lo puede mandar (un webhook o un
+  syslog).
+- **Metricas para Prometheus**, con un ejemplo de reglas y de panel.
+- **La carpeta de red de una libreria puede faltar cuando arranca el servidor:** las demas dan servicio, y esa entra
+  sola (en Docker, con un `docker restart` una vez montada).  La primera libreria no: el servidor espera su carpeta.
+  En Linux, cambiar las lineas que esperaban al NAS (`ETAPE_ADMIN_GUIDE.md`, 4.3.2); en Docker, quitarlas
+  (`INSTALL.md`, 5.2).
+- **La API tiene una descripcion para programas**, y hay un servidor MCP, opcional, para un asistente de IA.
 
 Todos los cambios estan en `CHANGELOG.md`.
 
-**Limites conocidos.**  El NAS se ha probado con un servidor de ficheros de otra
+**Limites conocidos.**  TLS entre z/OS y el servidor de cintas se ha probado con programas,
+no con el AT-TLS de un z/OS.  El NAS se ha probado con un servidor de ficheros de otra
 maquina, por SMB y NFS 4.2; NFS 3 y los equipos de otros fabricantes, aun no.  El
 nivel de nube se ha probado con un proveedor y cintas de 200 MB: con otro, empezar
 por `python tools/etape_cloud.py --config FICHERO probe` y por copias.  Ampliar una
@@ -366,64 +223,51 @@ espera (`ETAPE_ADMIN_GUIDE.md`, 4.3.2).  En Linux, una carpeta por SMB pide un n
 6.17 o posterior, o uno con el arreglo de septiembre de 2025: sin el se puede perder un
 fichero de estado del servidor (mismo apartado).  Los demas, en `ETAPE_BETA_LIMITS.md`.
 
-**Actualizar desde la 0.1.4** (`INSTALL.md`, 7): los dos lados a la vez, sin IPL.
+**Actualizar desde la 0.1.6** (`INSTALL.md`, 7): los dos lados a la vez, sin IPL.
 
-- **Cambia `IFG019VM`: recargar sus tres salidas** (`INSTALL.md`, 7.2).  `ETAPUX20`,
-  `ETAPSCRD`, `SCRDELTA` y `SCRFULL` no cambian.
-- El primer ACTIVATE toma unos 3,1 MB de ECSA fija para su nucleo de canal nuevo y 20 KB
-  para sus otros bloques nuevos, una vez; los anteriores quedan hasta el IPL.  Sin ella,
-  el ACTIVATE se rechaza (`ETAP333E`).
+- **Antes, mirar si z/OS ya habia quitado una salida:** un `CSV430I` que nombre `IFG019VM`
+  en el SYSLOG, o `IFG019VM` ausente o inactivo en `D PROG,EXIT,EXITNAME=` de
+  `OCE_VOLUMEMOUNT`, `OCE_FILESTART` u `OCE_FILEEND`.  La recarga lo pone otra vez y el
+  ACTIVATE ya no dice nada.  Si estaba quitada, repetir los trabajos que cerraron una cinta
+  de salida desde ese `CSV430I` hasta que la salida volvio a su sitio, aunque acabaran RC 0.
+- **Cambia `IFG019VM`: recargar sus tres salidas** (`INSTALL.md`, 7.2).  Cambia `ETAPSCRD`,
+  que va en la misma biblioteca; `ETAPUX20`, no, y `SCRDELTA` y `SCRFULL`, solo en un
+  comentario.
+- El primer ACTIVATE toma unos 13 KB de ECSA fija para la copia de la salida nueva, una vez, y 1 MB de ECSA para
+  el anillo de la auditoria.
+  Sin los 13 KB se rechaza (`ETAP104E`, y `ETAP105I` con `S=11`).  Sin el MB, ETAPE sirve las cintas sin auditoria
+  hasta que lo haya, y lo dice (`ETAP759W`).
 - Si la tarea iniciada anterior acabo mal (CANCEL, ABEND), primero un ciclo con su misma
   version ("Guardar la biblioteca anterior").
-- En Linux, anadir a la unidad del servicio las lineas que lo hacen esperar a sus discos,
-  y hacer otra vez el contenedor con el `docker run` nuevo (`INSTALL.md`, 5.1 y 5.2).
-- En Windows, `-Uninstall` y despues `-Install` con la misma cuenta y las mismas opciones,
-  anotadas antes, en lugar de `-Stop` y `-Start` (`INSTALL.md`, 7.1): `-Install` restringe las carpetas de datos que
-  podian leer todos los usuarios de la maquina, si solo tienen ficheros de ETAPE, y les
-  deja solo leer los programas (5.3).
-- No cambian la configuracion ni las cintas.
+- **Las carpetas `-release` de la cuarentena tambien se borran pasados `quarantine_days`**, desde la primera purga de
+  esta version.  Su log dice cuantas hay y desde que dia: mirarlas antes.
+- No cambian la configuracion ni las cintas.  Para `security` y `disk_space.refuse_scratch_percent`, claves nuevas que no
+  hacen falta, ver la guia.
 
-**Volver a la 0.1.4** (`INSTALL.md`, 7.3): los dos lados a la vez, tras un DEACTIVATE
-normal, y las tres salidas con la biblioteca de la 0.1.4.  La configuracion y las cintas
-sirven a las dos.
+**Actualizar desde la 0.1.4 o una anterior**: ademas, lo que dicen las notas de la 0.1.6,
+por la ECSA del nucleo de canal, el servicio del servidor de cintas y las librerias en una
+carpeta de red.
 
-**Actualizar desde la 0.1.3** (`INSTALL.md`, 7): los dos lados a la vez, sin
-IPL.
-
-- Lo mismo que desde la 0.1.4: las tres salidas de `IFG019VM`, la ECSA y el servicio.
-- Si la carpeta de una libreria ya esta en la red (por ejemplo, con alta
-  disponibilidad), probarla antes de actualizar con
-  `python tools/etape_storage.py CARPETA` de esta version: ahora se escribe mas
-  despacio, y en Linux el servidor no arranca con opciones de montaje que
-  pueden perder datos (`ETAPE_ADMIN_GUIDE.md`, 4.3.2).
-
-**Actualizar desde la 0.1.1 o la 0.1.0**: ademas, lo que dicen las notas de la
-0.1.3: se recargan las tres salidas y se cambian `SCRDELTA` y `SCRFULL`.
-
-**Volver a la 0.1.3** (`INSTALL.md`, 7.3): los dos lados a la vez, tras un
-DEACTIVATE normal, y las tres salidas con su biblioteca.  Si se usa el nivel de nube, antes
-`python tools/etape_cloud.py --config FICHERO recall-all`, con el servidor en
-marcha, hasta que diga que todas las cintas estan en el disco
-(`Every volume of ... is on the disk`) o que ninguna esta solo en la nube
-(`No volume is only in the cloud`): el servidor anterior da por perdida una
-cinta que solo esta en la nube.  Despues, quitar de la configuracion las claves
-`cloud` y `storage`: la 0.1.3 no las conoce y no arranca.  Si una libreria esta
-en un NAS, la 0.1.3 tambien arranca ahi, pero sin las protecciones de 4.3.2: un
-reinicio del servidor de ficheros podria perder datos que un trabajo dio por
-buenos.  Con el servidor parado, copiar antes la carpeta entera de esa libreria
-a un disco local y poner esa en su `tape_directory`.
+**Volver a la 0.1.6** (`INSTALL.md`, 7.3): los dos lados a la vez, tras un DEACTIVATE normal, y las tres salidas con la
+biblioteca de la 0.1.6.  **Poner esa biblioteca tambien en el `STEPLIB` del ultimo paso de `SCRDELTA` y `SCRFULL`**: con
+una tarea iniciada anterior, el `ETAPSCRD` de la 0.1.9 acaba RC 8 con `ETAP758W` siempre que manda algun aviso, aunque
+el servidor lo haya contestado.  Quitar de la configuracion las claves nuevas, si se pusieron (`metrics`, `alerts`,
+`security`, `journal_reads`, `tls` y `tls_names` de un sistema, y `refuse_scratch_percent` de `disk_space`, tambien en
+una libreria), y de la orden del servidor las opciones nuevas (`--instance-name`, `--etp2-tls-cert`, `--etp2-tls-key` y
+`--etp2-tls-client-ca`): el servidor de la 0.1.6 no arranca con ninguna.  Las cintas sirven a las dos.  A una version
+anterior, lo mismo y lo que dicen las notas de la 0.1.6.
 
 **Ficheros de la release**
 
-- `etape-zos-0.1.6.xmit`: la parte de z/OS (TSO TRANSMIT de la biblioteca
+- `etape-zos-0.1.9.xmit`: la parte de z/OS (TSO TRANSMIT de la biblioteca
   de carga): `ETAPESRV` (la tarea iniciada), `IFG019VM` (la salida OCE),
   `ETAPUX20` (la salida `EDG_EXIT200` de DFSMSrmm) y `ETAPSCRD` (el
   programa de los trabajos de scratch).
-- `etape-0.1.6.zip`: el servidor de cintas, la web ya construida, las
+- `etape-0.1.9.zip`: el servidor de cintas, la web ya construida, las
   herramientas del operador, el Dockerfile de la imagen de contenedor (la
   imagen se construye desde el), las muestras de JCL y configuracion y
   la documentacion.
-- `etape-web-0.1.6.sbom.cdx.json`: la SBOM de la web.
+- `etape-web-0.1.9.sbom.cdx.json`: la SBOM de la web.
 - `SHA256SUMS`, y una atestacion de procedencia por fichero.
 
 **Requisitos y limites**: z/OS 3.1 o 3.2; por defecto, solo en IBM Z
