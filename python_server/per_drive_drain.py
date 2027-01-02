@@ -234,12 +234,13 @@ class Drain:
         return found
 
     def _busy(self):
-        """(count, volumes): the MNTS past the admission (read first: a MNTS
-        that ends between the two reads is then in the catalog), then the
-        volumes mounted."""
+        """(count, volumes): the volumes mounted, or the MNTS past the
+        admission when there is none yet.  Those are read first: one that ends
+        between the two reads is then in the catalog.  One still inside may be
+        there already: it is one volume, not two."""
         inside = self.admission.busy()
         volumes = self.mounted()
-        return inside + len(volumes), volumes
+        return len(volumes) or inside, volumes
 
     # -- the record's view -----------------------------------------------
     def _publish(self, write=False):
@@ -280,7 +281,7 @@ class Drain:
             state = self.lease.state
             if self.releasing:
                 raise DrainRefused('THE EPOCH IS BEING RELEASED')
-            if state == 'DRAINING' or (self.thread is not None and self.thread.is_alive()):
+            if state == 'DRAINING':     # (the thread of one that is over may live a moment more)
                 raise DrainRefused('A DRAIN IS ALREADY RUNNING')
             if state != 'HELD':
                 raise DrainRefused(f'THE EPOCH IS NOT HELD ({state})')
@@ -297,23 +298,32 @@ class Drain:
                 # than RELEASED after the grace.
                 self.lease.reply = {'id': self.status['id'], 'ok': True, 'text': 'DRAINING'}
             if not self.lease.set_state('DRAINING'):
+                text = (f'DRAINING NOT WRITTEN FOR EPOCH {self.holder.epoch}: '
+                        f'{self.lease.last_error}')
                 self.status['state'] = 'FAILED'
                 self.status['answer'] = 'DRAINING NOT WRITTEN IN THE RECORD'
                 self._publish()
-                raise DrainRefused(f'DRAINING NOT WRITTEN FOR EPOCH {self.holder.epoch}: '
-                                   f'{self.lease.last_error}')
+                if origin == 'node':
+                    self.lease.reply = None     # command() writes the refusal
+                # No drain runs: HELD again, or the next beat would write
+                # DRAINING, and every later drain would be refused.
+                self.lease.set_state('HELD')
+                raise DrainRefused(text)
             self._wake.clear()
             self.thread = threading.Thread(target=self._run, args=(self.status['id'],),
                                            name='etape-drain', daemon=True)
             self.thread.start()
             status = dict(self.status)
-        logging.warning('ETAPE HA: EPOCH %d DRAINS (DEADLINE %g S, HOLD %g S%s)', self.holder.epoch,
-                        deadline_seconds, hold_seconds, ', STOP' if stop else '')
-        self.emit({'event': 'ha_drain', 'epoch': self.holder.epoch, 'id': status['id'],
-                   'deadline': deadline_seconds, 'hold': hold_seconds, 'stop': stop,
-                   'origin': origin, 'standbys': status['standbys']})
-        if origin == 'node':                    # the API journals its own requests
-            self._journal('ha.drain', status, 202, 'DRAINING')
+            # Told under the lock, which its first try waits for: with nothing
+            # mounted the release comes at once, and is told after this.
+            logging.warning('ETAPE HA: EPOCH %d DRAINS (DEADLINE %g S, HOLD %g S%s)',
+                            self.holder.epoch, deadline_seconds, hold_seconds,
+                            ', STOP' if stop else '')
+            self.emit({'event': 'ha_drain', 'epoch': self.holder.epoch, 'id': status['id'],
+                       'deadline': deadline_seconds, 'hold': hold_seconds, 'stop': stop,
+                       'origin': origin, 'standbys': status['standbys']})
+            if origin == 'node':                # the API journals its own requests
+                self._journal('ha.drain', status, 202, 'DRAINING')
         return status
 
     def _new(self, ident, origin, deadline, hold, stop, force):
@@ -448,11 +458,25 @@ class Drain:
         if how == 'DRAINED' and not self.status['stop'] and not fresh:
             return False
         self.releasing = True
+        try:
+            self._tell_release(how, fresh[0] if fresh else None)
+        except Exception:
+            # The admission has ended, and it does not open again: a server
+            # that went on would keep its epoch and drop every MNTS.
+            logging.exception('ETAPE HA: THE RELEASE WAS NOT TOLD WHOLE - THE SERVER STOPS')
+        timer = threading.Timer(self.grace, self.stop.set)
+        timer.name = 'etape-release'
+        timer.daemon = True
+        timer.start()
+        return True
+
+    def _tell_release(self, how, to):
+        """The admission ends; the release in the record, the log, the event
+        and the journal."""
         epoch = self.holder.epoch
         self.admission.end(f'EPOCH {epoch} RELEASED')
-        count, volumes = self._busy()
-        to = fresh[0] if fresh else None
         self.holder.release_to = to
+        count, volumes = self._busy()
         answer = f'RELEASING EPOCH {epoch} TO {to or "NO NODE"} ({how})'
         self.status.update(state='RELEASING', answer=answer, to=to, how=how, mounted=count,
                            volumes=[_name(v) for v in volumes[:VOLUMES_SHOWN]])
@@ -467,11 +491,6 @@ class Drain:
                    'mounted': count, 'tries': self.status['tries'], 'id': self.status['id']})
         if how == 'DRAINED':
             self._journal('ha.drain', self.status, 200, answer)
-        timer = threading.Timer(self.grace, self.stop.set)
-        timer.name = 'etape-release'
-        timer.daemon = True
-        timer.start()
-        return True
 
     # -- the node's commands (the pipe) ------------------------------------
     def command(self, command):

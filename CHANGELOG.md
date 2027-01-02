@@ -14,6 +14,86 @@ The steps to update from the previous published version are in
 `RELEASE_NOTES.md`.  When versions are skipped, read the last line of "z/OS
 part" in each entry in between: it says which exits have to be reloaded.
 
+### 0.1.10 (2 January 2027, published)
+
+ETAPE can activate by itself after an IPL, the z/OS part and the web are smaller to download, and eleven rare failures of
+the tape server are mended: tests that delay its parts on purpose found them, and none was seen in a job.
+
+**z/OS part**
+
+- **ETAPE can activate by itself when it starts: `AUTOACT=YES`.**  After an IPL nobody has to type
+  `F ETAPESRV,ACTIVATE`: ETAPESRV gives it, once for each start (`ETAP764I`).  If the tape server does not answer,
+  ETAPE stays active, the jobs wait for their mount, it tries every 30 seconds and connects by itself when the server
+  comes back (`ETAP765W`).  A DEACTIVATE holds until the next start.  It is put in the procedure, or given for a single
+  start (`S ETAPESRV,AUTOACT=YES`).  The default is `NO`, and then nothing changes (guide, 2.1, with when not to use it).
+- **The procedure has a second option.**  To use `AUTOACT`, take the two changed lines of `ETAPESRV_PROC.jcl` (`PROC`
+  and `EXEC`, now continued in the next one).  The procedure of the version before is still good, without it.  If you
+  go back to an earlier version with the new procedure, it says `ETAP007W` and starts inactive: give the ACTIVATE by
+  hand.
+- `ETAP007W` has another text: it names the two options.
+- **`STATUS` tells the truth after an ACTIVATE that did not connect.**  `ETAP057I` said `CONNECTED FD=002` with no
+  connection with the tape server; now it says `NOT CONNECTED`.
+- **The z/OS part is seven times smaller to download:** 0.6 MB instead of 4.1 MB, and `ETAPESRV` takes 3.5 MB less in
+  the load library.  It carried empty tables inside; now it clears them when it starts.  It works as before and uses the
+  same storage.
+- **No exit has to be reloaded:** `IFG019VM`, `ETAPUX20`, `ETAPSCRD`, `SCRDELTA` and `SCRFULL` are those of 0.1.7.
+
+**Tape server and web**
+
+- **The web loads with less data.**  The server sends its pages, scripts and styles compressed (gzip) to the browsers
+  that accept it: the first load of a version goes from 1.76 MB to 0.41 MB, fonts apart, which is noticed over a VPN or
+  a slow line.  Nothing has to be configured, and the answers of the API do not change.
+- **The web is lighter.**  It carries only the fonts it uses: 20 files instead of 60, about 0.6 MB less in the package
+  and in the server's memory.  It looks the same.
+- **The Overview no longer blames the server's version.**  While the server has not answered yet, or does not answer, it
+  says that the retained volumes, the connection with z/OS and the start time are not known yet.
+- **Getting started names `ETAP765W` too**, the message that appears instead of `ETAP013E` with `AUTOACT=YES`, and says
+  that ETAPE then connects by itself.
+- `tools/etape_journals.py --help` shows its whole description, and the comments of `deploy/systemd/etape-server.service`
+  say which key the planned restart needs on a server with users (`--token-file`).
+- **A rare wait of the disk no longer leaves a good tape to be recovered.**  On Windows, extending a tape (`DISP=MOD`)
+  while the server was still reading it for the first time could fail at the close if one read of the disk took several
+  seconds, and the volume was left in RECOVERY.  Now the first write waits for that read, 20 seconds at most; if the
+  disk does not come back, the job fails and the volume stays as it was.
+- **What a job writes while the server is still reading its tape for the first time no longer piles up in memory.**  From
+  some 64 MB on, each write waits up to 10 seconds for that reading.  Few jobs get there: the OPEN of a new file on a
+  labelled tape already waits for the reading, and a `DISP=MOD` copies the tape.
+- **High availability: a server without `ha` and a node that start at the same moment on the same store no longer both
+  take it.**  Each one looks again after taking its place, and one of them withdraws (exit code 75).  On a network folder,
+  a node also leaves its name there: a server without `ha` that lost the folder with its connection sees it and stops, and
+  the node waits 12 seconds for it before it writes.  A server that hands
+  over always stops, also if its output cannot be written; `drain` says `WAS NOT RELEASED` (exit code 1) when the epoch
+  was taken without a release; and a new drain can be asked as soon as the one before expires.
+- **Web:** a form that is open follows what another operator saves, instead of offering to undo it; an answer that comes
+  late does not move the buttons nor close the next session; the audit of one system asks only for that system; and the
+  lines of a long list are drawn together with what is under them: on a slow PC, the **Show older ones** button was seen for
+  an instant above its place.
+- **Messages that could say something else for an instant:** the card of a tape no longer says that a folder does not
+  answer when it was only waiting its turn; a tape that a job has just written is not called damaged when its copy in
+  the cloud is checked; two changes of the state of the cloud come in their order; a scratch notice that arrives as a
+  library opens is in the list of those to send again; and RMM is no longer told that a tape is retained when a job
+  was just mounting it.
+- When two libraries are created at once in the same new folder, the one that is refused does not remove the folder of
+  the other.
+
+**Documentation**
+
+- Administration guide, 2.1 and 2.2: how to have ETAPE activate by itself, when not to, and the options of its start;
+  and how long a job waits for its mount when the server does not answer: with no limit until ETAPE has connected once
+  since its ACTIVATE, some 30 seconds from then on.
+- Installation guide, "After each IPL": what the IPL sets by itself with `PROGET`, seen at an IPL of z/OS 3.1 and at one
+  of 3.2, the `CSV424I` messages that are normal there, and in what order to start the rest so that nobody types
+  anything.
+- The limits say how much common storage (ECSA) a new version and a change of unit ranges keep until the IPL.
+
+**Known limits**
+
+- TLS between z/OS and the server was tested with programs, not with the AT-TLS of a z/OS, and it is not yet for a pair
+  of nodes of high availability.
+- A new file on a tape of tens of GB, as its first use after a restart of the server: the OPEN waits until the server has
+  read the whole tape for the first time, and if that takes more than some 7 minutes, z/OS does not wait, the job fails
+  and the volume is left retained (`DIRTY`), to be taken back to its last good file.
+
 ### 0.1.9 (1 January 2027, published)
 
 The server can be restarted, copied and searched without stopping the tapes, and what an operator asks every day has
@@ -1020,6 +1100,85 @@ que se acabo.
 Los pasos para actualizar desde la version publicada anterior estan en
 `RELEASE_NOTES.md`.  Si se saltan versiones, leer la ultima linea de "Parte
 de z/OS" de cada entrada intermedia: dice que salidas hay que recargar.
+
+### 0.1.10 (2 de enero de 2027, publicada)
+
+ETAPE puede activarse solo tras un IPL, la parte de z/OS y la web pesan menos al descargarlas, y se arreglan once fallos
+raros del servidor de cintas: los encontraron pruebas que retrasan sus partes a proposito, y ninguno se vio en un trabajo.
+
+**Parte de z/OS**
+
+- **ETAPE puede activarse solo al arrancar: `AUTOACT=YES`.**  Tras un IPL nadie tiene que escribir
+  `F ETAPESRV,ACTIVATE`: lo da ETAPESRV, una vez por arranque (`ETAP764I`).  Si el servidor de cintas no contesta,
+  ETAPE queda activo, los trabajos esperan su montaje, lo intenta cada 30 segundos y conecta solo cuando el servidor
+  vuelve (`ETAP765W`).  Un DEACTIVATE vale hasta el arranque siguiente.  Se pone en el procedimiento, o se da en un solo
+  arranque (`S ETAPESRV,AUTOACT=YES`).  Por defecto es `NO`, y entonces nada cambia (guia, 2.1, con cuando no usarla).
+- **El procedimiento tiene una segunda opcion.**  Para usar `AUTOACT`, tomar las dos lineas cambiadas de
+  `ETAPESRV_PROC.jcl` (`PROC` y `EXEC`, que ahora sigue en la linea siguiente).  El procedimiento de la version anterior
+  sigue valiendo, sin ella.  Si se vuelve a una version anterior con el procedimiento nuevo, dice `ETAP007W` y arranca
+  inactivo: dar el ACTIVATE a mano.
+- `ETAP007W` tiene otro texto: nombra las dos opciones.
+- **`STATUS` dice la verdad tras un ACTIVATE que no conecto.**  `ETAP057I` decia `CONNECTED FD=002` sin conexion con el
+  servidor de cintas; ahora dice `NOT CONNECTED`.
+- **La parte de z/OS pesa siete veces menos al descargarla:** 0,6 MB en lugar de 4,1 MB, y `ETAPESRV` ocupa 3,5 MB menos en
+  la biblioteca de carga.  Llevaba dentro tablas vacias; ahora las limpia al arrancar.  Funciona igual y usa la misma
+  memoria.
+- **Ninguna salida que recargar:** `IFG019VM`, `ETAPUX20`, `ETAPSCRD`, `SCRDELTA` y `SCRFULL` son las de la 0.1.7.
+
+**Servidor de cintas y web**
+
+- **La web se carga con menos datos.**  El servidor envia sus paginas, scripts y estilos comprimidos (gzip) a los
+  navegadores que lo admiten: la primera carga de una version pasa de 1,76 MB a 0,41 MB, fuentes aparte, lo que se nota
+  por una VPN o una linea lenta.  No hay que configurar nada, y las respuestas de la API no cambian.
+- **La web pesa menos.**  Lleva solo las letras que usa: 20 ficheros en lugar de 60, unos 0,6 MB menos en el paquete y en
+  la memoria del servidor.  Se ve igual.
+- **El Resumen ya no culpa a la version del servidor.**  Mientras el servidor no ha contestado, o si no contesta, dice
+  que los volumenes retenidos, la conexion con z/OS y la hora de arranque aun no se saben.
+- **Puesta en marcha nombra tambien `ETAP765W`**, el mensaje que sale en lugar de `ETAP013E` con `AUTOACT=YES`, y dice
+  que entonces ETAPE conecta solo.
+- `tools/etape_journals.py --help` muestra su descripcion entera, y los comentarios de
+  `deploy/systemd/etape-server.service` dicen que clave necesita el reinicio planificado en un servidor con usuarios
+  (`--token-file`).
+- **Una espera rara del disco ya no deja una cinta buena por recuperar.**  En Windows, ampliar una cinta (`DISP=MOD`)
+  mientras el servidor aun la leia por primera vez podia fallar en el cierre si una lectura del disco tardaba varios
+  segundos, y el volumen quedaba en RECOVERY.  Ahora la primera escritura espera a esa lectura, 20 segundos como mucho;
+  si el disco no vuelve, falla el trabajo y el volumen queda como estaba.
+- **Lo que escribe un trabajo mientras el servidor aun lee su cinta por primera vez ya no se acumula en memoria.**  Desde
+  unos 64 MB, cada escritura espera hasta 10 segundos a esa lectura.  Pocos trabajos llegan ahi: el OPEN de un fichero
+  nuevo en una cinta con etiquetas ya espera a la lectura, y un `DISP=MOD` copia la cinta.
+- **Alta disponibilidad: un servidor sin `ha` y un nodo que arrancan en el mismo momento sobre el mismo almacen ya no se
+  quedan los dos con el.**  Cada uno vuelve a mirar despues de tomar su sitio, y uno de los dos se retira (codigo 75).  En
+  una carpeta de red, el nodo deja ademas su nombre: un servidor sin `ha` que perdio la carpeta con la conexion lo ve y
+  acaba, y el nodo lo espera 12 segundos antes de escribir.  Un
+  servidor que cede se para siempre, tambien si no puede escribir su salida; `drain` dice `WAS NOT RELEASED` (codigo 1)
+  cuando la epoca se tomo sin cederla; y se puede pedir otro vaciado en cuanto caduca el anterior.
+- **Web:** un formulario abierto sigue lo que guarda otro operador, en lugar de ofrecer deshacerlo; una respuesta que
+  llega tarde no mueve los botones ni cierra la sesion siguiente; la auditoria de un sistema pide solo ese sistema; y las
+  lineas de una lista larga se dibujan a la vez que lo que va debajo: en un PC lento, el boton **Ver mas antiguos** se
+  veia un instante por encima de su sitio.
+- **Mensajes que por un instante podian decir otra cosa:** la ficha de una cinta ya no dice que una carpeta no responde
+  cuando solo esperaba su turno; una cinta que un trabajo acaba de escribir no se da por danada al comprobar su copia en
+  la nube; dos cambios del estado de la nube salen en su orden; un aviso de scratch que llega mientras se abre una
+  libreria esta en la lista de los que hay que volver a mandar; y a RMM ya no se le dice que una cinta esta retenida
+  cuando un trabajo la estaba montando.
+- Al crear dos librerias a la vez en la misma carpeta nueva, la rechazada no borra la carpeta de la otra.
+
+**Documentacion**
+
+- Guia de administracion, 2.1 y 2.2: como hacer que ETAPE se active solo, cuando no hacerlo, y las opciones de su
+  arranque; y cuanto espera un trabajo su montaje si el servidor no contesta: sin limite hasta que ETAPE ha conectado una
+  vez desde su ACTIVATE, unos 30 segundos desde entonces.
+- Guia de instalacion, "Tras cada IPL": lo que el IPL pone solo con `PROGET`, visto en un IPL de z/OS 3.1 y en uno de
+  3.2, los mensajes `CSV424I` que alli son normales, y en que orden arrancar lo demas para que nadie escriba nada.
+- Los limites dicen cuanta memoria comun (ECSA) se queda hasta el IPL con una version nueva y con un cambio de rangos.
+
+**Limites conocidos**
+
+- TLS entre z/OS y el servidor se ha probado con programas, no con el AT-TLS de un z/OS, y todavia no vale para un par
+  de nodos de alta disponibilidad.
+- Un fichero nuevo en una cinta de decenas de GB, como su primer uso tras reiniciar el servidor: el OPEN espera a que el
+  servidor lea la cinta entera por primera vez, y si eso pasa de unos 7 minutos, z/OS no espera, el trabajo falla y el
+  volumen queda retenido (`DIRTY`), para volver a su ultimo fichero bueno.
 
 ### 0.1.9 (1 de enero de 2027, publicada)
 

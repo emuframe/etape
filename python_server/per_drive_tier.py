@@ -1060,7 +1060,13 @@ class CloudTier:
         return max(library.errors.values(), key=lambda error: error['at'], default=None)
 
     def judge(self, library):
-        """The state of now; a change is said, once."""
+        """The state of now; a change is said, once, and before the next one
+        is made: the last one said is the state.  Not with `cond` held: an
+        output that is slow would hold the whole tier."""
+        with library.judging:
+            return self._judge(library)
+
+    def _judge(self, library):
         cloud = library.cloud
         with self.cond:
             oldest, error = self.oldest(library), self.last_error(library)

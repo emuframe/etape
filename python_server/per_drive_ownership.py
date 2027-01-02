@@ -1,4 +1,7 @@
-"""Staged M1 ownership primitives. No implicit persistence or recovery claims."""
+"""Who has each volume: the lock of a library's folder, which one server at a
+time holds (FolderLock), and the sessions of the units with the volume that each
+one has mounted (OwnershipCatalog).  The catalog is only in memory: what a
+volume is when the server starts again is in its ledger (per_drive_durability)."""
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 import errno

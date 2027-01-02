@@ -38,8 +38,8 @@ class Crowded(OSError):
 
 
 class Busy(NotNow):
-    """The folder may answer well: most of the time of who asked went in the
-    orders that were before it (design 190)."""
+    """The folder may answer well: the time of who asked went before, in the
+    orders ahead of it or in another folder (design 190)."""
 
 
 def ended_within(seconds, works):
@@ -73,11 +73,14 @@ def bounded(owner, work):
 
 class Bounded:
     """wait: who asks waits these seconds (None: WAIT, the STC's).  lost: what
-    the log says there is none of while the folder does not answer."""
+    the log says there is none of while the folder does not answer.  lasts: the
+    seconds that a work may take in a folder that answers; for who gives run()
+    what is left of its own time, which may be less than that."""
 
     def __init__(self, name, clock=time.monotonic, wait=None,
-                 lost='no scratch volume and no notice of it'):
+                 lost='no scratch volume and no notice of it', lasts=0.0):
         self.name, self.clock, self.wait, self.lost = name, clock, wait, lost
+        self.lasts = lasts
         self._cond = threading.Condition()
         self._began = None              # when the work in course did
         self._said = False
@@ -122,15 +125,16 @@ class Bounded:
 
     def _wait_until(self, end, wait):
         """A change, or NotNow at `end` (with _cond held): Busy when what is in
-        course has not had even half of the time that there is for one."""
+        course has not had even half of the time that there is for one, or may
+        still be at its work."""
         now = self.clock()
         if now < end:
             self._cond.wait(end - now)
             return
         silent = now - self._began
-        if silent < wait / 2:
-            logging.info('ETAPE %s: one was given up, for those before it took its time', self.name)
-            raise Busy(f'{self.name}: others were before', silent)
+        if silent < max(wait / 2, self.lasts):
+            logging.info('ETAPE %s: one was given up: there was no time left for it', self.name)
+            raise Busy(f'{self.name}: no time was left', silent)
         if not self._said:
             self._said = True
             logging.error('ETAPE %s: its folder has not answered in %.0f s: %s until it does',

@@ -2,7 +2,7 @@
 
 Para quien instala, configura y opera ETAPE en z/OS.  La instalacion (requisitos de z/OS y del servidor)
 esta en `INSTALL.md`; los mensajes uno a uno, en `ETAPE_MESSAGES.md`.  Esta guia es la de
-ETAPE 0.1.9.
+ETAPE 0.1.10.
 
 English: `ETAPE_ADMIN_GUIDE.en.md`.
 
@@ -79,24 +79,25 @@ recupera **sin IPL** (seccion 9).
 2. **OAM y DFSMSrmm** activos (si hay librerias).
 3. Ninguna unidad de ETAPE asignada a un trabajo.
 4. `S ETAPESRV` y `F ETAPESRV,ACTIVATE` (otra vez solo tras `ETAP013E` o
-   tras un DEACTIVATE; si no, `ETAP081W`).
+   tras un DEACTIVATE; si no, `ETAP081W`).  Con `AUTOACT=YES` basta el `S`
+   (abajo).
 
 Mensajes esperados del ACTIVATE: un `ETAP505I` por rango de libreria (o
 `ETAP525I` si es stand-alone; con `DEVICES=`, `ETAP490I` con los pools),
 `ETAP510I nnn UNIT(S) VARIED ONLINE BY ETAPE`, `ETAP440I` (la direccion del
-servidor, en cada intento), `ETAP014I TCP CONNECTED OK` y, el ultimo,
-`ETAP010I ETAPE 0.1.9 ACTIVATED` (con la version del producto): solo sale
-cuando ETAPE sirve sus unidades (nucleo, unidades y servidor).  Tras un IPL,
-el primer ACTIVATE dice ademas una vez `ETAP567I` y `ETAP574I` (los pares
-name/token) y, con un bloque de paso nuevo, `ETAP569I`.  En un sistema que
-arranco con un build anterior a los pares `ZETECT`, `ZETCHN` y `ZETLDGR1` y
-se actualizo sin IPL, el primer ACTIVATE dice `ETAP567I` y `ETAP743I` (toma
-la ECT y el registro de areas con los nombres nuevos; los anteriores quedan
-hasta el IPL) y crea un nucleo de canal nuevo, unos 3,1 MB de ECSA fija, una
-vez.  `ETAP744W` (el registro de areas con dos nombres: una vuelta a un
-build anterior despues de un IPL con este; ETAPE usa el del nombre anterior,
-el mismo que ese build) y `ETAP745W` (la consulta del nombre fallo dos
-veces: ese arranque usa un registro solo suyo y no libera nada de una
+servidor, en cada ACTIVATE que intenta conectar), `ETAP014I TCP CONNECTED
+OK` y, el ultimo, `ETAP010I ETAPE 0.1.10 ACTIVATED` (con la version del
+producto): solo sale cuando ETAPE sirve sus unidades (nucleo, unidades y
+servidor).  Tras un IPL, el primer ACTIVATE dice ademas una vez `ETAP567I` y
+`ETAP574I` (los pares name/token) y, con un bloque de paso nuevo, `ETAP569I`.
+En un sistema que arranco con un build anterior a los pares `ZETECT`, `ZETCHN`
+y `ZETLDGR1` y se actualizo sin IPL, el primer ACTIVATE dice `ETAP567I` y
+`ETAP743I` (toma la ECT y el registro de areas con los nombres nuevos; los
+anteriores quedan hasta el IPL) y crea un nucleo de canal nuevo, unos 3,1 MB
+de ECSA fija, una vez.  `ETAP744W` (el registro de areas con dos nombres: una
+vuelta a un build anterior despues de un IPL con este; ETAPE usa el del nombre
+anterior, el mismo que ese build) y `ETAP745W` (la consulta del nombre fallo
+dos veces: ese arranque usa un registro solo suyo y no libera nada de una
 instancia anterior) no piden ninguna accion, salvo que a `ETAP745W` le sigan
 `ETAP297E` y `ETAP082E`: ese ACTIVATE se rechazo antes de cambiar nada;
 repetir `F ETAPESRV,ACTIVATE` y, si se rechaza otra vez, `C ETAPESRV`,
@@ -106,7 +107,10 @@ servidor sale `ETAP013E SERVER NOT CONNECTED - ACTIVATE TO RETRY` y ningun
 `ETAP010I`: ETAPE queda activo sin servidor (sus unidades ONLINE, los
 montajes esperando) y, con el servidor otra vez arriba, otro
 `F ETAPESRV,ACTIVATE` conecta (`ETAP575I`, `ETAP014I`, `ETAP010I`) y sirve
-lo que espera, tambien con trabajos en las unidades.  Solo si un cierre de
+lo que espera, tambien con trabajos en las unidades.  Los montajes esperan
+asi, sin plazo, mientras ETAPE no haya conectado desde su ACTIVATE.  Si habia
+conectado y el servidor se fue, un montaje espera unos 30 segundos y su
+trabajo falla (2.4).  Solo si un cierre de
 la conexion quedo dudoso sale
 `ETAP576E TCP TASK NOT RESTARTABLE - P AND S ETAPESRV`: ahi hacen falta `P`
 y `S`.  Un ACTIVATE rechazado acaba siempre en `ETAP082E` (o `ETAP083E`).
@@ -138,17 +142,71 @@ ETAPE pone ONLINE sus unidades en el ACTIVATE y las deja no preparadas
 (`O-NRD`) hasta el primer montaje: el operador **no** hace VARY ONLINE de
 ellas.
 
+**Que ETAPE se active solo al arrancar: `AUTOACT=YES`.**  Con ella nadie
+tiene que escribir `F ETAPESRV,ACTIVATE` tras un IPL.  Por defecto es `NO`, y
+entonces todo es como arriba.
+
+- **Como se pone.**  Para siempre, en el procedimiento: `//ETAPESRV PROC
+  DEBUG=NO,AUTOACT=YES`.  Para un solo arranque, `S ETAPESRV,AUTOACT=YES`.
+  Con `YES` en el procedimiento, `S ETAPESRV,AUTOACT=NO` arranca una vez sin
+  activarse.  El `S` lo sigue dando la instalacion: el operador, su
+  automatizacion o COMMNDxx.
+- **Que hace.**  Tras `ETAP005I` dice `ETAP764I AUTOACT=YES - ACTIVATING` y
+  ETAPESRV da su propio ACTIVATE.  Es el mismo de siempre, con las mismas
+  comprobaciones y los mismos mensajes, hasta `ETAP010I`.  Las ordenes que
+  lleguen mientras tanto se hacen al acabar, en su orden.
+- **Si el servidor no contesta.**  En lugar de `ETAP013E` sale, una vez,
+  `ETAP765W SERVER NOT CONNECTED - RETRIED EVERY 30 SECONDS`, y detras, como
+  en toda espera sin conexion, `ETAP262W`.  `STATUS` lo dice en `ETAP057I`:
+  `NOT CONNECTED`.  Las unidades
+  quedan ONLINE y los trabajos esperan su montaje.  ETAPE intenta conectar
+  cada 30 segundos, sin decirlo, y conecta solo cuando vuelve el servidor:
+  `ETAP014I` y `ETAP010I`.  Si el servidor contesta y rechaza la sesion,
+  `ETAP592E` lo dice como mucho una vez por minuto.  Un intento dura 10
+  segundos como mucho (el del ACTIVATE, hasta 60, como siempre), y una orden
+  dada entonces puede esperar ese tiempo.
+  `F ETAPESRV,ACTIVATE` conecta sin esperar al intento siguiente
+  (`ETAP575I`).  Los intentos acaban al conectar, con un DEACTIVATE o un `P`
+  que no se rechacen, o con `ETAP576E`.  Con `AUTOACT=YES`, lo mismo vale para
+  un ACTIVATE del operador.
+- **Que no hace.**  Da un solo ACTIVATE por cada `S`.  Si se rechaza
+  (`ETAP082E` o `ETAP083E`) no lo repite: corregir la causa y dar
+  `F ETAPESRV,ACTIVATE`.  Un DEACTIVATE vale hasta el `S` siguiente: el
+  reinicio planificado del servidor (2.3) sigue pidiendo su ACTIVATE.  Y no
+  espera a OAM, a DFSMSrmm ni a las salidas.  Con librerias, arrancar
+  ETAPESRV despues de OAM y DFSMSrmm.  Y siempre, despues de cargar las
+  salidas OCE: sin ellas el ACTIVATE se rechaza (`ETAP104E`).  A TCP/IP no
+  hace falta esperarlo: si aun no esta arriba, es como si el servidor no
+  contestara (`ETAP765W`), y ETAPE conecta solo (visto en un IPL de z/OS
+  3.1 y en uno de 3.2).
+- **Cuando poner `AUTOACT=NO`.**  En el primer arranque con un mantenimiento
+  o un nivel nuevo de z/OS: la comprobacion de 2.3 se hace a mano.  Y en una
+  copia (clon) de un sistema que pueda llegar al mismo servidor con el mismo
+  nombre (su `SYSNAME` o `SYSTEM=`, 3.2), o a un servidor sin `systems`, que
+  no mira el nombre (4.2.1): le quitaria las unidades al original, igual que
+  un ACTIVATE a mano en esa copia.  Si la copia tiene otra direccion,
+  `addresses` en el servidor lo impide (4.2.1).
+
+Con `AUTOACT=YES`, donde esta guia dice `S ETAPESRV` y
+`F ETAPESRV,ACTIVATE` basta el `S` (un ACTIVATE de mas responde `ETAP081W`,
+o `ETAP575I` sin servidor), y donde dice `ETAP013E` sale `ETAP765W`.
+
+Quien prefiera `AUTOACT=NO` lo consigue con dos reglas en su automatizacion
+de consola: con `ETAP005I`, dar `F ETAPESRV,ACTIVATE`; con `ETAP013E`,
+esperar un minuto y darlo otra vez.  Con `AUTOACT=YES`, quitar las dos.  De
+las dos maneras, `ETAP010I` es el mensaje que dice que ETAPE da servicio.
+
 ### 2.2 Parada
 
 1. `F ETAPESRV,DEACTIVATE`: espera `ETAP011I`.  Pone OFFLINE sus unidades
    libres (`ETAP512I`).
-2. `P ETAPESRV`: `ETAP099I ETAPE 0.1.9 ENDED`.
+2. `P ETAPESRV`: `ETAP099I ETAPE 0.1.10 ENDED`.
 
 Al arrancar la STC dice el nombre del producto y su version:
-`ETAP000I EMUFRAME TAPE SERVER` y `ETAP001I ETAPE 0.1.9 STARTED` (seccion
+`ETAP000I EMUFRAME TAPE SERVER` y `ETAP001I ETAPE 0.1.10 STARTED` (seccion
 11), y `ETAP005I READY FOR COMMANDS` cuando ya acepta ordenes: desde ahi,
-`F ETAPESRV,ACTIVATE`.  Sus ordenes VARY las da con IEEVARYD, sin consola
-propia.
+`F ETAPESRV,ACTIVATE` (con `AUTOACT=YES` lo da ETAPESRV, 2.1).  Sus ordenes
+VARY las da con IEEVARYD, sin consola propia.
 
 `S ETAPESRV,DEBUG=YES` arranca igual pero con los mensajes de detalle
 (`ETAP009I DEBUG=YES: DETAIL MESSAGES ON`): los pasos internos del
@@ -157,8 +215,16 @@ arranque y del ACTIVATE (ETAP003I, 004I, 006I, 245I, 330I, 348I, 352I,
 ETAP071I, 094I, 097I, 144I y 158I.  Sin ella, START y ACTIVATE dicen la
 configuracion de cada rango, las unidades por tipo, la compresion y el
 resultado, y un trabajo solo ve los avisos y errores de ETAPE.  Vale para
-esa ejecucion de la STC (el siguiente ACTIVATE sin ella la apaga); otro
-PARM da ETAP007W y se ignora.
+esa ejecucion de la STC (el siguiente ACTIVATE sin ella la apaga).
+
+Las opciones del `S` son dos, `DEBUG=YES|NO` y `AUTOACT=YES|NO` (2.1).  Las
+dos son `NO` por defecto y se pueden dar juntas, en cualquier orden:
+`S ETAPESRV,DEBUG=YES,AUTOACT=YES`.  El procedimiento las pasa en su PARM.
+Si el PARM lleva cualquier otra cosa, se ignora entero: `ETAP007W START PARM
+IGNORED: NOT DEBUG=YES|NO,AUTOACT=YES|NO`, y ETAPESRV arranca sin detalle y
+sin activarse.  El procedimiento de una version anterior, que solo pasa
+`DEBUG`, sigue valiendo, sin `AUTOACT`: un `S` que lleva `AUTOACT` con ese
+procedimiento acaba en un error de JCL (`IEFC657I`), y no arranca nada.
 
 Un `P ETAPESRV` con ETAPE activo hace antes el DEACTIVATE (`ETAP008I`).
 
@@ -225,23 +291,27 @@ tambien lo sustituye, sin pasar por el vector de IBM.
 - Tras un DEACTIVATE, un ACTIVATE en la misma STC reconecta y vuelve a
   servir las unidades, cuantas veces haga falta.  Si el
   servidor no contesta sale `ETAP013E`: con el servidor arriba, otro
-  `ACTIVATE` (sin DEACTIVATE) conecta y sirve los montajes que esperan; `P` y `S` solo con `ETAP576E` (un cierre de la conexion
-  quedo dudoso).  Mientras tanto un trabajo que espera su montaje se puede
-  cancelar (acaba en el acto y su unidad queda libre, sin IEF696I) o
-  terminar con `FAIL,UNIT=` (error de E/S en el acto); el montaje de un
-  trabajo que se fue no se hace al volver el servidor.
+  `ACTIVATE` (sin DEACTIVATE) conecta y sirve los montajes que esperan (con
+  `AUTOACT=YES` conecta solo, 2.1); `P` y `S` solo con `ETAP576E` (un cierre
+  de la conexion quedo dudoso).  Mientras tanto un trabajo que espera su
+  montaje se puede cancelar (acaba en el acto y su unidad queda libre, sin
+  IEF696I) o terminar con `FAIL,UNIT=` (error de E/S en el acto); el montaje
+  de un trabajo que se fue no se hace al volver el servidor.
 - Tras aplicar mantenimiento de z/OS (PTF de IOS, del nucleo o de
   DFSMSdfp) o subir de nivel: ETAPE entra en la E/S por una rutina de IOS
   que no es interfaz de programacion y recibe PTF.  En cada nivel de z/OS
   que ETAPE admite, el proyecto ha comprobado los campos de IBM que usa y
   ha pasado su regresion; lo que el mantenimiento de la instalacion cambia
-  dentro de un nivel, no lo ha visto.  Antes de volver a trabajos de
-  verdad: un ACTIVATE sin `ETAP565E`, `ETAP713E`, `ETAP714E` ni `ETAP444E`;
-  el trabajo de prueba `ETAPTEST.jcl` (`INSTALL.md`, 6), RC 0; y CANCEL,
-  `FAIL,UNIT=` y DEACTIVATE con un trabajo normal
+  dentro de un nivel, no lo ha visto.  Con `AUTOACT=YES`, en el
+  procedimiento o en el `S` que da el sistema en el IPL, ese primer arranque
+  es `S ETAPESRV,AUTOACT=NO`: cambiar esa orden antes del IPL que trae el
+  mantenimiento.  Antes de volver a trabajos de verdad: un ACTIVATE sin
+  `ETAP565E`, `ETAP713E`, `ETAP714E` ni `ETAP444E`; el trabajo de prueba `ETAPTEST.jcl` (`INSTALL.md`,
+  6), RC 0; y CANCEL, `FAIL,UNIT=` y DEACTIVATE con un trabajo normal
   (`ETAPE_ZOS_INTERFACES.md`, 3.8, dice como).
 - Reinicio planificado del servidor de cintas: sin trabajos de cinta,
-  `DEACTIVATE`, reiniciar el servidor y `ACTIVATE` en la misma STC (sin `P` ni `S`).
+  `DEACTIVATE`, reiniciar el servidor y `ACTIVATE` en la misma STC (sin `P`
+  ni `S`), tambien con `AUTOACT=YES`.
   Si cambian las unidades o las librerias, ademas `P`, ETAPECFG y `S`
   (4.2.1, al final).  La web lo explica en "Como aplicar", con la orden de
   reinicio de esta instalacion (`service`, 4.2).
@@ -698,10 +768,10 @@ Sin `systems` el servidor es de un solo z/OS, como siempre.  Con
   punto y guion, sin comodines; por defecto, el nombre del sistema).
   Piden las tres opciones `--etp2-tls-*` (4.1): 4.5.2.
 - Un HELO que no se acepta acaba el ACTIVATE de ese z/OS (`ETAP592E` con
-  el motivo, `ETAP013E`) y queda en el log del servidor con su direccion:
-  `SYSTEM IDENTITY REQUIRED` (un build sin identidad), `INVALID SYSTEM
-  IDENTITY`, `UNKNOWN SYSTEM nombre` (no esta en `systems`) y `ADDRESS NOT
-  OF SYSTEM nombre` (llega de una direccion que no es de su lista).  El
+  el motivo, y `ETAP013E` o `ETAP765W`) y queda en el log del servidor con
+  su direccion: `SYSTEM IDENTITY REQUIRED` (un build sin identidad), `INVALID
+  SYSTEM IDENTITY`, `UNKNOWN SYSTEM nombre` (no esta en `systems`) y `ADDRESS
+  NOT OF SYSTEM nombre` (llega de una direccion que no es de su lista).  El
   primero de cada direccion, sistema y motivo tiene su linea; los que se
   repiten en ese minuto se cuentan en otra (8).
 - `GET /api/v1/systems`: cada sistema, su lista, su `tls`, si esta conectado y su
@@ -962,7 +1032,8 @@ the connection and is taken again`).  Ademas, cada arranque deja su nombre en
   segundos antes de escribir nada.
 - Un servidor que ve que otro ha tomado su carpeta no escribe nada mas y acaba con
   codigo 2: `ANOTHER SERVER HAS TAKEN carpeta`.  Si su carpeta no le contesta, lo
-  ve cuando vuelve a contestar, y antes de escribir nada mas.
+  ve cuando vuelve a contestar, y antes de escribir nada mas.  Un nodo de alta
+  disponibilidad (4.4) deja tambien su nombre, y un servidor sin `"ha"` lo ve igual.
 - Lo que ya habia entregado al sistema antes de ese silencio: en NFS 4 el sistema lo
   descarta; en SMB puede llegar todavia a la carpeta, que ya es del otro.
 
@@ -1226,7 +1297,9 @@ que ya tenia: con una carpeta lenta y una cinta de varios GB tarda minutos.  z/O
 abandona una peticion que pasa 60 s sin ninguna respuesta, y por eso el servidor
 le dice que sigue mientras la copia avanza, hasta unos siete minutos (el registro
 dice `goes on`).  Para cintas mayores, mejor un fichero nuevo que ampliar el
-ultimo.
+ultimo, pero no como primer uso de esa cinta tras reiniciar el servidor si leerla
+entera pasa de esos siete minutos: el OPEN de un fichero nuevo espera a esa primera
+lectura, y el trabajo fallaria.
 
 La parada del servidor espera 60 s a las unidades y 45 s a
 lo que sus servicios guardan al cerrar; si la carpeta sigue sin contestar, suelta
@@ -2008,7 +2081,7 @@ JESMSGLG de la STC.
 
 | Orden | Que hace | Mensajes |
 |---|---|---|
-| `ACTIVATE` | Lee ETAPECFG, instala lo necesario, pone ONLINE sus unidades y conecta con el servidor; activo sin servidor, vuelve a conectar | `ETAP010I`; sin servidor `ETAP013E`; reintento `ETAP575I`; ya activo `ETAP081W`; rechazo `ETAP082E`/`ETAP083E`, y con `ETAP250E` antes un `DEACTIVATE` (9.7); P y S `ETAP576E` |
+| `ACTIVATE` | Lee ETAPECFG, instala lo necesario, pone ONLINE sus unidades y conecta con el servidor; activo sin servidor, vuelve a conectar | `ETAP010I`; sin servidor `ETAP013E` (con `AUTOACT=YES`, `ETAP765W`: lo intenta solo, 2.1); reintento `ETAP575I`; ya activo `ETAP081W`; rechazo `ETAP082E`/`ETAP083E`, y con `ETAP250E` antes un `DEACTIVATE` (9.7); P y S `ETAP576E` |
 | `DEACTIVATE` | Termina las E/S huerfanas, pone OFFLINE sus unidades libres y desinstala; rechazada con unidades asignadas o con una que z/OS no deja fuera de linea (2.2).  Sin ACTIVATE en la STC, quita el gancho de STARTIO que ETAPE dejo puesto (2.2) si ninguna unidad suya esta asignada.  Tras un ACTIVATE que dijo `ETAP250E`, acaba de deshacerlo (`ETAP251I`, 9.7) | `ETAP011I`; `ETAP515W`/`ETAP516W`; `ETAP513W`/`ETAP749W`; repetir si `ETAP537W`; no activo `ETAP084W`, o `ETAP096I` (gancho quitado) o `ETAP622W` (se queda) |
 | `STATUS` | El resumen: unidades y rangos, unidades por estado, conexion con el servidor y solo las unidades con un problema (las 32 primeras) | `ETAP020I` inactivo / `ETAP021I` activo (detras, `ETAP742W` si `EMULATOR=NO` y la maquina no es un 1090, 2.1; tambien con `DETAIL`), `ETAP556I`-`ETAP560I`, `ETAP057I`, `ETAP561I` al final |
 | `STATUS,UNIT=dddd` | Las lineas de esa unidad (recuperacion, montaje, cesion, progreso); con ETAPE inactivo, si esa unidad esta aislada (PH02, 9.4) | las de `STATUS,DETAIL` de esa unidad y `ETAP561I`; inactivo, `ETAP020I` y las de PH02 (`ETAP307W`, `ETAP308I`) o `ETAP762I UNIT dddd NOT ISOLATED (PH02)` (seccion 10); `ETAP543W`/`ETAP492W` si la unidad no vale |
@@ -2062,8 +2135,9 @@ E/S en vuelo: repetir), 6 la consulta de las unidades de cinta fallo
 (repetir), 7 una cuenta no es valida (nada se toco: avisar a soporte), 8
 una unidad de ETAPE no salio de linea (`ETAP513W` y `ETAP741W` dicen
 cual: repetir cuando z/OS la deje salir; si nunca la deja, `C ETAPESRV`,
-`S ETAPESRV` y `RECOVER,READERS` en la STC nueva, que no cambia ninguna
-unidad de linea).
+`S ETAPESRV` (con `AUTOACT=YES` en el procedimiento, `S
+ETAPESRV,AUTOACT=NO`) y `RECOVER,READERS` en la STC nueva, que no cambia
+ninguna unidad de linea).
 
 Comprobaciones utiles de z/OS:
 
@@ -3753,12 +3827,12 @@ libreria que la tiene:
 En `files` y `mounts`, `truncated`, `down_to` y `away` dicen hasta donde se miro la auditoria,
 como en el informe de uso.
 
-Lo que no se sabe ahora es `null`, y `unknown` dice por que: `folder` (la carpeta de la
-libreria no contesta), `library` (no tiene servicio), `journal` (el diario de auditoria no
-contesta, o uno de sus ficheros no se puede abrir), `busy` (otros preguntaban lo mismo: volver a
-preguntar), `permission` (quien pregunta no puede verlo) u `off` (el servidor no lo hace).  Una
-carpeta que no contesta hace esperar 5 segundos como mucho, la ficha entera 9 como mucho, y no
-para a nadie mas.
+Lo que no se sabe ahora es `null`, y `unknown` dice por que: `folder` (la carpeta de la libreria no
+contesta), `library` (no tiene servicio), `journal` (el diario de auditoria no contesta, o uno de
+sus ficheros no se puede abrir), `busy` (no quedo tiempo para mirarlo, porque otros preguntaban o
+lo gasto otra carpeta: volver a preguntar), `permission` (quien pregunta no puede verlo) u `off`
+(el servidor no lo hace).  Una carpeta que no contesta hace esperar 5 segundos como mucho, la ficha
+entera 9 como mucho, y no para a nadie mas.
 
 **Las cintas de una libreria** (`GET /api/v1/libraries/{library}/totals`): cuantas hay en cada
 estado y lo que ocupan, las `top` mayores (`biggest`), las que llevan mas tiempo sin usarse
@@ -4446,23 +4520,24 @@ El trabajo acaba con error (`ETAP226E`) y el volumen queda retenido (6.5); la un
 No hacer nada con la unidad: retira sola su conexion perdida cuando el
 trabajo la descarga (`ETAP339I`).  Si sale `ETAP347W`, 9.4.
 Al volver el servidor, los trabajos siguientes montan con normalidad.  Un
-trabajo que espera su montaje mientras tanto se trata como en 2.3
-(cancelarlo o `FAIL,UNIT=`).
+trabajo que pide un montaje mientras tanto lo espera unos 30 segundos (2.4).
+Si el servidor no ha vuelto, el montaje falla (S413): lanzar el trabajo otra
+vez.  Mientras espera se puede cancelar o terminar con `FAIL,UNIT=`.
 
 ### 9.4 La STC muere o no se puede parar
 
 - Parada ordenada con E/S retenidas: `F ETAPESRV,FAIL,UNIT=ALL`, despues
   `DEACTIVATE` y `P`.
 - Si ETAPESRV muere de todos modos (CANCEL, ABEND): `S ETAPESRV` y
-  `F ETAPESRV,ACTIVATE`, con las salidas OCE como estan (no se recargan
-  antes, ni con ETAPE activo: `INSTALL.md`, 7, "Guardar la biblioteca
-  anterior").  La nueva STC reclama la anterior y libera los
-  trabajos que esperaban.  Una unidad que no puede probar queda aislada
-  (`ETAP307W`/`ETAP308I`, o `ETAP454W DEAD INSTANCE ABANDONED`): vuelve con
-  `F ETAPESRV,RECOVER,UNIT=dddd` (o todas con `RECOVER,UNIT=ALL`) cuando
-  z/OS la tenga libre (`ETAP450I`; `ETAP451E`: aun asignada, esperar o
-  cancelar el trabajo, que dice `JOB=`; con `JOB=--------`, seccion 10).
-  Con ETAPE activo, el ACTIVATE y
+  `F ETAPESRV,ACTIVATE` (con `AUTOACT=YES`, solo el `S`: 2.1), con las
+  salidas OCE como estan (no se recargan antes, ni con ETAPE activo:
+  `INSTALL.md`, 7, "Guardar la biblioteca anterior").  La nueva STC reclama la
+  anterior y libera los trabajos que esperaban.  Una unidad que no puede
+  probar queda aislada (`ETAP307W`/`ETAP308I`, o `ETAP454W DEAD INSTANCE
+  ABANDONED`): vuelve con `F ETAPESRV,RECOVER,UNIT=dddd` (o todas con
+  `RECOVER,UNIT=ALL`) cuando z/OS la tenga libre (`ETAP450I`; `ETAP451E`: aun
+  asignada, esperar o cancelar el trabajo, que dice `JOB=`; con
+  `JOB=--------`, seccion 10).  Con ETAPE activo, el ACTIVATE y
   `STATUS` nombran cada unidad aislada que un trabajo aun tiene:
   `ETAP760W UNIT dddd PH02 ALLOCATED - CANCEL THE JOB IF IT WAITS, THEN
   RECOVER,UNIT=dddd JOB=jjjjjjjj`.  Ese trabajo puede seguir y acabar solo;
@@ -4494,7 +4569,8 @@ trabajo que espera su montaje mientras tanto se trata como en 2.3
   sigue puesto, y la E/S a una unidad que un trabajo tiene sigue acabando
   con su error.  (Con un error en `UNITS=` o `DEVICES=` dice solo
   `ETAP083E`, y tampoco toca nada.)  Corregir la causa y repetir
-  `F ETAPESRV,ACTIVATE`.  Si la causa esta en ETAPECFG, la STC tiene el
+  `F ETAPESRV,ACTIVATE`, tambien con `AUTOACT=YES`: ETAPE no repite solo uno
+  rechazado.  Si la causa esta en ETAPECFG, la STC tiene el
   miembro asignado: `P ETAPESRV` (repite `ETAP622W` y acaba), corregirlo,
   `S ETAPESRV` y `F ETAPESRV,ACTIVATE`.  Un `F ETAPESRV,DEACTIVATE` no sirve
   aqui: responde `ETAP622W` con R=2 y no quita nada.  Todo esto, desde la
@@ -4518,7 +4594,8 @@ trabajo que espera su montaje mientras tanto se trata como en 2.3
   haya hecho un DEACTIVATE normal; y si la STC murio, primero un ciclo con
   la version que murio y las salidas como estan (`S`, `ACTIVATE`,
   `DEACTIVATE`, `P`; o, sin ACTIVATE ni unidades asignadas, su
-  `F ETAPESRV,DEACTIVATE`, si responde `ETAP096I`) y despues la nueva.
+  `F ETAPESRV,DEACTIVATE`, si responde `ETAP096I`; con `AUTOACT=YES` en el
+  procedimiento, tras `S ETAPESRV,AUTOACT=NO`) y despues la nueva.
   Mientras tanto ningun trabajo espera: la E/S de una unidad de
   ETAPE asignada acaba con su error de E/S.  Sin la biblioteca anterior la
   unica salida seria un IPL.
@@ -4812,7 +4889,8 @@ operador, y en ETAPE el operador es ETAPE, que no los reconoce.
   ya no se retienen) e `IEA362E`; las WTOR verdaderas se pierden entre
   miles de lineas del panel SR.
 
-Para automatizar la consola, los que piden atencion del operador:
+Para automatizar la consola, los que piden atencion del operador (las dos
+reglas que activan ETAPE, y cuando quitarlas, en 2.1):
 
 - ACTIVATE rechazado: `ETAP082E`/`ETAP083E`, `ETAP333E` (falta ECSA fija para
   el nucleo de canal, unos 3,1 MB), `ETAP565E` (version de z/OS
@@ -4830,7 +4908,9 @@ Para automatizar la consola, los que piden atencion del operador:
   `F ETAPESRV,RECOVER,READERS`, 9.7, y avisar a soporte), `ETAP250E` (el
   ACTIVATE rechazado no se pudo deshacer entero: `DEACTIVATE` y despues
   `ACTIVATE`, 9.7).
-- Servidor: `ETAP013E` (sin conexion: otro ACTIVATE), `ETAP576E` (P y S),
+- Servidor: `ETAP013E` (sin conexion: otro ACTIVATE), `ETAP765W` (lo mismo
+  con `AUTOACT=YES`: mirar el servidor y la red; ETAPE conecta solo cuando
+  vuelve, 2.1), `ETAP576E` (P y S),
   `ETAP577W` (el cierre de la conexion no acabo), `ETAP310W`/`ETAP312E`
   (lectura esperando o sin recuperar), `ETAP226E` (fallo de la
   conexion en una escritura o en un posicionamiento: cada E/S siguiente
@@ -4907,11 +4987,17 @@ Para automatizar la consola, los que piden atencion del operador:
   de direcciones termino, un FORCE): ETAPE ya solto lo que el trabajo
   tenia; nada que hacer.  `ETAP585W`: esa espera no se pudo proteger; si
   el trabajo se cancelara justo entonces, avisar a soporte.
+- `ETAP764I AUTOACT=YES - ACTIVATING`: ETAPESRV da su propio ACTIVATE (2.1).
+  Nada que hacer: el resultado lo dicen los mensajes de siempre.
+- `ETAP007W START PARM IGNORED: NOT DEBUG=YES|NO,AUTOACT=YES|NO`: una opcion
+  del `S` o del procedimiento esta mal escrita y no vale ninguna (2.2).
+  ETAPESRV arranca inactivo: dar `F ETAPESRV,ACTIVATE` y corregirla para el
+  arranque siguiente.
 - `ETAP592E UNIT dddd HELO REFUSED ST=n texto`: el servidor rechazo la
   sesion de esa unidad (el texto es el suyo); en un ACTIVATE, antes de un
-  `ETAP013E`; despues, en las reconexiones, como mucho uno por minuto (un
-  `DEVICE IN USE`, estado 1, no se dice: se arregla solo).  Con
-  `SYSTEM IDENTITY REQUIRED`, `INVALID SYSTEM IDENTITY` o `UNKNOWN SYSTEM
+  `ETAP013E` o de un `ETAP765W`; despues, en las reconexiones, como mucho
+  uno por minuto (un `DEVICE IN USE`, estado 1, no se dice: se arregla solo).
+  Con `SYSTEM IDENTITY REQUIRED`, `INVALID SYSTEM IDENTITY` o `UNKNOWN SYSTEM
   nombre`, el servidor nombra sistemas y no acepta este: corregir
   `SYSTEM=` (o la configuracion del servidor) y otro ACTIVATE.  Con
   `CAPABILITY WORD REQUIRED`, la STC es de un nivel anterior al del
@@ -4976,14 +5062,14 @@ Para automatizar la consola, los que piden atencion del operador:
 
 ## 11. Version del producto
 
-ETAPE se numera 0.MENOR.PARCHE (hoy **0.1.9**, arreglos y mejoras
+ETAPE se numera 0.MENOR.PARCHE (hoy **0.1.10**, arreglos y mejoras
 pequenas de la beta publica).  Un cambio del producto es una version nueva:
 el MENOR sube cuando cambia el comportamiento, y el PARCHE con arreglos o
 mejoras pequenas que no cambian la configuracion, las cintas ni el
 protocolo; 1.0.0 llegara cuando el producto cumpla sus
 criterios de estabilidad.  Una sola
 fuente, el fichero `VERSION`: la STC la dice al
-arrancar (`ETAP001I ETAPE 0.1.9 STARTED`), en el ACTIVATE y el DEACTIVATE
+arrancar (`ETAP001I ETAPE 0.1.10 STARTED`), en el ACTIVATE y el DEACTIVATE
 (`ETAP010I`, `ETAP011I`) y al acabar (`ETAP099I`); el servidor al arrancar
 (`"product"` en su linea de escucha) y la API en `GET /api/v1/status`
 (`product`), que la web muestra en el Resumen.  No es la version del

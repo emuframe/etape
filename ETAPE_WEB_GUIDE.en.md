@@ -95,7 +95,9 @@ seconds) and says what is missing and where it is done:
    `SERVERIP` and `SERVERPORT` of ETAPECFG, this server's address and
    port; the firewall, letting that port in from z/OS; `SYSTEM=`, one of
    the server's systems; and what `ETAP013E` (no TCP connection: the
-   checks above and another ACTIVATE) and `ETAP592E` (the server refused
+   checks above and another ACTIVATE; with `AUTOACT=YES` it is
+   `ETAP765W`, and nothing else is needed: ETAPE tries every 30 seconds
+   and connects by itself) and `ETAP592E` (the server refused
    the session: `SYSTEM=`, or `addresses` in `etape.json`) mean.
 7. **Units in service**: the units with their session, opened by the
    `ACTIVATE` of ETAPESRV.
@@ -368,7 +370,8 @@ the cloud and its images in quarantine.
 - When its image is not in the folder of the library, it warns: without it the tape
   cannot be mounted.
 - Of what is not known it says why: the library is not in service, its folder does
-  not answer, or the server is busy with others and it is asked for again by itself.
+  not answer, or there was no time left to look at it, and it is asked for again by
+  itself.
 - It refreshes by itself only while the tape is in use, or when the server did not
   answer; otherwise, with **Refresh**.
 

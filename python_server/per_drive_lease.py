@@ -971,7 +971,6 @@ class Standby:
         self._path = ask_path(self.directory, node)
         self._handle = None
         self._pending = {}               # nonce -> clock() at the start of its write
-        self.nonce = None
         self.latencies = []              # seconds, one per nonce seen echoed
         self.last_error = None
 
@@ -997,7 +996,6 @@ class Standby:
         self._pending[nonce] = t0
         while len(self._pending) > self.KEEP_NONCES:
             self._pending.pop(next(iter(self._pending)))
-        self.nonce = nonce
         return nonce
 
     def check_echo(self, seen=None):

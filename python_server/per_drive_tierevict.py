@@ -207,7 +207,7 @@ class Evictions:
                 raise NotEvicted(f'{volume} IS BEING COPIED OR BROUGHT BACK', busy=True)
             found = self.look(library, volume, age)
             self._stored(library, volume, found.copy, stop)
-            identity = self._local(library, volume, found.latest['image'], stop)
+            identity = self._local(library, volume, found.latest, stop)
             self._unchanged(library, volume, found, identity, age)
             self._journal(library, volume, found, who, stop)
             try:
@@ -270,9 +270,11 @@ class Evictions:
             return state
         cloudstate.update(library.directory, volume, read)
 
-    def _local(self, library, volume, image, stop):
+    def _local(self, library, volume, latest, stop):
         """The identity of the image on the disk, which is the ledger's.  A
-        mount that comes while it is read gets it back at once."""
+        mount that comes while it is read gets it back at once.  latest: the
+        last record of the ledger when this eviction began."""
+        image = latest['image']
         path = library.directory / image['name']
         try:
             before = _file_identity(path)
@@ -289,13 +291,20 @@ class Evictions:
                 raise NotEvicted(f'{volume} CHANGED MEANWHILE', busy=True) from None
             raise NotEvicted(f'{volume} IS NOT ON THE DISK') from None
         if actual != image:
+            # The store may take minutes to answer.  A job that wrote the tape meanwhile put
+            # another record in its ledger before it changed the image: that is no damage.
+            if last_record(library.directory, volume) != latest:
+                raise NotEvicted(f'{volume} CHANGED MEANWHILE', busy=True)
             raise NotEvicted(f'THE IMAGE OF {volume} ON THE DISK IS NOT THE ONE ITS LEDGER NAMES')
         if before != after:
             raise NotEvicted(f'{volume} CHANGED MEANWHILE', busy=True)
         return after
 
     def _unchanged(self, library, volume, found, identity, age):
-        """It may still leave, and it is what was compared."""
+        """It may still leave, and it is what was compared.  A tape that a job wrote
+        since has no current copy, and look() would say that: nothing is wrong with it."""
+        if last_record(library.directory, volume) != found.latest:
+            raise NotEvicted(f'{volume} CHANGED MEANWHILE', busy=True)
         again = self.look(library, volume, age)
         if (again.latest['image'] != found.latest['image']
                 or again.copy['key'] != found.copy['key']

@@ -1,6 +1,6 @@
 Emuframe Tape Server (ETAPE): third-party software in its administration web.
 
-Web 0.1.9, built 2027-01-01T09:27:02Z.
+Web 0.1.10, built 2027-01-02T10:16:05Z.
 
 ==============================================================================
 @babel/runtime@7.29.10

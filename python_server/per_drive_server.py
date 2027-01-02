@@ -38,10 +38,10 @@ from per_drive_process import (FolderHeld, StartRefused, apply_umask, cap_for_se
                                check_sessions, parse_umask, raise_open_file_limit, stop_on_signals)
 from per_drive_ha import (EXIT_NOT_HOLDER, TEST_HOLD_START, Holder, HaRefused, LeaseHeld,
                           NotTheHolder, OwnedFileGuard, check_unleased, emit_json, exit_now,
-                          parse_takeover, still_running)
+                          parse_takeover, still_running, still_unleased)
 from per_drive_lease import LeaseError, MAX_EPOCH, check_node
 from per_drive_library import LibraryRouter
-from per_drive_owner import Claim, Taken, end_process, left, who_holds
+from per_drive_owner import Claim, NodeClaim, Taken, end_process, left, who_holds
 from per_drive_loopback import DriveSocketServer, _loopback as on_loopback, session_bound
 from per_drive_meter import Meters
 from per_drive_planned import DROPPED, PlannedEnd, supervised
@@ -116,6 +116,8 @@ def end_openers(openers, kind, exc, trace):
     if exc is not None and openers.stuck():
         if isinstance(exc, StartRefused):
             exit_now(not_started(exc), [])
+        if isinstance(exc, LeaseHeld):
+            exit_now(lease_held(exc), [])
         exit_now(1, [('log', f'ETAPE ERROR: SERVER NOT STARTED: {kind.__name__}: {exc}')])
 
 
@@ -372,7 +374,7 @@ def main():
             if args.ha_acquire != args.ha_takeover['epoch'] + 1:
                 parser.error('--ha-takeover names the epoch before --ha-acquire')
     libraries = list(server_config.libraries)
-    holder, stop, waited = None, None, False
+    holder, stop, waited, epochs = None, None, False, None
     if not libraries[0].found:
         # Design 176.1: the first library is on network storage, and nobody
         # has looked at its folder.  The others wait with it.
@@ -418,14 +420,14 @@ def main():
         # nobody has looked at (design 176.2): their openers ask, and _serve
         # waits for all of them before it opens any library.
         try:
-            check_unleased([config for config in libraries if config.found])
+            epochs = check_unleased([config for config in libraries if config.found])
         except LeaseHeld as exc:
             return lease_held(exc)
-        except OSError as exc:              # whether a node holds it is not known
-            return start_error(f'WHETHER A NODE HOLDS THE LEASE OF THIS STORE IS NOT KNOWN: '
-                               f'{exc.strerror or exc}', EXIT_PASSING)
+        except OSError as exc:
+            return not_started(lease_unknown(exc))
     try:
-        result = _serve(args, configuration_path, server_config, holder, libraries, stop, waited)
+        result = _serve(args, configuration_path, server_config, holder, libraries, stop, waited,
+                        epochs)
     except LeaseHeld as exc:
         return lease_held(exc)
     except StartRefused as exc:
@@ -513,6 +515,13 @@ def lease_held(held):
                       'node': held.node, 'reason': str(held)}), flush=True)
     logging.error('%s', held)
     return EXIT_NOT_HOLDER
+
+
+def lease_unknown(exc):
+    """The StartRefused of a folder that does not say whether a node holds its
+    lease."""
+    return StartRefused('WHETHER A NODE HOLDS THE LEASE OF THIS STORE IS NOT KNOWN: '
+                        f'{exc.strerror or exc}', passing=True)
 
 
 def not_started(refused):
@@ -636,13 +645,17 @@ def stored_on(network, storage):
             'source': storage.source}
 
 
-def claim_folder(config, store, taken=end_process):
+def claim_folder(config, store, taken=end_process, holder=None):
     """D212: the folder of a library on network storage is this start's: its
     owner record, and the watch of its lock.  taken: what the watch does when
-    the folder is another server's."""
+    the folder is another server's.  holder: of a node, whose lease does the
+    rest (D290)."""
     refuse_layout(config)
+    claim = (Claim(config.name, config.tape_directory, store.folder_lock, taken)
+             if holder is None else
+             NodeClaim(config.name, config.tape_directory, holder.node, holder.epoch))
     try:
-        return Claim(config.name, config.tape_directory, store.folder_lock, taken).take()
+        return claim.take()
     except OSError as exc:
         raise StartRefused(f'LIBRARY {config.name}: CANNOT WRITE THE OWNER RECORD IN '
                            f'{config.tape_directory}: {exc.strerror or exc}',
@@ -746,7 +759,9 @@ def watch_parent(stop, stream=None, on_command=None):
     return thread
 
 
-def _serve(args, configuration_path, server_config, holder, libraries, stop=None, waited=False):
+def _serve(args, configuration_path, server_config, holder, libraries, stop=None, waited=False,
+           epochs=None):
+    """epochs: what check_unleased() gave, in a server without "ha"."""
     if stop is None:
         stop = threading.Event()
         stop_on_signals(stop)
@@ -784,9 +799,19 @@ def _serve(args, configuration_path, server_config, holder, libraries, stop=None
             network, storage = settle_storage(config, ha=holder is not None)
             store = stack.enter_context(open_store(config, holder, network))
             store.storage = stored_on(network, storage)
-            if network and holder is None:
-                claims[config.name] = stack.enter_context(claim_folder(config, store))
+            if network:
+                claims[config.name] = stack.enter_context(
+                    claim_folder(config, store, holder=holder))
             stores[config.name], storages[config.name] = store, storage
+        if holder is None:
+            # A node that began since its lease was looked at may have found
+            # these folders free.  One that begins from now on finds their
+            # locks, and goes: of the two, one always sees the other.
+            try:
+                still_unleased([config for config in libraries if config.found], epochs)
+            except OSError as exc:
+                raise lease_unknown(exc) from exc
+            openers.still_unleased()
         for claim in claims.values():
             try:
                 claim.settle()
@@ -1027,11 +1052,11 @@ def _serve(args, configuration_path, server_config, holder, libraries, stop=None
                 hold = per_drive_lab.get(TEST_HOLD_START)
                 if hold:
                     holder.test_hold_start(hold)    # lab tests only (S6): STARTING held
-                holder.held()                   # HA2_DESIGN 1.4: it listens
-                # S6 (HA2_DESIGN 4.1): an operator's take-over says what it
-                # rebuilt, and journals it under this permit (ha.takeover).
-                holder.announce(tally['verified'], tally['retained'],
-                                journal=guard.journal if guard is not None else None)
+                if holder.held():               # HA2_DESIGN 1.4: it listens
+                    # S6 (HA2_DESIGN 4.1): an operator's take-over says what it
+                    # rebuilt, and journals it under this permit (ha.takeover).
+                    holder.announce(tally['verified'], tally['retained'],
+                                    journal=guard.journal if guard is not None else None)
             emit_json({'protocol': 'ETP2', 'version': 2, 'listening': server.address,
                        # Design 77.2: 'version' is the protocol's.
                        'product': product_version(),
@@ -1151,6 +1176,8 @@ def _serve(args, configuration_path, server_config, holder, libraries, stop=None
             ended_within(IDLE_WAIT + 1, {name: partial(claim.release, IDLE_WAIT)
                                          for name, claim in claims.items()})
             late = not all(claim.ended for claim in claims.values())
+            if late and holder is not None:     # the write of its record is not over
+                holder.running = [*holder.running, 'etape-owner']
         if server.stuck or late:
             # Design 145.1 (R5): their threads, or a service's last write,
             # wait for a folder that does not answer; closing the stores, or

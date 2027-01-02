@@ -21,7 +21,9 @@ does, or end the server with an owner record that is not its own.
 Nothing is taken of any folder until it is known of the leases of all those that
 answer, by the start (LibraryOpeners.start) or by one that comes late (_whose):
 of the libraries of a high-availability store only the first has it, and the
-others look like nobody's.
+others look like nobody's.  And all of them are asked again once a folder is
+taken, before anything else is written in it (_still_unleased): a node that began
+in between may have found it free.
 
 A folder that comes late is not taken from the server, or the node, that has it.
 A file server that starts again lets the locks go for a moment, and silences the
@@ -126,6 +128,11 @@ def _left_alone(config):
         raise NotOpened('held', f'{folder}: {text}')
 
 
+def _held_by_a_node(held, more=''):
+    """The NotOpened of a LeaseHeld."""
+    return NotOpened('held', f'LIBRARY {held.library}: {str(held).removeprefix("ETAPE: ")}{more}')
+
+
 def _span(seconds):
     minutes = int(seconds // 60)
     if minutes < 2:
@@ -195,6 +202,42 @@ def _ask(folder):
         os.stat(folder)
 
 
+def _epochs(openers):
+    """What their folders said of their leases, for still_unleased().  Read
+    before the _leased of each, which _ask_lease writes first: what one that
+    asks again meanwhile finds is then seen in one of the two."""
+    return {one.name: one._epoch for one in openers if one._asked}
+
+
+def _ask_again(openers, known):
+    """LeaseHeld when a node has taken the lease of one of these libraries since
+    `known`.  None of them is the one of who asks, and a folder may go silent
+    now: each is asked by a thread of its own, they are waited for SILENT seconds
+    at most, and one that says nothing is as one that has not answered.  One that
+    was asked with its folder taken is no node's."""
+    said = [one._leased for one in openers if one._leased is not None and not one._leased.silent]
+
+    def ask(one):
+        try:
+            one.server.still_unleased([one.config], known)
+        except LeaseHeld as exc:
+            said.append(exc)
+        except OSError:
+            pass
+    threads = [threading.Thread(target=ask, args=(one,), name=f'etape-lease-{one.name}',
+                                daemon=True)
+               for one in openers if one.name in known and not one._sure and one._quiet() is None]
+    limit = time.monotonic() + SILENT
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        while (thread.is_alive() and time.monotonic() < limit
+               and not any(one._over() for one in openers)):
+            thread.join(0.2)
+    if said:
+        raise said[0]
+
+
 class LibraryOpener:
     """One library.  config: its LibraryConfiguration, whose folder nobody has
     looked at; folders: {name: folder} of all of them; server: the module
@@ -226,6 +269,9 @@ class LibraryOpener:
         self._late = waited             # it may have come back a moment ago: it is asked who has it
         self._slow = False              # so it may, by how long it took to answer in this try
         self._leased = None             # the LeaseHeld of its folder
+        self._epoch = None              # and the newest epoch there
+        self._known = {}                # _epochs() of all, when this try found no node
+        self._sure = False              # its folder is taken, and no node had its lease then
         self._lost = None               # another server took the folder while it was opened
         self._claimed = None            # the id of its last Claim
         self._step, self._moved = '', time.monotonic()  # what the try does, its last sign of life
@@ -487,6 +533,7 @@ class LibraryOpener:
         self._next('TAKING IT (ITS LOCK AND ITS OWNER RECORD)', holds=True)
         self.store = self._open_store(config, network)
         self.store.storage = server.stored_on(network, self.storage)
+        self._still_unleased(config)
         self.claim = server.claim_folder(config, self.store, self._taken)
         self._claimed = self.claim.id
         self.claim.settle()
@@ -528,26 +575,36 @@ class LibraryOpener:
             since = time.monotonic()
             self._ask_lease(config)
             self._wait(lambda: all(other._told(since) for other in self.others))
+        self._known = _epochs((self, *self.others))
         # A lease that nobody renews keeps out only what comes late.
-        leased = next((one for one in (self, *self.others) if one._leased is not None
+        leased = next((one._leased for one in (self, *self.others) if one._leased is not None
                        and (self._late or not one._leased.silent)), None)
         if leased is not None:
-            text = str(leased._leased).removeprefix('ETAPE: ')
-            raise NotOpened('held', f'LIBRARY {leased.name}: {text}' + (
-                '' if leased._leased.silent else
-                '.  THIS SERVER TAKES NO FOLDER THAT IT HAS NOT YET UNTIL IT IS STARTED AGAIN'))
+            raise _held_by_a_node(leased, '' if leased.silent else '.  THIS SERVER TAKES NO FOLDER '
+                                  'THAT IT HAS NOT YET UNTIL IT IS STARTED AGAIN')
         if self._late or self._slow:
             _left_alone(config)
+
+    def _still_unleased(self, config):
+        """With the lock of its folder: no node has taken a lease since _whose().
+        If one has, the next try asks again: that node may have found a folder of
+        its store taken, and let the lease go (Holder.start)."""
+        try:
+            self.server.still_unleased([config], self._known)
+            self._sure = True
+            _ask_again(self.others, self._known)
+        except LeaseHeld as exc:
+            raise _held_by_a_node(exc) from None
 
     def _ask_lease(self, config):
         """A node that is alive has it, or the one that takes its place: what
         its record says afterwards is for that one, and nobody asks again."""
         if self._leased is None or self._leased.silent:
             try:
-                self.server.check_unleased([config], late=self._late, sleep=self._rest)
-                self._leased = None
+                known = self.server.check_unleased([config], late=self._late, sleep=self._rest)
+                self._leased, self._epoch = None, known[self.name]
             except LeaseHeld as exc:
-                self._leased = exc
+                self._leased, self._epoch = exc, exc.epoch
         with self._cond:
             self._asked = time.monotonic()
             self._cond.notify_all()
@@ -613,6 +670,7 @@ class LibraryOpener:
 
     def _undo(self):
         """Nothing of a try that failed is alive when this ends."""
+        self._sure = False                      # before its lock is let go
         for step in (self._end_readings, self._leave_tier, self._let_go, self._unlock):
             self._do('A TRY TO OPEN IT WAS NOT UNDONE', step)
         self.library = self.store = self.claim = None
@@ -662,6 +720,7 @@ class LibraryOpeners:
 
     def __init__(self, openers=()):
         self._openers = {opener.name: opener for opener in openers}
+        self._known = {}                # _epochs() of all, when start() found no node
         for opener in self._openers.values():
             opener.others = [other for other in self._openers.values() if other is not opener]
         self._closing = threading.Event()
@@ -673,6 +732,13 @@ class LibraryOpeners:
             opener.start()
         for opener in self._openers.values():
             opener.unleased()
+        self._known = _epochs(self._openers.values())
+
+    def still_unleased(self):
+        """With the locks of the libraries that the main thread opens, and before
+        it opens a ledger of theirs: LeaseHeld, for the whole start, when a node
+        has taken the lease of one of these since start()."""
+        _ask_again(self._openers.values(), self._known)
 
     def get(self, name):
         return self._openers.get(name)

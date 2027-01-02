@@ -1,6 +1,6 @@
 # Emuframe Tape Server (ETAPE): known limits of the beta
 
-What ETAPE 0.1.9 does not do yet, what is not measured, and what to know
+What ETAPE 0.1.10 does not do yet, what is not measured, and what to know
 before putting it in front of real work.  Each point says what happens,
 what to do and where the detail is.  ETAPE is not an IBM product: IBM
 neither supports nor endorses it (`ETAPE_ZOS_INTERFACES.en.md`, 4).
@@ -141,6 +141,12 @@ Espanol: `ETAPE_BETA_LIMITS.md`.
   one serves 128 activations and is reused while neither the build nor
   the unit ranges change.  With more than 1 MB, `ETAP573W`: plan an IPL
   (`INSTALL.en.md`, 2.1).
+- **About 3.1 MB of fixed ECSA until the IPL** with each ETAPE version that
+  changes its virtual channel, from the first ACTIVATE of that version: those
+  of the one before stay, in case an I/O of then uses them, and serve again
+  if you go back to it.  And **1 MB of pageable ECSA** each time the unit
+  ranges change.  If several versions are
+  installed between two IPLs, count it in the `CSA` of IEASYSxx.
 - **About 290 KB of CSA and 128 MB of 64-bit common storage until the
   IPL** each time an STC dies and the next ACTIVATE cannot prove that its
   I/O has ended (`ETAP454W DEAD INSTANCE ABANDONED`): an I/O still under
@@ -193,6 +199,14 @@ Espanol: `ETAPE_BETA_LIMITS.md`.
   replace it.  When a job writes a tape again from its start, the tape's old
   files almost never come back: the OPEN already commits the new labels, as
   on a real tape (`ETAPE_ADMIN_GUIDE.en.md`, 6.5).
+- **A new file on a very big tape, as its first use after a restart of the
+  server.**  The first time that a tape is mounted after a start, the server reads
+  it whole, and the OPEN of a new file waits for that reading, whatever the job is
+  going to write.  With a tape of tens of GB, if the reading takes more than some
+  7 minutes, z/OS does not wait: the job fails and the volume is left retained
+  (`DIRTY`), to be taken back to its last good file (`ETAPE_ADMIN_GUIDE.en.md`,
+  6.5).  `DISP=MOD` does not wait for that reading: its limit is that of the copy
+  (same guide, 4.3.2).
 - **The UTC time of z/OS and that of the server must be the same**, within
   two minutes, with RMM libraries.  A z/OS system with its TOD clock in
   local time needs a change in `SCRDELTA` and `SCRFULL`

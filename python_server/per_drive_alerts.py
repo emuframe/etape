@@ -1334,12 +1334,15 @@ class Alerts:
 
     def _deliver(self, post):
         while not self.cut.is_set():
+            # Asked before the turn: one that the stop came after was not the
+            # last attempt, and its wait says nothing of when that one is due.
+            over = self._over if self.book.frozen else None
             try:
                 wait = self.turn(post)
             except Exception:                   # not of the send: of this module
                 logging.exception('ETAPE alerts: the turn of %s failed', post.name)
                 wait = IDLE
-            if self._over is not None and (wait is None or self.clock() + wait >= self._over):
+            if over is not None and (wait is None or self.clock() + wait >= over):
                 return
             post.wake.wait(IDLE if wait is None else min(wait, IDLE))
             post.wake.clear()

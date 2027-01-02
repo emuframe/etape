@@ -1,4 +1,5 @@
-"""Version-2 mount metadata; deliberately independent of legacy CSA layout."""
+"""What the answer to a mount says of the volume, in 24 bytes: its VOLSER, the
+mode, the flags below, its records and tapemarks, the position and the capacity."""
 from dataclasses import dataclass
 import re
 import struct

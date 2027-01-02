@@ -68,7 +68,7 @@ import traceback
 from typing import NamedTuple
 from urllib.parse import quote, urlencode, urlsplit
 
-VERSION = '0.1.9'                   # as the file VERSION of ETAPE
+VERSION = '0.1.10'                   # as the file VERSION of ETAPE
 MODERN = '2026-07-28'
 LEGACY = ('2025-11-25', '2025-06-18')
 VERSIONS = (MODERN, *LEGACY)

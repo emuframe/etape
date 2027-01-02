@@ -1,10 +1,11 @@
 """P16a (design 29): optional compression of the blocks the server keeps.
 
-The server keeps every mounted tape in memory as its logical blocks; this
-policy only decides how a block that a durable sync (FSYN) writes for the
-first time is stored on disk: as it is, or as the zlib stream of the block
-(aws_format.AWS_ZLIB).  Reads, windows and positions never see it.  z/OS
-is not involved: the protocol is unchanged (the ZOS mode is P16b).
+To the rest of the server a mounted tape is its logical blocks, wherever they
+are (in its image or in memory); this policy only decides how a block that a
+durable sync (FSYN) writes for the first time is stored on disk: as it is, or as
+the zlib stream of the block (aws_format.AWS_ZLIB).  Reads, windows and
+positions never see it.  z/OS is not involved: the protocol is unchanged (the
+ZOS mode is P16b).
 """
 from dataclasses import dataclass
 import zlib

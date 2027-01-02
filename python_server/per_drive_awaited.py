@@ -68,6 +68,7 @@ class AwaitedLibrary:
         self.state, self.reason, self.text = MISSING, reason, text
         self.since, self._began = utc_stamp(time.time()), clock()
         self.notices = 0                        # of a return to scratch, not applied
+        self._submit = None                     # the job that sends them again, once it is said
         self.opened = False
         self._lock, self._said = threading.Lock(), {}
 
@@ -98,11 +99,25 @@ class AwaitedLibrary:
 
     def say_notices(self, submit):
         """The scratch notices that were not applied, if there are any."""
-        if self.notices:
+        with self._lock:
+            self._submit, notices = submit, self.notices
+        self._warn(notices, submit)
+
+    def ignored(self):
+        """One more.  Who sent it may have found this library just before the
+        store took its place: after say_notices() it is said on its own."""
+        with self._lock:
+            self.notices += 1
+            submit = self._submit
+        if submit is not None:
+            self._warn(1, submit)
+
+    def _warn(self, notices, submit):
+        if notices:
             logging.warning(
                 'ETAPE WARNING: LIBRARY %s: %d SCRATCH NOTICE%s OF DFSMSRMM CAME WHILE IT WAS '
-                'MISSING AND %s NOT APPLIED: SUBMIT %s', self.name, self.notices,
-                *(('', 'WAS') if self.notices == 1 else ('S', 'WERE')), submit)
+                'MISSING AND %s NOT APPLIED: SUBMIT %s', self.name, notices,
+                *(('', 'WAS') if notices == 1 else ('S', 'WERE')), submit)
 
     def says(self, volume):
         """Whether the log has to say now that a mount of this volume waits:
@@ -159,8 +174,7 @@ class _Scratch:
     def released(self, name, rmm_time=None):
         if name not in self.volumes:
             return NOT_OURS
-        with self._library._lock:
-            self._library.notices += 1
+        self._library.ignored()
         return IGNORED
 
 

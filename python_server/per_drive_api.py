@@ -86,8 +86,8 @@ v1, read for the web (design 74a):
   GET /api/v1/status                       also started, pid, protocol,
                                            zos_connected, retained
 Design 74b: the web itself, static files at /ui/ (no token: it asks for
-it and sends it to the API), from --ui-dir, a whole build at a time
-(per_drive_webfiles).
+it and sends it to the API), from --ui-dir, a whole build at a time, its
+text files in gzip for who takes it (per_drive_webfiles).
 Design 74c: every change (POST, PATCH, DELETE that passes the token) is
 recorded with who asked for it (the header X-ETAPE-Operator, as the web
 sends it; "-" without it) and the answer, in the primary library's
@@ -494,7 +494,7 @@ from per_drive_peers import PeerError, Peers
 from per_drive_users import (AuthError, DatabaseAway, DatabaseDamaged, SECURITY_ROLE, UserStore,
                              check_name, check_password, check_roles, token_principal)
 from per_drive_tier import OrderRefused
-from per_drive_webfiles import NOT_BUILT, WebFiles, WebNotServed
+from per_drive_webfiles import NOT_BUILT, WebFiles, WebNotServed, takes_gzip
 
 DEFAULT_PORT = 3495
 MAX_PAGE = 1000             # 74a: volumes and audit records an answer gives
@@ -1451,10 +1451,12 @@ class ManagementApi:
                               'a download of its journals ends half way')
         # Design 190: who looks at a tape, or adds up the uses, waits for
         # nobody who reads the audit; and, by library, the folder of one tape.
+        # A card asks with what is left of its time, perhaps less than the
+        # CARD_SECONDS of a look that goes well: that is no silent folder.
         self._mounts_read, self._uses_read = (
-            Bounded(f'{first} ({what})', wait=AUDIT_WAIT,
+            Bounded(f'{first} ({what})', wait=AUDIT_WAIT, lasts=lasts,
                     lost='the management API shows none of them')
-            for what in ('mounts of a tape', 'report of use'))
+            for what, lasts in (('mounts of a tape', CARD_SECONDS + 1), ('report of use', 0.0)))
         self._reports = threading.BoundedSemaphore(REPORTS)
         self._cards = {}
         self.refusals = RefusalLimiter(self._journal,                      # D133
@@ -1507,6 +1509,8 @@ class ManagementApi:
         self._folders = {}                      # _look_at(): {folder: who asks it}
         # Of the libraries created since the start: {its path: its folder}.
         self._made = {}
+        # {the folder of a library: what its last look made in it}.
+        self._last_look = {}
         self._downloads = set()             # those that are being sent, under _gate
         self._looked = {}                   # journal_reads: {who and what: when}
         self._looked_lock = threading.Lock()
@@ -2736,7 +2740,7 @@ class ManagementApi:
         else:
             with self._looks_lock:
                 orders = self._cards.setdefault(name, Bounded(
-                    f'library {name} (the card of a tape)', wait=CARD_WAIT,
+                    f'library {name} (the card of a tape)', wait=CARD_WAIT, lasts=CARD_WAIT / 2,
                     lost='the management API shows less of its tapes'))
             try:
                 disk, kept, place = orders.run(lambda: (
@@ -2971,6 +2975,7 @@ class ManagementApi:
                             f'Library {name}: {found} has no folder {state_dir(found).name}: is '
                             'its disk there?  Nothing was changed.  If the library is new, make '
                             'that folder in it')
+                self._last_look[found] = made
                 return found, made
             except BaseException:
                 self._unmake(made)
@@ -3056,8 +3061,15 @@ class ManagementApi:
         try:
             self._change(lambda data: data['libraries'].append(entry), its_own)
         except ApiError:
-            if folder not in list(self._made.values()):     # nobody else has just got it
-                self._unmake(made)
+            def leave():
+                """In the turn of who looks at it: another that has found it
+                since counts on it, and may be saved with it."""
+                if (self._last_look.get(folder) is made
+                        and folder not in list(self._made.values())):
+                    self._unmake(made)
+            if made:
+                with suppress(OSError):         # it does not answer: they stay, empty
+                    self._folders[body['tape_directory']].run(leave)
             raise
         return 201, {'library': name, 'tape_directory': str(folder), 'restart_required': True}
 
@@ -3318,8 +3330,9 @@ class ManagementApi:
         """Return a PRIVATE (or UNKNOWN) stand-alone volume to scratch:
         refused while mounted, reserved, held or retained (not CLEAN), or if
         its since is not the one that the person saw (body {"since"}).  Its
-        image and ledger go to quarantine (never deleted), a fresh template
-        with a CLEAN ledger takes their place, SCRATCH (source ADMIN)."""
+        image and ledger go to quarantine (deleted there after quarantine_days,
+        never without them), a fresh template with a CLEAN ledger takes their
+        place, SCRATCH (source ADMIN)."""
         config, store = self._standalone(name)
         if not LibraryPolicy.valid_volume(volume):
             raise ApiError(400, 'A VOLSER is six of A-Z 0-9')
@@ -3381,9 +3394,10 @@ class ManagementApi:
         (DIRTY) is replaced by the operator, who names that exact state
         (body {"digest": the ledger digest `list` shows as "dirty"}): no
         tape manager can approve it (P14b, 32e-3 for RMM's volumes).  The
-        old image and ledger go to quarantine (never deleted), a fresh
-        template with a CLEAN ledger takes their place, SCRATCH (source
-        ADMIN).  Refused while its session lives or it is held."""
+        old image and ledger go to quarantine (deleted there after
+        quarantine_days, never without them), a fresh template with a CLEAN
+        ledger takes their place, SCRATCH (source ADMIN).  Refused while its
+        session lives or it is held."""
         config, store = self._standalone(name)
         if not LibraryPolicy.valid_volume(volume):
             raise ApiError(400, 'A VOLSER is six of A-Z 0-9')
@@ -4166,9 +4180,12 @@ class ManagementApi:
         raise ApiError(404, 'Unknown path')
 
     # -- the web (74b) ---------------------------------------------------------
-    def ui_file(self, path):
-        """(status, content type, bytes, cache) of a file of the built web
-        under /ui/; a path with no dot is the app's own route: index.html."""
+    def ui_file(self, path, encodings=None):
+        """(status, headers, bytes) of a file of the built web under /ui/; a
+        path with no dot is the app's own route: index.html.  encodings: the
+        Accept-Encoding fields of the request.  Only these files go in gzip,
+        never an answer of the API, which may have a secret beside what the
+        client sent."""
         if self.web is None:
             raise ApiError(404, NOT_BUILT)
         try:
@@ -4177,12 +4194,19 @@ class ManagementApi:
             raise ApiError(404, str(exc)) from exc
         if found is None:
             raise ApiError(404, 'Unknown path')
-        name, data = PurePosixPath(found[0]), found[1]
+        name, data, packed = found
+        name = PurePosixPath(name)
         kind = UI_TYPES.get(name.suffix.lower(), 'application/octet-stream')
         # Vite names its assets by content: they never change under a name.
         immutable = name.parent.name == 'assets' and name.name != 'index.html'
         cache = 'public, max-age=31536000, immutable' if immutable else 'no-store'
-        return 200, kind, data, cache
+        headers = [('Content-Type', kind), ('Cache-Control', cache)]
+        if packed is not None:
+            headers.append(('Vary', 'Accept-Encoding'))
+            if takes_gzip(encodings):
+                headers.append(('Content-Encoding', 'gzip'))
+                data = packed
+        return 200, headers, data
 
     def _recorded(self, method, path, resource, body, operator, key, client):
         """74c: a change, recorded with who asked and the answer.  Refused
@@ -4712,7 +4736,8 @@ class ManagementApi:
                     self.answer_with(302, [('Location', '/ui/')])
                     return
                 try:
-                    status, kind, data, cache = api.ui_file(self.path)
+                    status, headers, data = api.ui_file(
+                        self.path, self.headers.get_all('Accept-Encoding'))
                 except ApiError as exc:
                     self._answer(exc.status, {'error': exc.message})
                     return
@@ -4720,8 +4745,7 @@ class ManagementApi:
                     logging.exception('ETAPE web: GET %s failed', self.path)
                     self._answer(500, {'error': 'Internal error'})
                     return
-                self.answer_with(status, [
-                    ('Content-Type', kind), ('Cache-Control', cache),
+                self.answer_with(status, headers + [
                     ('Content-Security-Policy', ui_csp(api.peers.origins())),
                     ('X-Content-Type-Options', 'nosniff'), ('Referrer-Policy', 'no-referrer'),
                     ('X-Frame-Options', 'DENY')], data)

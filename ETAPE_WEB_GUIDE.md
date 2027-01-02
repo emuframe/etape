@@ -96,8 +96,10 @@ pocos segundos) y dice que falta y donde se hace:
    servidor; el cortafuegos, que deja entrar ese puerto desde z/OS;
    `SYSTEM=`, uno de los sistemas del servidor; y que quieren decir
    `ETAP013E` (sin conexion TCP: las comprobaciones de arriba y otro
-   ACTIVATE) y `ETAP592E` (el servidor rechazo la sesion: `SYSTEM=`, o
-   `addresses` en `etape.json`).
+   ACTIVATE; con `AUTOACT=YES` sale `ETAP765W`, y no hay que hacer nada
+   mas: ETAPE lo intenta cada 30 segundos y conecta solo) y `ETAP592E`
+   (el servidor rechazo la sesion: `SYSTEM=`, o `addresses` en
+   `etape.json`).
 7. **Unidades en servicio**: las unidades con su sesion, abiertas por el
    `ACTIVATE` de ETAPESRV.
 8. **Primer trabajo con cinta**: hecho mientras algun volumen tiene datos
@@ -364,7 +366,7 @@ ultimos montajes, sus copias en la nube y sus imagenes en cuarentena.
 - Si su imagen no esta en la carpeta de la libreria, lo avisa: sin ella la cinta no se
   puede montar.
 - De lo que no se sabe dice por que: la libreria no esta en servicio, su carpeta no
-  contesta, o el servidor atiende a otros y se vuelve a pedir sola.
+  contesta, o no quedo tiempo para mirarlo, y se vuelve a pedir solo.
 - Solo se refresca sola mientras la cinta esta en uso, o si el servidor no contesto; si
   no, con **Actualizar**.
 

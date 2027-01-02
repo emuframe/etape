@@ -478,13 +478,16 @@ class FileBlock:
 
 class IndexedBlocks:
     """The blocks of a mounted tape: `persisted` of them in the file
-    (through the index), then the tail in memory."""
+    (through the index), then the tail in memory, which takes `waiting`
+    bytes of it."""
+    BESIDE = 300            # what the objects of a block take beside its data
 
     def __init__(self, path, index):
         self.path = Path(path)
         self.index = index
         self.persisted = len(index)
         self.tail = []
+        self.waiting = 0
         self._chunk_start = 0
         self._chunk = b''
         self._expanded = None
@@ -618,11 +621,14 @@ class IndexedBlocks:
         The file is not touched until a sync."""
         if not 0 <= i <= len(self):
             raise IndexError('write position outside the tape')
-        if i <= self.persisted:
-            self.persisted = i
-            self.tail = list(blocks)
-        else:
-            self.tail = self.tail[:i - self.persisted] + list(blocks)
+        kept = max(0, i - self.persisted)
+        self.waiting += self._taken(blocks) - self._taken(self.tail[kept:])
+        self.persisted = min(i, self.persisted)
+        self.tail = self.tail[:kept] + list(blocks)
+
+    @classmethod
+    def _taken(cls, blocks):
+        return sum(cls.BESIDE + (len(b.stored) if b.stored else b.length) for b in blocks)
 
     def commit_append(self, offset, previous):
         """After a durable append of the tail at `offset` of the file: index
@@ -644,5 +650,5 @@ class IndexedBlocks:
             block = self.tail[k]
             self.index.copy_record(appended, k, 0 if block.is_tapemark else block.length)
         self.persisted = len(self.index)
-        self.tail = []
+        self.tail, self.waiting = [], 0
         self._chunk_start, self._chunk, self._expanded = 0, b'', None

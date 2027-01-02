@@ -348,11 +348,13 @@ def proc(a: dict) -> list[str]:
         "//*********************************************************************",
         "//* ETAPESRV - ETAPE (Emuframe Tape Server) started task procedure",
         "//* Written by the ETAPE installer.  S ETAPESRV, F ETAPESRV,ACTIVATE.",
+        "//* AUTOACT=YES: it gives its own ACTIVATE at each start (guide, 2.1).",
         "//* TIME=NOLIMIT stays: the STC is a UNIX process (sockets) whose CPU",
         "//* limit is the JCL's TIME= or JES2's STC class time.",
         "//*********************************************************************",
-        "//ETAPESRV PROC DEBUG=NO",
-        "//ETAPESRV EXEC PGM=ETAPESRV,REGION=0M,TIME=NOLIMIT,PARM='DEBUG=&DEBUG'",
+        "//ETAPESRV PROC DEBUG=NO,AUTOACT=NO",
+        "//ETAPESRV EXEC PGM=ETAPESRV,REGION=0M,TIME=NOLIMIT,",
+        "//   PARM='DEBUG=&DEBUG,AUTOACT=&AUTOACT'",
         *_dd("STEPLIB", f"{a['hlq']}.ETAPE.LOADLIB", "SHR"),
         *_dd("ETAPECFG", f"{a['hlq']}.ETAPE.CONFIG(ETAPECFG)", "OLD"),
         "//SYSPRINT DD SYSOUT=*",
@@ -681,8 +683,9 @@ WORDS = {
                    "nor on OCE_FILEEND{rmm}: those are the DELETE lines that make the "
                    "member repeatable; it is normal the first time.",
         "c_first_rmm": " (and that ETAPUX20 is not on EDG_EXIT200)",
-        "c_ipl": "With PROG={sfx} in IEASYSxx the next IPL should set the APF entry and "
-                 "the three exits by itself: check it after that IPL with",
+        "c_ipl": "With PROG={sfx} in IEASYSxx the next IPL sets the APF entry and "
+                 "the three exits by itself (CSV424I with EXIT NOT DEFINED is normal "
+                 "then): check it after that IPL with",
         "c_ipl2": "(one IFG019VM); if not, the SETPROG lines of INSTALL.md, 4.",
         "c_rmm": "5. Tell the server which volumes DFSMSrmm has as scratch, with two jobs "
                  "of the release (INSTALL.md, 4, point 4): SCRDALOC, once (it creates "
@@ -804,8 +807,9 @@ WORDS = {
                    "ni en OCE_FILEEND{rmm}: son las lineas DELETE que hacen el miembro "
                    "repetible; es normal la primera vez.",
         "c_first_rmm": " (y que ETAPUX20 no esta en EDG_EXIT200)",
-        "c_ipl": "Con PROG={sfx} en IEASYSxx el siguiente IPL deberia poner por si solo "
-                 "la entrada de APF y las tres salidas: comprobarlo tras ese IPL con",
+        "c_ipl": "Con PROG={sfx} en IEASYSxx el siguiente IPL pone por si solo la "
+                 "entrada de APF y las tres salidas (CSV424I con EXIT NOT DEFINED es "
+                 "normal entonces): comprobarlo tras ese IPL con",
         "c_ipl2": "(un solo IFG019VM); si no, las lineas SETPROG de INSTALL.md, 4.",
         "c_rmm": "5. Decir al servidor que volumenes tiene DFSMSrmm como scratch, con dos "
                  "trabajos de la release (INSTALL.md, 4, punto 4): SCRDALOC, una vez (crea "

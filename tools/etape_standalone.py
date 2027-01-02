@@ -28,7 +28,8 @@ effect at once, without a restart:
            with more VOLSERs, exactly those.  At most 1000 a call; a VOLSER
            any library has, or a file already in the folder, is refused.
   scratch  a PRIVATE volume back to scratch: its image goes to the
-           library's quarantine (never deleted) and a fresh one takes its
+           library's quarantine (deleted there after the quarantine_days of
+           the configuration, never without them) and a fresh one takes its
            place.  Refused while mounted, reserved or retained.
   list     each volume: SCRATCH, PRIVATE, RESERVED or MOUNTED (with the
            unit), UNKNOWN (no catalog entry: never scratch); RETAINED

@@ -124,7 +124,7 @@ it does, and how to do it by hand, is in sections 2 to 6.
    with the new IODF** (on IBM Z Development and Test Environment, also a
    restart of the environment with the new device map): it is the longest
    step of the installation, start it on the first day.
-4. Upload `etape-zos-0.1.9.xmit` in binary to `SYS2.ETAPE.XMIT` (section 3)
+4. Upload `etape-zos-0.1.10.xmit` in binary to `SYS2.ETAPE.XMIT` (section 3)
    and submit `ETAPEINS.jcl`, from the `zos` folder of the data: it
    receives the library and writes ETAPECFG, the ETAPESRV procedure and
    the PROGET member (APF and the exits).  Every step, RC 0.  It is for a
@@ -205,7 +205,7 @@ missing or not valid.
 
 | Piece | Where it is published | Destination |
 |---|---|---|
-| z/OS load library (the four modules below) | `etape-zos-0.1.9.xmit`, in the version's GitHub release | `hlq.ETAPE.LOADLIB`, APF-authorized |
+| z/OS load library (the four modules below) | `etape-zos-0.1.10.xmit`, in the version's GitHub release | `hlq.ETAPE.LOADLIB`, APF-authorized |
 | STC procedure | `ETAPESRV_PROC.jcl` | a PROCLIB, member `ETAPESRV` |
 | Configuration (commented sample) | `ETAPECFG.cfg` | `hlq.ETAPE.CONFIG(ETAPECFG)` |
 | Scratch jobs | `EXPROC.jcl`, `SCRDELTA.jcl`, `SCRDALOC.jcl`, `SCRFULL.jcl` | `hlq.ETAPE.JCL` |
@@ -471,7 +471,7 @@ it is what is known and what is not.
 
 From the version's GitHub release, on the PC:
 
-- `etape-zos-0.1.9.xmit`: the z/OS load library (section 1).
+- `etape-zos-0.1.10.xmit`: the z/OS load library (section 1).
 - `SHA256SUMS`: the SHA-256 sum of each file of the release.
 
 **Before uploading anything to z/OS**, check the sum.  On Linux (with
@@ -485,14 +485,14 @@ On Windows (PowerShell), and compare the `Hash` with the file's line in
 `SHA256SUMS` (case does not matter):
 
 ```
-Get-FileHash -Algorithm SHA256 etape-zos-0.1.9.xmit
+Get-FileHash -Algorithm SHA256 etape-zos-0.1.10.xmit
 ```
 
 And its provenance, with the GitHub CLI (`OWNER/REPO` is the ETAPE
 repository on GitHub):
 
 ```
-gh attestation verify etape-zos-0.1.9.xmit --repo OWNER/REPO
+gh attestation verify etape-zos-0.1.10.xmit --repo OWNER/REPO
 ```
 
 Each file of the release carries a Sigstore attestation made by the
@@ -521,12 +521,12 @@ owner's z/OS, not on GitHub.  If a check fails, do not upload the file.
    ftp <z/OS address>
    binary
    quote site recfm=fb lrecl=80 blksize=3120
-   put etape-zos-0.1.9.xmit 'hlq.ETAPE.XMIT'
+   put etape-zos-0.1.10.xmit 'hlq.ETAPE.XMIT'
    quit
    ```
 
    Or with the z/OSMF or Zowe file upload in binary mode (for example
-   `zowe zos-files upload file-to-data-set etape-zos-0.1.9.xmit
+   `zowe zos-files upload file-to-data-set etape-zos-0.1.10.xmit
    "hlq.ETAPE.XMIT" --binary`).
 
 3. Receive it into a library that does not exist yet: RECEIVE creates it
@@ -569,13 +569,16 @@ Then, section 4: first of all, APF-authorize the library.
    APF,ADD,DSNAME=hlq.ETAPE.LOADLIB,SMS` (or `VOLUME=volser` if SMS does
    not manage it), and the same library in the APF list of PROGxx for the
    next IPL (`APF ADD DSNAME(hlq.ETAPE.LOADLIB) SMS`).
-2. `ETAPESRV_PROC.jcl` in a PROCLIB as member `ETAPESRV` (its
-   `PROC DEBUG=NO` and `PARM='DEBUG=&DEBUG'` give `S ETAPESRV,DEBUG=YES`; change the
-   data set names to the installation's; it uses only `STEPLIB` and
-   `ETAPECFG`).  Its EXEC has `TIME=NOLIMIT` and it is
-   not removed: the STC opens sockets, z/OS treats it as a
-   UNIX process and its CPU limit is the `TIME=` of the JCL or, without
-   it, that of the JES2 STC class; with a limited class
+2. `ETAPESRV_PROC.jcl` in a PROCLIB as member `ETAPESRV` (change the data
+   set names to the installation's; it uses only `STEPLIB` and `ETAPECFG`).
+   It has two options, both `NO` in its `PROC` line: `DEBUG=YES`, the detail
+   messages, and `AUTOACT=YES`, for ETAPE to activate by itself when it
+   starts.  They are changed there or for a single start
+   (`S ETAPESRV,DEBUG=YES`).  Leave `AUTOACT=NO` until the first activation
+   (section 6) has gone well (`ETAPE_ADMIN_GUIDE.en.md`, 2.1).  Its
+   EXEC has `TIME=NOLIMIT` and it is not removed: the STC opens sockets, z/OS
+   treats it as a UNIX process and its CPU limit is the `TIME=` of the JCL or,
+   without it, that of the JES2 STC class; with a limited class
    (`$D JOBCLASS(STC),TIME`) it ends SEC6 FD1D (SIGXCPU) as soon as it
    uses that time (IBM, z/OS 3.1 MVS JCL Reference, ch. 7).
 3. The configuration in the member of the `ETAPECFG` DD
@@ -601,9 +604,15 @@ Then, section 4: first of all, APF-authorize the library.
 ### After each IPL: OCE and RMM exits (only once)
 
 With the PROGxx member the installer writes (`PROGET`) in IEASYSxx
-(`PROG=ET`, with the others), the IPL should set by itself the library's
-APF entry and ETAPE's `IFG019VM` on the three OCE exits (and, with an RMM
-library, `ETAPUX20` on `EDG_EXIT200`).  Check it after that IPL with
+(`PROG=ET`, with the others), the IPL sets by itself the library's APF
+entry and ETAPE's `IFG019VM` on the three OCE exits (and, with an RMM
+library, `ETAPUX20` on `EDG_EXIT200`).  The exits were seen at an IPL of
+z/OS 3.1 and at one of z/OS 3.2, this one with the library under SMS; at both
+the library was authorized already, so look at its entry after the first IPL:
+`D PROG,APF,DSNAME=hlq.ETAPE.LOADLIB`.  At that
+IPL z/OS says `CSV424I ERROR IN PARMLIB MEMBER=PROGET` with `EXIT NOT
+DEFINED` for each DELETE line of the member (five, or six with an RMM
+library): it is normal, there is nothing to take out yet.  Check it with
 `D PROG,EXIT,EXITNAME=OCE_VOLUMEMOUNT` (a single `IFG019VM`; the same on
 OCE_FILESTART and OCE_FILEEND) and, if not, use the commands below.
 Without that member in IEASYSxx, the commands below after each IPL.
@@ -633,6 +642,17 @@ D PROG,EXIT,EXITNAME=EDG_EXIT200
   volumes to scratch without notification (`EDG2444I` in the MESSAGE of
   the EXPROC) and `SCRDELTA` sends them later.
 - The TCP/IP send buffer (2.1), if it is not in the profile.
+- Then, with OAM and DFSMSrmm up if there are RMM libraries, `S ETAPESRV` and
+  `F ETAPESRV,ACTIVATE`.  With `AUTOACT=YES` in the procedure the `S` is
+  enough, and if the tape server does not answer yet, ETAPE connects by
+  itself when it comes back.  ETAPE does not wait for OAM, for
+  DFSMSrmm or for the exits: without the OCE exits its ACTIVATE is refused
+  and it does not repeat it by itself (`ETAPE_ADMIN_GUIDE.en.md`, 2.1).
+- So that nobody has to type anything: `PROG=ET` in IEASYSxx and, in what
+  starts the system (its automation, or a list of commands that keeps their
+  order), `S OAM`, `S DFRMM` and, after them, `S ETAPESRV,AUTOACT=YES`.
+  There is no need to wait for TCP/IP.  COMMNDxx does not keep the order of
+  the tasks it starts.
 
 ### LLA
 
@@ -820,7 +840,7 @@ server (`etape_mcp.py`); it runs with an unprivileged user (uid 1000) and its da
    built in `web/dist`):
 
    ```
-   docker build -f docker/Dockerfile -t etape-server:0.1.9 .
+   docker build -f docker/Dockerfile -t etape-server:0.1.10 .
    ```
 
 2. The volume with the configuration (`ETAPE_CONFIG=/data/etape.json`) and
@@ -829,10 +849,10 @@ server (`etape_mcp.py`); it runs with an unprivileged user (uid 1000) and its da
    files ready in the present folder of the machine:
 
    ```
-   docker run --rm -v etape-data:/data --entrypoint mkdir etape-server:0.1.9 -p /data/LIB3490
-   docker run --rm -i -v etape-data:/data --entrypoint sh etape-server:0.1.9 \
+   docker run --rm -v etape-data:/data --entrypoint mkdir etape-server:0.1.10 -p /data/LIB3490
+   docker run --rm -i -v etape-data:/data --entrypoint sh etape-server:0.1.10 \
      -c 'umask 077; cat > /data/etape.json' < etape.json
-   docker run --rm -i -v etape-data:/data --entrypoint sh etape-server:0.1.9 \
+   docker run --rm -i -v etape-data:/data --entrypoint sh etape-server:0.1.10 \
      -c 'umask 077; cat > /data/cloud.json' < cloud.json
    ```
 
@@ -848,7 +868,7 @@ server (`etape_mcp.py`); it runs with an unprivileged user (uid 1000) and its da
    ```
    docker run -d --name etape-server --hostname "etape-$(hostname)" \
      --restart unless-stopped --stop-timeout 120 -e ETAPE_SUPERVISOR=docker:1 \
-     -v etape-data:/data -p 3490:3490 etape-server:0.1.9
+     -v etape-data:/data -p 3490:3490 etape-server:0.1.10
    ```
 
    With `--restart unless-stopped`, Docker starts it again if it fails and
@@ -903,7 +923,7 @@ server (`etape_mcp.py`); it runs with an unprivileged user (uid 1000) and its da
    - The library's folder and, inside, the server's (`etape-state`, without which it
      does not open it), if they are not made yet:
      `docker run --rm -v etape-data:/data -v /mnt/tapes:/data/tapes --entrypoint mkdir
-     etape-server:0.1.9 -p /data/tapes/LIB3490/etape-state`.
+     etape-server:0.1.10 -p /data/tapes/LIB3490/etape-state`.
    - To try the folder, as in that section, with the journal in the volume:
 
      ```
@@ -914,7 +934,7 @@ server (`etape_mcp.py`); it runs with an unprivileged user (uid 1000) and its da
 
      Before the first start of the server, the same with
      `docker run --rm -it -v etape-data:/data -v /mnt/tapes:/data/tapes -w /data
-     --entrypoint python etape-server:0.1.9` instead of `docker exec -it -w /data
+     --entrypoint python etape-server:0.1.10` instead of `docker exec -it -w /data
      etape-server python`.
 
    The tools are used from inside:
@@ -933,7 +953,7 @@ server (`etape_mcp.py`); it runs with an unprivileged user (uid 1000) and its da
 
    ```
    docker run --rm -v etape-data:/data -v /mnt/tapes:/data/tapes --entrypoint python \
-     etape-server:0.1.9 /app/tools/etape_cloud.py rebuild LIBRARY --into /data/tapes/FOLDER
+     etape-server:0.1.10 /app/tools/etape_cloud.py rebuild LIBRARY --into /data/tapes/FOLDER
    ```
 
    For a library that is in the volume, without the second `-v` and with
@@ -946,7 +966,7 @@ server (`etape_mcp.py`); it runs with an unprivileged user (uid 1000) and its da
 
      ```
      docker run --rm -it -v etape-data:/data --entrypoint python \
-       etape-server:0.1.9 /app/tools/etape_users.py add admin --role admin-seguridad --own
+       etape-server:0.1.10 /app/tools/etape_users.py add admin --role admin-seguridad --own
      ```
 
      `--own` is that who types the password is who will use it.  Without it, it
@@ -964,7 +984,7 @@ server (`etape_mcp.py`); it runs with an unprivileged user (uid 1000) and its da
      docker run -d --name etape-server --hostname "etape-$(hostname)" \
        --restart unless-stopped --stop-timeout 120 -e ETAPE_SUPERVISOR=docker:1 \
        -v etape-data:/data -v "$PWD/certs:/certs:ro" -p 3490:3490 -p 3495:3495 \
-       etape-server:0.1.9 /data/etape.json --host 0.0.0.0 --port 3490 \
+       etape-server:0.1.10 /data/etape.json --host 0.0.0.0 --port 3490 \
        --api-host 0.0.0.0 --api-port 3495 \
        --api-tls-cert /certs/api.pem --api-tls-key /certs/api.key
      ```
@@ -1247,7 +1267,7 @@ ranges; `ETAPE_WEB_GUIDE.en.md`, 3).
 
 | Message | What it means | What to do |
 |---|---|---|
-| `ETAP013E SERVER NOT CONNECTED - ACTIVATE TO RETRY` | z/OS has no TCP connection with the server. | The server started (`etape_health.py --ready`) and listening on the address and port of `SERVERIP` and `SERVERPORT` of ETAPECFG (`--host`, `--port`; the first step of Getting started shows them), and its machine's firewall letting that port in from z/OS (2.2).  Then another `F ETAPESRV,ACTIVATE`; no DEACTIVATE is needed. |
+| `ETAP013E SERVER NOT CONNECTED - ACTIVATE TO RETRY` | z/OS has no TCP connection with the server. | The server started (`etape_health.py --ready`) and listening on the address and port of `SERVERIP` and `SERVERPORT` of ETAPECFG (`--host`, `--port`; the first step of Getting started shows them), and its machine's firewall letting that port in from z/OS (2.2).  Then another `F ETAPESRV,ACTIVATE`; no DEACTIVATE is needed.  With `AUTOACT=YES` the message is `ETAP765W`, the checks are the same and ETAPE connects by itself. |
 | `ETAP592E UNIT dddd HELO REFUSED ST=n text` | The server refused the session; the text says why. | `SYSTEM IDENTITY REQUIRED`, `INVALID SYSTEM IDENTITY` or `UNKNOWN SYSTEM n`: the system's name is not the server's: fix `SYSTEM=` of ETAPECFG or `systems` of `etape.json`.  `ADDRESS NOT OF SYSTEM n`: z/OS connects from an address that is not in that system's `addresses` in `etape.json`: add it, with the server stopped (`ETAPE_ADMIN_GUIDE.en.md`, 4.2.1).  The server log also gives the address it came from.  `CAPABILITY WORD REQUIRED`: the STC is of a level before the server's: put both at the same level (7). |
 | `ETAP716E MACHINE TYPE tttt NOT ALLOWED FOR THIS BUILD - ACTIVATE REJECTED` | The beta activates only on machine type 1090: IBM Z Development and Test Environment or an equivalent environment. | Use it there.  `EMULATOR=NO` is unsupported and at the installation's own risk (2.3). |
 | `ETAP104E OCE INSTALLATION CHECK FAILED` (with `ETAP105I` and `ETAP082E`) | ETAPE's `IFG019VM` is not the single module on OCE_VOLUMEMOUNT, OCE_FILESTART and OCE_FILEEND, or it is inactive; `ETAP757E` says in which one and what is wrong. | With the STC stopped (`P ETAPESRV`), `SET PROG=xx` or the `SETPROG` commands of section 4; `D PROG,EXIT` of each one must show a single `IFG019VM`.  Then `S ETAPESRV` and `F ETAPESRV,ACTIVATE`.  The commands of section 4 are the ones for after an IPL: if `IFG019VM` is already on OCE_FILESTART or OCE_FILEEND, the three `SETPROG EXIT,DELETE` of 7.2 go first.  **If `ETAP757E` says `INACTIVE`**, `SETPROG EXIT,MODIFY,EXITNAME=` the exit `,MODNAME=IFG019VM,STATE=ACTIVE` is enough, and the ACTIVATE again in the same STC: it deletes nothing, so it is also valid if the previous STC ended badly.  If the previous STC ended badly (CANCEL, ABEND) since the last IPL and no other has activated after it, only add the exits that are missing (`SETPROG EXIT,ADD`), without deleting any `IFG019VM`; with `ETAP504E`, `ETAP507E` or `ETAP571E`, section 7, "Keep the previous library".  If `ETAP105I` says `S=10`, do not reload anything: the same section.  With `S=11` the exits are right and 13 KB of fixed ECSA are missing for the copy of the module: free ECSA and give the ACTIVATE again; nothing changed. |
@@ -1306,7 +1326,7 @@ step) and prepare the new z/OS library (7.2, points 1 and 2).  Then:
    `ETAPE_ADMIN_GUIDE.en.md`, 2.4, and `systemctl daemon-reload`: without them the
    tapes are served, but the planned restart is refused.  In Docker, the new image
    is built from that folder once replaced (its `VERSION` goes into the image) with
-   its version (`docker build ... -t etape-server:0.1.9`), and a new container with
+   its version (`docker build ... -t etape-server:0.1.10`), and a new container with
    the same volume (`docker rm etape-server` and the same `docker run` with the new
    image and, if it did not have them, the `--hostname`, the `--restart`, the
    `--stop-timeout` and the `-e ETAPE_SUPERVISOR=docker:1` of 5.2, which the command
@@ -1325,7 +1345,7 @@ step) and prepare the new z/OS library (7.2, points 1 and 2).  Then:
 ### 7.2 The z/OS part
 
 1. Download, verify and receive the new version's XMIT (section 3) into
-   a new library, for example `hlq.ETAPE.V019.LOADLIB` for 0.1.9, and
+   a new library, for example `hlq.ETAPE.V0110.LOADLIB` for 0.1.10, and
    APF-authorize it (section 4, point 1).
 2. Read the release notes: they say whether `IFG019VM` or `ETAPUX20`
    change, and any other step.
@@ -1445,6 +1465,11 @@ pieces and both sides at once:
    point 5): an earlier server refuses the time of the new ones, and the STC
    stops every scratch notification for a minute at each refusal.
 5. `S ETAPESRV` and `F ETAPESRV,ACTIVATE`: both versions the same again.
+   A version that does not know `AUTOACT` says `ETAP007W` with the new
+   procedure and starts inactive: give the ACTIVATE by hand.  If its own
+   procedure is put back, take `AUTOACT` out of every `S ETAPESRV` that the
+   system gives: with that procedure the start ends in a JCL error
+   (`IEFC657I`).
 
 ### Keep the previous library
 
@@ -1718,7 +1743,7 @@ And to restore it in a new volume, before the server is created:
 
 ```
 docker run --rm -v etape-new:/data -v /mnt/nas/etape:/backup --entrypoint python \
-  etape-server:0.1.9 /app/tools/etape_backup.py restore /backup /data
+  etape-server:0.1.10 /app/tools/etape_backup.py restore /backup /data
 ```
 
 ### 8.4 With the server stopped

@@ -2,86 +2,6 @@
  "schema": 1,
  "files": [
   {
-   "name": "assets/IBMPlexMono-Italic-Cyrillic-CgMbbCoP.woff2",
-   "size": 17904,
-   "sha256": "222bb0c56e2768973f5f3c7cc6bc33d74f936d56ce8280b20b8c2caa4c2f3886"
-  },
-  {
-   "name": "assets/IBMPlexMono-Italic-Latin1-DumHjrix.woff2",
-   "size": 19556,
-   "sha256": "242f6417615190011bad9e6125180e356f9f9710186238784659927fbaf7ce76"
-  },
-  {
-   "name": "assets/IBMPlexMono-Italic-Latin2-CSgamFg4.woff2",
-   "size": 14488,
-   "sha256": "61eac03c9335f419cfae192eff9bef4404921c858a35ff00ab6ec514ec40841d"
-  },
-  {
-   "name": "assets/IBMPlexMono-Italic-Latin3-Dgp_SBAM.woff2",
-   "size": 8360,
-   "sha256": "2e9f7757ab2371708f5e31ec179266550030caf6819bb20e6723128a33ce7cf3"
-  },
-  {
-   "name": "assets/IBMPlexMono-Italic-Pi-BUfxjWis.woff2",
-   "size": 14216,
-   "sha256": "aefe760c6064b3d76a8d808bc5b1171a2888549033b57a5ddb17ca25057b2ddf"
-  },
-  {
-   "name": "assets/IBMPlexMono-Light-Cyrillic-RLOopA9Y.woff2",
-   "size": 15676,
-   "sha256": "7ae7f7b6966760a800b0e430bb55f2a4b01122af2302053926dfba0b90631582"
-  },
-  {
-   "name": "assets/IBMPlexMono-Light-Latin1-DzdFFbkx.woff2",
-   "size": 17504,
-   "sha256": "ec38551173e6a194f32916ffc0712cc106aa1456edbbb8867fb8e8e6324d4db4"
-  },
-  {
-   "name": "assets/IBMPlexMono-Light-Latin2-BGIncM7V.woff2",
-   "size": 13380,
-   "sha256": "d9739e42731b97d9c1b84990ea9c2330acb742915909b7ecd7b5cfacdb3a7af1"
-  },
-  {
-   "name": "assets/IBMPlexMono-Light-Latin3-DeeZ65nR.woff2",
-   "size": 7812,
-   "sha256": "db7483bb4e11f5836b081dba70beebbbd429c1384a255ee7dbd75c67ea325aef"
-  },
-  {
-   "name": "assets/IBMPlexMono-Light-Pi-CpwfY5jx.woff2",
-   "size": 13728,
-   "sha256": "b2a806c50693373949818fceaa111cc78627d0ab39e95ac06ed5f5d0dd052580"
-  },
-  {
-   "name": "assets/IBMPlexMono-LightItalic-Cyrillic-Cej7Gceo.woff2",
-   "size": 18280,
-   "sha256": "d5f3064839e32fb2b2c20ac1f0e5ec6106a52d688dec049e11a1c7629a71b413"
-  },
-  {
-   "name": "assets/IBMPlexMono-LightItalic-Latin1-CU8o0Z9T.woff2",
-   "size": 19452,
-   "sha256": "e8ca141e8b5a458b8bf9deecf0c485ad85d66bc65e8ab75f403309c128d5d1ab"
-  },
-  {
-   "name": "assets/IBMPlexMono-LightItalic-Latin2-DqoQ2YE0.woff2",
-   "size": 14420,
-   "sha256": "7a0d7823dde6fdfc1d8966a9ab8bb7f01b8f5058d206319cb5aceb001382e86d"
-  },
-  {
-   "name": "assets/IBMPlexMono-LightItalic-Latin3-CmTn9aVp.woff2",
-   "size": 8400,
-   "sha256": "d0b3b1bd5965956fbb7c7ad1d45f17676c08017470dc68f74f203a8d666f0538"
-  },
-  {
-   "name": "assets/IBMPlexMono-LightItalic-Pi-OHqUBl3S.woff2",
-   "size": 14084,
-   "sha256": "591cfb67ca521d3fb346b654eef95baf6532afd7304835c9c23a7d8d1a07a371"
-  },
-  {
-   "name": "assets/IBMPlexMono-Regular-Cyrillic-ot_SLfK9.woff2",
-   "size": 15776,
-   "sha256": "44e877f4d7718832f438809250ec677f75b0bba9dcb3b0076aaf00f08d9385d4"
-  },
-  {
    "name": "assets/IBMPlexMono-Regular-Latin1-DYPusg7z.woff2",
    "size": 17544,
    "sha256": "e8993d946649b9d01abb1ed06d574b19d8ea3e66b5c3948602db335c44c18e56"
@@ -100,11 +20,6 @@
    "name": "assets/IBMPlexMono-Regular-Pi-DnS9d3y-.woff2",
    "size": 13780,
    "sha256": "b8002770aa636f544ba43e124da6a227301769754f295eae26e16475b469c767"
-  },
-  {
-   "name": "assets/IBMPlexMono-SemiBold-Cyrillic-DwtzR7Oo.woff2",
-   "size": 16260,
-   "sha256": "52159d6f3dd7f498f4d3574502d5ef821c0b4cec08c809822dfb2f424efd48e8"
   },
   {
    "name": "assets/IBMPlexMono-SemiBold-Latin1-ChfWfxA6.woff2",
@@ -127,36 +42,6 @@
    "sha256": "1637166246d386507b1351d59ddda93b732f781d06c0a6574e486104a00897b1"
   },
   {
-   "name": "assets/IBMPlexMono-SemiBoldItalic-Cyrillic-BvyQDf9b.woff2",
-   "size": 18520,
-   "sha256": "32689073cc03cd0a2095070d8b27cd79243064a7a969a0009a237132ec277e41"
-  },
-  {
-   "name": "assets/IBMPlexMono-SemiBoldItalic-Latin1-DPYDqADl.woff2",
-   "size": 19732,
-   "sha256": "29abbc619e1e51017ba7874d8f1f29c42496d6d0518b9b2c892fc893b894e052"
-  },
-  {
-   "name": "assets/IBMPlexMono-SemiBoldItalic-Latin2-CK0U9G85.woff2",
-   "size": 14596,
-   "sha256": "f80d2de517d4c20964b98aa34f590413b00296193057a967edcd7570d8ea79b1"
-  },
-  {
-   "name": "assets/IBMPlexMono-SemiBoldItalic-Latin3-CuLfDuD9.woff2",
-   "size": 8568,
-   "sha256": "408bf5e2cf78e9c7ea83217788c92bdad6671a12593190a36d3c73efd560f56a"
-  },
-  {
-   "name": "assets/IBMPlexMono-SemiBoldItalic-Pi-37JA0ocu.woff2",
-   "size": 14236,
-   "sha256": "bc7ec22238b06d4e65fa2d38fa8dcc9eb2a06a62450e2d89e62c2be926bc28c4"
-  },
-  {
-   "name": "assets/IBMPlexSans-Italic-Cyrillic-cWWMnfSK.woff2",
-   "size": 21524,
-   "sha256": "8491a6d4f50e6ba9abc72b8439511cb1e11e2cf3447f7731b6ee73bd53b2ea0b"
-  },
-  {
    "name": "assets/IBMPlexSans-Italic-Latin1-D6ilVweT.woff2",
    "size": 22924,
    "sha256": "0a06b98143f3453b81f3c396241a01c6c4cff84c1a77bf0c75b18bd603018506"
@@ -175,61 +60,6 @@
    "name": "assets/IBMPlexSans-Italic-Pi-COJ9AKmU.woff2",
    "size": 7720,
    "sha256": "d2311fd41c15475f8af5d1f67449ae4244d8274478b4abb7a4afae776fa0748d"
-  },
-  {
-   "name": "assets/IBMPlexSans-Light-Cyrillic-BZNsP5Vs.woff2",
-   "size": 20392,
-   "sha256": "bfaae4de4be8d13ead2927a616153c666565df820d2996f06948ed5be831be51"
-  },
-  {
-   "name": "assets/IBMPlexSans-Light-Latin1-inJE14c2.woff2",
-   "size": 22240,
-   "sha256": "a21e7db1965d4c7af07213226fb11ccd2f61a87a0045ce1fed7cd22918431144"
-  },
-  {
-   "name": "assets/IBMPlexSans-Light-Latin2-C9IfqevB.woff2",
-   "size": 15544,
-   "sha256": "ad6000907c7d137a94a7da322040b115cc892773be3b07ae23a06c3ce9f4a1a8"
-  },
-  {
-   "name": "assets/IBMPlexSans-Light-Latin3-Dzanp4Xn.woff2",
-   "size": 7212,
-   "sha256": "d3a8d4f3d7ee7b2f8fe849bc668b216ada65c468f722a25dad4fac6e20b5c5d0"
-  },
-  {
-   "name": "assets/IBMPlexSans-Light-Pi-Wq6RJxSB.woff2",
-   "size": 7624,
-   "sha256": "105c21ef78ec73a1da0e3415b457b5f9b184ec01777d4ec3454d3c3b56c64123"
-  },
-  {
-   "name": "assets/IBMPlexSans-LightItalic-Cyrillic-DRI38Xs8.woff2",
-   "size": 22336,
-   "sha256": "47ff88e3a94acabb14ebbdb12c15e5ccc3794666c4c27fdee444a94aee0da5a7"
-  },
-  {
-   "name": "assets/IBMPlexSans-LightItalic-Latin1-C2Ta4wwA.woff2",
-   "size": 24020,
-   "sha256": "bcaf43d12fd5dc0427f93049436de5b1c1c81c37901898917180ecac1532d35b"
-  },
-  {
-   "name": "assets/IBMPlexSans-LightItalic-Latin2-DMXpu7f7.woff2",
-   "size": 16212,
-   "sha256": "43bec4019758e549326d0fe060fe8d914a1cb47da06dc0686ae4cacc0536d208"
-  },
-  {
-   "name": "assets/IBMPlexSans-LightItalic-Latin3-CMAUmq7-.woff2",
-   "size": 7516,
-   "sha256": "0a8b58c04d4ab45de719d071fea64b3882667110ca1f5069ae574880a6f18e0e"
-  },
-  {
-   "name": "assets/IBMPlexSans-LightItalic-Pi-D3y-_wTf.woff2",
-   "size": 8040,
-   "sha256": "8bbd96edacc6f6275dbf3c0f12f759bb4192b4991e9da358a17841f58d1734e6"
-  },
-  {
-   "name": "assets/IBMPlexSans-Regular-Cyrillic-C5X9L19Z.woff2",
-   "size": 20056,
-   "sha256": "23bfb7e9081dd8b2a312ef808b6775e7fca15410d6142612452954693e8ea898"
   },
   {
    "name": "assets/IBMPlexSans-Regular-Latin1-BUjEsRx4.woff2",
@@ -252,11 +82,6 @@
    "sha256": "1487059829a180f975627e473acc81ff22c2c0faf1da09b314c27eeb41b7f2e4"
   },
   {
-   "name": "assets/IBMPlexSans-SemiBold-Cyrillic-92PWFvQi.woff2",
-   "size": 21152,
-   "sha256": "b992c62cfae2988a51d062c61c1c22f828248f76b421e32cf7f3b604450ddc5f"
-  },
-  {
    "name": "assets/IBMPlexSans-SemiBold-Latin1-CIhZjzyK.woff2",
    "size": 22260,
    "sha256": "fff0ab3a88b0b4aa0b693e4f0201359a15183b08e3fa5696d1918d8f0ade8ad5"
@@ -277,39 +102,14 @@
    "sha256": "768421433d850d3a30118dddf05972625d99ee49bc32c5a8fd26bbe020c4d0f9"
   },
   {
-   "name": "assets/IBMPlexSans-SemiBoldItalic-Cyrillic-OiGOilnu.woff2",
-   "size": 22364,
-   "sha256": "08a638e28e9d127c15e0383140080bbd1458e6ea9fa92b8be9ca877e537e7056"
+   "name": "assets/index-DQBSO4hN.css",
+   "size": 560294,
+   "sha256": "d0653add269d79de8c289fb27dd82c9662252ef5d3c61c706518fef21d721452"
   },
   {
-   "name": "assets/IBMPlexSans-SemiBoldItalic-Latin1-Dar2sbTJ.woff2",
-   "size": 23560,
-   "sha256": "b568cee0803786bc0d8a96cebff40277863bab0a36fcc6d31b05e531e3970b66"
-  },
-  {
-   "name": "assets/IBMPlexSans-SemiBoldItalic-Latin2-COiqB-bN.woff2",
-   "size": 16192,
-   "sha256": "be87870794a547ad901a28f8b191aa19f2a6718ff5ee18db42ddc2ebdb70c2f8"
-  },
-  {
-   "name": "assets/IBMPlexSans-SemiBoldItalic-Latin3-D2LbChAr.woff2",
-   "size": 7472,
-   "sha256": "77af27f1074f553a049e2269eb0dd47e103d0b667bdf960b71070fb8c07382ac"
-  },
-  {
-   "name": "assets/IBMPlexSans-SemiBoldItalic-Pi-BGgNlM4X.woff2",
-   "size": 7956,
-   "sha256": "48398d3e8c9da24663a80fa83d2075972eb0f09b5696420cc0cd0a4190a001bb"
-  },
-  {
-   "name": "assets/index-Cl9jXLKg.css",
-   "size": 574326,
-   "sha256": "3b24377f5e1f6eafaabbd80fc70b867a10fc503577de2244442586747e26a43e"
-  },
-  {
-   "name": "assets/index-DSsFP_on.js",
-   "size": 1185976,
-   "sha256": "4afc764ad98ff981645e707a791d29c4e6e1c56452999cdceb89b075930f3325"
+   "name": "assets/index-D_HnCLX3.js",
+   "size": 1184223,
+   "sha256": "b5aaba4b1c639a8e82985c45138ad3258c9ce2478722bb373f8d7bf54ab83718"
   },
   {
    "name": "favicon.svg",
@@ -319,12 +119,12 @@
   {
    "name": "index.html",
    "size": 603,
-   "sha256": "6205dd10d61a4e91f95c33394df3b10d2a3940e8be440f1dc2d91620572885b6"
+   "sha256": "787579914371cdf35dad0f7ac0e284941dc77fba344d7ff4fc419132548fd50d"
   },
   {
    "name": "third-party-licenses.txt",
-   "size": 180503,
-   "sha256": "60c82a699eef8b25fa606fe30ba81b5b883997106beaffba571c6f69122002d7"
+   "size": 180504,
+   "sha256": "4432cf1ff2977fa8ccd0139f76ce935399a4044c35bfaeed4e3c0c8b180c3dd5"
   }
  ]
 }

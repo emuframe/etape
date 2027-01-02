@@ -170,7 +170,7 @@ def months(text):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
     parser.add_argument('--config', default=os.environ.get('ETAPE_CONFIG') or None,
                         help='the server\'s configuration file (default: ETAPE_CONFIG)')
     sub = parser.add_subparsers(dest='action', required=True)

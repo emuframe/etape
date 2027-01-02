@@ -1,6 +1,6 @@
 # Emuframe Tape Server (ETAPE): limites conocidos de la beta
 
-Lo que ETAPE 0.1.9 no hace todavia, lo que no esta medido y lo que hay que
+Lo que ETAPE 0.1.10 no hace todavia, lo que no esta medido y lo que hay que
 saber antes de ponerlo delante de trabajo real.  Cada punto dice que pasa,
 que hacer y donde esta el detalle.  ETAPE no es un producto de IBM: IBM no
 lo soporta ni lo respalda (`ETAPE_ZOS_INTERFACES.md`, 4).
@@ -138,6 +138,12 @@ English: `ETAPE_BETA_LIMITS.en.md`.
   uno sirve 128 activaciones y se reutiliza mientras no cambien el build
   ni los rangos de unidades.  Con mas de 1 MB, `ETAP573W`: planificar un
   IPL (`INSTALL.md`, 2.1).
+- **Unos 3,1 MB de ECSA fija hasta el IPL** con cada version de ETAPE que
+  cambia su canal virtual, desde el primer ACTIVATE de esa version: los de
+  la anterior se quedan, por si una E/S de entonces los usa, y sirven otra
+  vez si se vuelve a ella.  Y **1 MB de ECSA paginable** cada vez que
+  cambian los rangos de unidades.  Si se instalan
+  varias versiones entre dos IPL, contarlo en el `CSA` de IEASYSxx.
 - **Unos 290 KB de CSA y 128 MB del comun de 64 bits hasta el IPL** cada
   vez que una STC muere y el ACTIVATE siguiente no puede probar que su E/S
   ha acabado (`ETAP454W DEAD INSTANCE ABANDONED`): una E/S aun en curso
@@ -191,6 +197,13 @@ English: `ETAPE_BETA_LIMITS.en.md`.
   sustituirlo.  Si un trabajo reescribe una cinta desde el principio, sus
   ficheros de antes casi nunca vuelven: el OPEN ya confirma las etiquetas
   nuevas, como en una cinta real (`ETAPE_ADMIN_GUIDE.md`, 6.5).
+- **Un fichero nuevo en una cinta muy grande, como su primer uso tras reiniciar el
+  servidor.**  La primera vez que una cinta se monta tras un arranque, el servidor
+  la lee entera, y el OPEN de un fichero nuevo espera a esa lectura, escriba lo que
+  escriba el trabajo.  Con una cinta de decenas de GB, si la lectura pasa de unos 7
+  minutos, z/OS no espera: el trabajo falla y el volumen queda retenido (`DIRTY`),
+  para volver a su ultimo fichero bueno (`ETAPE_ADMIN_GUIDE.md`, 6.5).  `DISP=MOD`
+  no espera a esa lectura: su limite es el de la copia (misma guia, 4.3.2).
 - **La hora UTC de z/OS y la del servidor tienen que ser la misma**, con
   dos minutos de margen, si hay librerias de RMM.  Un z/OS con el reloj TOD
   en hora local pide un cambio en `SCRDELTA` y `SCRFULL`

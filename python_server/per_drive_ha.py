@@ -37,9 +37,12 @@ n-1 VERIFIED, k RETAINED) and journals both lines (ha.takeover).
 OwnedFileGuard is the owned-file guard of HA2_DESIGN 4.3 (thread
 etape-ha-guard).  tool_epoch() is the offline tools' epoch (HA2_DESIGN 1.5).
 check_unleased() is the other side of F1: a server without "ha" does not
-start on a store whose lease a node holds.
+start on a store whose lease a node holds.  Each side looks again once what
+it takes is in the store, its epoch (Holder.start) or its folder locks
+(still_unleased): of two that start at once, one sees the other at least.
 """
 import contextlib
+import errno
 import hashlib
 import json
 import logging
@@ -57,7 +60,7 @@ import per_drive_lab
 import per_drive_reading as reading
 from per_drive_drain import FRESH_STANDBY
 from per_drive_lease import (EpochTaken, HeldElsewhere, Lease, LeaseError, Times,
-                             lease_directory, look_newest, watch_counter)
+                             lease_directory, look_epoch, look_newest, watch_counter)
 from per_drive_ownership import folder_lock_held
 from per_drive_storeid import store_identity
 
@@ -219,14 +222,24 @@ def node_identity(node_dir):
     return text
 
 
-def refuse_folder_locks(libraries):
+# A node that starts tries each lock for an instant; a server keeps it.
+LOCK_TRIES, LOCK_EVERY = 1.0, 0.05      # seconds
+
+
+def refuse_folder_locks(libraries, tries=0.0):
     """Review of S3, F1: an HA server never shares a store with a server
     without "ha".  Before the store identity and the epoch (nothing of the
     store written yet) every library's FolderLock is tried once and let go;
-    one held is NotTheHolder (exit 75)."""
+    one held is NotTheHolder (exit 75).  And once more when the epoch is
+    made, before anything else is written: then each for `tries` seconds, or
+    two nodes that start together would both go."""
     for library in libraries:
+        limit = time.monotonic() + tries
         try:
             held = folder_lock_held(library.tape_directory)
+            while held and time.monotonic() < limit:
+                time.sleep(LOCK_EVERY)
+                held = folder_lock_held(library.tape_directory)
         except OSError as exc:
             raise HaRefused(f'LIBRARY {library.name}: ITS FOLDER LOCK CANNOT BE TRIED '
                             f'({type(exc).__name__}: {exc})') from None
@@ -252,6 +265,17 @@ class LeaseHeld(Exception):
 WATCH_MAX_HEARTBEAT = 60.0      # seconds: a record's H past this is not waited for
 
 
+def _fresh(look, *what):
+    """(one of the looks of per_drive_lease at an epoch, whether it was
+    unbuffered): a folder may have no unbuffered I/O."""
+    seen = look(*what, direct_io=True)
+    if seen.record is None and not seen.torn and seen.error:
+        plain = look(*what, direct_io=False)
+        if plain.record is not None or plain.torn or plain.missing:
+            return plain, False
+    return seen, True
+
+
 def check_unleased(libraries, emit=None, late=False, sleep=None):
     """Review of S3, F1: a server without "ha", before anything of the store
     is written (FolderLock, ledgers).  A library with no etape-state/lease
@@ -264,20 +288,20 @@ def check_unleased(libraries, emit=None, late=False, sleep=None):
     brought it back may have silenced the node too, so only RELEASED, or a
     new start, takes it: LeaseHeld for the others (silent).  RELEASED is then
     no warning: it is asked again at every try.
-    sleep: between two reads of a counter."""
+    sleep: between two reads of a counter.
+    What it gives is for still_unleased(): {each library: its newest epoch, or
+    None}."""
     emit = emit or emit_json
+    known = {}
     for library in libraries:
         directory = lease_directory(library.tape_directory)
+        known[library.name] = None
         if reading.absent(directory):           # an OSError: its folder does not say
             continue
-        direct_io = True
-        seen = look_newest(directory, direct_io=True)
+        seen, direct_io = _fresh(look_newest, directory)
         if seen.epoch is None:
             continue                            # a lease folder with no epoch
-        if seen.record is None and not seen.torn and seen.error:
-            plain = look_newest(directory, direct_io=False)   # no unbuffered I/O here
-            if plain.record is not None or plain.torn:
-                direct_io, seen = False, plain
+        known[library.name] = seen.epoch
         record = seen.record
         if record is not None and record['state'] == 'RELEASED':
             if not late:
@@ -286,7 +310,7 @@ def check_unleased(libraries, emit=None, late=False, sleep=None):
         heartbeat = Times().heartbeat if record is None else float(record['h'])
         watch = watch_counter(directory, 2 * min(heartbeat, WATCH_MAX_HEARTBEAT) + 1.0,
                               direct_io=direct_io, sleep=sleep)
-        epoch = watch['epoch'] or seen.epoch
+        known[library.name] = epoch = watch['epoch'] or seen.epoch
         node = watch['node'] or (record['node'] if record is not None else 'UNKNOWN')
         if watch['advances'] and watch['state'] != 'RELEASED':
             raise LeaseHeld(library.name, epoch, node)
@@ -298,6 +322,37 @@ def check_unleased(libraries, emit=None, late=False, sleep=None):
             _lease_warning(emit, library, epoch, node, verdict, watch)
         elif verdict != 'RELEASED':
             raise LeaseHeld(library.name, epoch, node, silent=True)
+    return known
+
+
+def still_unleased(libraries, known):
+    """What a server without "ha" asks again with its folder locks held, and
+    before it opens a ledger: a node that began after check_unleased() (known:
+    what that gave) may have found those locks free.  LeaseHeld: there is a
+    newer epoch, and it is not RELEASED.  OSError: it is not known.
+    Nothing is waited for: a node that begins from now on finds the locks, and
+    goes (Holder.start).  One that finds a lock free because the connection of
+    this server was lost is seen by its owner record (per_drive_owner)."""
+    for library in libraries:
+        directory = lease_directory(library.tape_directory)
+        seen = None if reading.absent(directory) else _fresh(look_newest, directory)[0]
+        # An SMB client may give the listing of some seconds ago, or say that
+        # the folder is not there yet; a file that is opened by its name is
+        # asked of the file server (Lease.superseded).
+        while True:
+            after, _ = _fresh(look_epoch, directory, (seen and seen.epoch or 0) + 1)
+            if after.missing:
+                break
+            seen = after
+            if seen.record is None:
+                break
+        if seen is None or seen.epoch == known.get(library.name):
+            continue
+        if seen.record is None and not seen.torn:
+            raise OSError(errno.EIO, seen.error)
+        if seen.record is None or seen.record['state'] != 'RELEASED':
+            raise LeaseHeld(library.name, seen.epoch,
+                            'UNKNOWN' if seen.record is None else seen.record['node'])
 
 
 def _lease_warning(emit, library, epoch, node, verdict, watch):
@@ -385,6 +440,14 @@ class Holder:
         fence.install(self.lease, self.on_trip)
         if fence.tripped() is not None:             # a trip before the install
             self.on_trip(fence.tripped())
+        try:
+            # A server without "ha" that looked for an epoch before this one
+            # was there may have its folders by now: one that looks from now on
+            # sees it (still_unleased).
+            refuse_folder_locks(self.config.libraries, LOCK_TRIES)
+        except (NotTheHolder, HaRefused):
+            self._give_back()
+            raise
         self.emit({'event': 'ha_epoch', 'epoch': self.epoch, 'node': self.node,
                    'node_id': self.node_id, 'store': store, 'state': 'STARTING',
                    'from': self.lease.came_from, 'times': self.ha.times.describe(),
@@ -395,12 +458,31 @@ class Holder:
                              daemon=True).start()
         return self
 
+    def _give_back(self):
+        """The epoch of a start that ends before anything was written under it.
+        RELEASED says that nothing is pending, and this one can say so only
+        when the epoch before it did, or there was none: else it ends as one
+        whose server crashed, and who comes after waits as for that one."""
+        fence.finish()
+        if self.lease.came_from['how'] not in ('first', 'released'):
+            return
+        try:
+            self.lease.release()
+        except LeaseError as exc:
+            logging.warning('ETAPE HA: EPOCH %d NOT RELEASED: %s', self.epoch, exc)
+
     def held(self):
-        """Step 4: the server listens; the record says HELD."""
+        """Step 4: the server listens; the record says HELD, or will at the next
+        beat when its write failed.  False: the permit had lapsed, and the fence
+        ends this server: it says nothing of an epoch that it has not."""
         if not self.lease.set_state('HELD'):
+            lapsed = self.lease.lapsed
             logging.warning('ETAPE HA: STATE HELD NOT WRITTEN FOR EPOCH %d: %s', self.epoch,
-                            self.lease.last_error)
+                            'THE PERMIT HAD LAPSED' if lapsed else self.lease.last_error)
+            if lapsed:
+                return False
         self.emit({'event': 'ha_held', 'epoch': self.epoch, 'node': self.node})
+        return True
 
     def announce(self, verified, retained, journal=None):
         """S6 (HA2_DESIGN 4.1): after HELD, an operator's take-over says what

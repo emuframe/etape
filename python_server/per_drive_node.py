@@ -691,11 +691,18 @@ class Node:
 
     # -- what the routes read ----------------------------------------------
     def mine(self):
-        child = self.child
+        """Who this node is now.  A server that has ended is a restart
+        pending until the control loop has set what follows, and the loop
+        sets that before it takes away what was (child_ended, evaluate): the
+        line that the end cut comes back at once, and is held, not refused."""
+        while True:                     # the two of one moment
+            child, restarting = self.child, self.restart_at is not None
+            if child is self.child:
+                break
         alive = child is not None and child.proc.poll() is None
         return Mine(self.node_id, child.epoch if alive else None,
-                    self.restart_at is not None, self.server, self.pace['hold_unit'],
-                    alive and self.releasing == child.epoch)
+                    restarting or (child is not None and not alive), self.server,
+                    self.pace['hold_unit'], alive and self.releasing == child.epoch)
 
     def route(self, line, epoch=None):
         if line == 'peer':
@@ -1189,8 +1196,8 @@ class Node:
             return
         self._lease_known('loop')
         failure, refused = self.restart_failure and pending, self.restart_refused and pending
-        if pending:
-            self.restart_at, self.restart_failure, self.restart_refused = None, False, False
+        if pending:                     # (restart_at stays until what follows is set: mine())
+            self.restart_failure, self.restart_refused = False, False
         rule = start_rule(seen, self.node_id)
         if rule == 'restart' and (refused or not pending):
             # Its own epoch, not released, and no restart was due for it
@@ -1213,6 +1220,8 @@ class Node:
             # that serves a newer one ends the abstention).
             tried = (self.last_child or {}).get('epoch', (seen.epoch or 0) + 1)
             self._abstain(now, tried - 1)
+        if rule == 'standby' or refused:
+            self.restart_at = None
         if rule == 'standby':
             self.emit({'event': 'node_standby', 'node': self.node, 'epoch': seen.epoch,
                        'holder': seen.record['node'] if seen.record else None})
@@ -1220,10 +1229,25 @@ class Node:
         if refused:
             return
         self.spawn((seen.epoch or 0) + 1, counted=failure)
+        self.restart_at = None
 
     def child_ended(self, child, rc):
+        try:
+            self._after_child(child, rc)
+        finally:
+            self.child = None           # last, when what follows is set: mine()
+
+    def _after_child(self, child, rc):
+        """What follows the end of the server: a restart, an abstention or
+        neither."""
         now = clock()
-        self.child = None
+        try:
+            # What it did not take of the last command stays in the buffer:
+            # Python would write it again when the pipe goes, and put a
+            # traceback in the log.
+            child.proc.stdin.close()
+        except (OSError, AttributeError):       # (_Failed has no pipe)
+            pass
         self.last_child = {'epoch': child.epoch, 'pid': child.proc.pid, 'rc': rc,
                            'seconds': round(now - child.started, 3)}
         self.emit({'event': 'node_child_exit', 'node': self.node, **self.last_child})
@@ -1232,8 +1256,8 @@ class Node:
             # S6: the take-over's server ended; its node is no longer TAKING.
             self.taking = None
             last = self.takeover_last
-            if last is not None and last.get('epoch') == child.epoch and last.get(
-                    'result') in ('STARTED', 'SERVING'):
+            if (last is not None and last.get('epoch') == child.epoch
+                    and last.get('result') == 'STARTED'):
                 last.update(result='ENDED', rc=rc)
         if self.stopping:
             return
@@ -1427,10 +1451,8 @@ class Node:
         if self.maintenance:
             return f'NODE {self.node} IS IN MAINTENANCE'
         state = self.state()
-        if state != 'STANDBY':
+        if state != 'STANDBY':          # (RESTARTING: also when its server has just ended)
             return f'NODE {self.node} IS {state}'
-        if self.child is not None:
-            return f'THE SERVER OF NODE {self.node} HAS JUST ENDED: ASK AGAIN'
         return None
 
     def _takeover(self, down, powered_off, operator):
@@ -1538,14 +1560,16 @@ class Node:
             self.taking = note
             self._write_ask('TAKING', self.view, clock())
             self.spawn(epoch, counted=False, takeover=note)
-        took = takeover_text(self.node, epoch, note)
+            # Under the lock: the control loop marks this attempt ENDED when
+            # it sees the end of its server.
+            took = takeover_text(self.node, epoch, note)
+            attempt.update(result='STARTED', epoch=epoch, text=took, warnings=warnings)
+            self.takeover_last = attempt
         logging.warning('%s', took)
         for warning in warnings:
             logging.warning('ETAPE HA: TAKEOVER WARNING: %s', warning)
         self.emit({'event': 'ha_takeover', 'node': self.node, 'epoch': epoch, 'from': note,
                    'warnings': warnings})
-        attempt.update(result='STARTED', epoch=epoch, text=took, warnings=warnings)
-        self.takeover_last = attempt
         return 202, {'node': self.node, 'epoch': epoch, 'from': note, 'answer': took,
                      'warnings': warnings, 'checks': checks}
 
@@ -1612,7 +1636,7 @@ class Node:
         child = self.child
         if (view.get('result') == 'STARTED' and child is not None
                 and child.epoch == view.get('epoch') and holds(self.view, self.mine())):
-            last['result'] = view['result'] = 'SERVING'
+            view['result'] = 'SERVING'      # in the answer only: the loop may have said ENDED
         return view
 
     # -- the stop ---------------------------------------------------------
@@ -2078,7 +2102,9 @@ def _follow_node(base, token, epoch, ident, end):
     """The drain of `epoch` (its id `ident`), by the node's GET: released
     (its record RELEASED, or a newer epoch: the other node may take it
     within one look), then the node that serves the next epoch; or its
-    answer (EXPIRED)."""
+    answer (EXPIRED).  A newer epoch that did not come from a release (its
+    server lost the permit, or ended, while it drained) is no release; that of
+    a tool is one, for a tool takes only an epoch that was released."""
     released = None
     while time.monotonic() < end:
         time.sleep(1.0)
@@ -2090,6 +2116,12 @@ def _follow_node(base, token, epoch, ident, end):
         mine = drain.get('id') == ident and drain.get('epoch') == epoch
         if released is None:
             newer = record.get('epoch', 0) > epoch
+            origin = (record.get('from') or {}) if newer else {}
+            if origin.get('epoch') == epoch and origin.get('how') not in ('released', 'tool'):
+                print(f'ETAPE HA: EPOCH {epoch} WAS NOT RELEASED: NODE {record.get("node")} TOOK '
+                      f'EPOCH {record["epoch"]} ({str(origin.get("how")).upper()})',
+                      file=sys.stderr)
+                return 1
             if (record.get('epoch') == epoch and record.get('state') == 'RELEASED') or newer:
                 released = True
                 to = record.get('to') if record.get('epoch') == epoch else drain.get('to')

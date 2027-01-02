@@ -16,11 +16,15 @@ folder is looked at when a request comes, at most every LOOK_SECONDS.
 - A text file that git gave other line endings (core.autocrlf) is served as
   it was built: without them it is the one the manifest names, byte for
   byte.
+- A text file has a gzip copy too, when it is smaller, for a request that
+  takes it.  It is made from the bytes in memory, once for each build and in
+  a thread of its own: until it is there the file goes as it is.
 
 The manifest is no signature: it guards from a half made copy, not from who
 may write in the folder.  Nothing here fails a server: with no web to serve,
 /ui/ says why (404) and the log has the detail.
 """
+import gzip
 import hashlib
 import json
 import logging
@@ -38,6 +42,11 @@ LIMIT = 64 << 20            # bytes of a build
 FILES = 5000
 LOOK_SECONDS = 2.0
 TOLD = 5                    # names given in the log
+TEXT = frozenset(('.css', '.html', '.js', '.json', '.map', '.mjs', '.svg', '.txt'))
+PACKER = 'etape-web-gzip'   # the thread that makes the gzip copies
+ACCEPTED = 1000             # characters of Accept-Encoding that are read; a browser sends some 30
+# A weight of Accept-Encoding that is not zero (RFC 9110, 12.4.2).
+WEIGHT = re.compile(r'1(?:\.0{0,3})?|0\.(?!0+$)[0-9]{1,3}')
 NOT_BUILT = 'The web is not built (web/dist)'
 NOT_WHOLE = 'The web is not complete: see the log of the server'
 # What the index names of its own web (Vite's base is /ui/).
@@ -141,23 +150,52 @@ def _read_unlisted(folder):
     return files
 
 
+def takes_gzip(fields):
+    """Whether a request with these Accept-Encoding fields (a list, or None)
+    takes gzip: by its name, or as "*" when it is not named.  With no field,
+    or with a weight that does not read, it is not sent: anyone takes the
+    file as it is.  Nor with more than ACCEPTED characters: /ui/ asks for no
+    token, and a megabyte of commas would cost seconds of the process that
+    serves the tapes."""
+    fields = ','.join(fields or ())
+    if len(fields) > ACCEPTED:
+        return False
+    takes = {}
+    for one in fields.lower().split(','):
+        coding, *parameters = (part.strip() for part in one.split(';'))
+        weights = [value.strip() for name, _, value in (p.partition('=') for p in parameters)
+                   if name.strip() == 'q']
+        takes[coding] = all(WEIGHT.fullmatch(weight) for weight in weights)
+    return takes.get('gzip', takes.get('*', False))
+
+
+def _pack(files, packed):
+    """Into `packed`, the gzip copy of each text file that is smaller so."""
+    for name, data in files.items():
+        if name not in packed and PurePosixPath(name).suffix.lower() in TEXT:
+            made = gzip.compress(data, 9, mtime=0)
+            if len(made) < len(data):
+                packed[name] = made
+
+
 class WebFiles:
     """The web of a folder, for the management API."""
 
     def __init__(self, folder):
         self.folder = Path(folder).resolve()
-        self._web = {}, {}                              # (the build, the assets before it)
+        # (the build, the assets before it, {name: gzip copy} of both)
+        self._web = {}, {}, {}
         self._taken = None                              # the _mark of its manifest
         self._why, self._told, self._next = NOT_BUILT, None, 0.0
         self._lock = threading.Lock()
         self._look(start=True)
 
     def get(self, name):
-        """(name, bytes) of the file a request under /ui/ is for (the app's
-        own routes, with no dot, are its index), or None.  WebNotServed when
-        there is no web."""
+        """(name, bytes, its gzip copy or None) of the file a request under
+        /ui/ is for (the app's own routes, with no dot, are its index), or
+        None.  WebNotServed when there is no web."""
         self._look()
-        files, before = self._web
+        files, before, packed = self._web
         if not files:
             raise WebNotServed(self._why)
         if '..' in re.split(r'[\\/]', name):
@@ -165,8 +203,8 @@ class WebFiles:
         path = PurePosixPath(name)
         for found in (files, before):
             if str(path) in found:
-                return str(path), found[str(path)]
-        return None if '.' in path.name else (INDEX, files[INDEX])
+                return str(path), found[str(path)], packed.get(str(path))
+        return None if '.' in path.name else (INDEX, files[INDEX], packed.get(INDEX))
 
     def _look(self, start=False):
         """Takes the build in the folder if it is another one and whole; one
@@ -201,17 +239,27 @@ class WebFiles:
             if mark == self._taken:
                 return
             files, endings = read_build(self.folder)
-        current, before = self._web
+        current, before, packed = self._web
         if files != current:
             if current:
                 before = {name: data for name, data in current.items()
                           if name.startswith(ASSETS) and name not in files}
                 logging.warning('ETAPE web: another build is served now (%d files)', len(files))
-            self._web = files, before
+            packed = {name: packed[name] for name in before if name in packed}
+            self._web = files, before, packed
+            self._start_packing({**before, **files}, packed)
         self._taken, self._told = mark, None
         if endings:
             logging.warning('ETAPE web: the line endings of %s were changed (git core.autocrlf?); '
                             'served as they were built', _some(endings))
+
+    def _start_packing(self, files, packed):
+        """Not here: the server that starts, or the request that looked,
+        would wait for it."""
+        try:
+            threading.Thread(target=_pack, args=(files, packed), name=PACKER, daemon=True).start()
+        except RuntimeError as exc:                     # no more threads: served as they are
+            logging.warning('ETAPE web: served without compression (%s)', exc)
 
     def _tell(self, why):
         """In the log once, and to who asks when there is no web."""

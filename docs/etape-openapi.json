@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "ETAPE management API",
-    "version": "0.1.9",
+    "version": "0.1.10",
     "description": "The management API of the ETAPE virtual tape server.\n\nTimes are ISO 8601, in UTC with Z.  An object may have keys that are not here, and a text whose values are listed (x-extensible-enum) may have another one: a client has to take both.  x-etape-permission is the one that a user needs; \"self\": any user; \"none\": no credential."
   },
   "servers": [
@@ -8147,7 +8147,7 @@
                 "off"
               ]
             },
-            "description": "The parts that are null because they are not known now, by name, and why: library, it is not in service; folder and journal, its folder does not answer or cannot be read; busy, others were asking for the same, and to ask again is enough; permission, who asks may not see it; off, the server does not do it."
+            "description": "The parts that are null because they are not known now, by name, and why: library, it is not in service; folder and journal, its folder does not answer or cannot be read; busy, there was no time left to look at it, for others were asking or another folder took it, and to ask again is enough; permission, who asks may not see it; off, the server does not do it."
           }
         },
         "required": [

@@ -28,7 +28,7 @@ import per_drive_writepoint
 from etape_server import AWSTape, TapeBlock
 from per_drive_durability import (EvidenceAborted, Ledger, RecoveryRequired, forget_evidence, gone,
                                   image_evidence, record_evidence, shared_identity)
-from per_drive_layout import STATE_DIR, ledger_path, state_path
+from per_drive_layout import STATE_DIR, state_path
 from per_drive_publication import publish_committed
 from per_drive_ownership import (FolderLock, OwnershipCatalog, OwnershipError, RecallNeeded,
                                  UntouchedError, unit_key)
@@ -435,7 +435,9 @@ class PerDriveStore:
             return False                # an order has it, or this check in another thread
         free = False
         self._moved.pop(volume, None)
-        beat = self._reading[volume] = progress.current() or progress.Beat()
+        beat = progress.current() or progress.Beat()
+        with self._condition:
+            self._reading[volume] = beat
         try:
             with progress.watched(beat):
                 ledger = Ledger(self.directory, volume)
@@ -476,7 +478,10 @@ class PerDriveStore:
             raise
         finally:
             self.catalog.end_retained(volume, free)
-            self._reading.pop(volume, None)
+            with self._condition:
+                # Another thread may have begun to read it since: that sign is its own.
+                if self._reading.get(volume) is beat:
+                    del self._reading[volume]
         self._forget_unread(volume)
         if free:
             logging.warning('ETAPE %s is free again: its image was read and is the committed one',
@@ -556,14 +561,19 @@ class PerDriveStore:
         read now, or its reading has stopped."""
         end, begun = time.monotonic() + self.READ_WAIT, False
         while volume in self._unread:
+            # Before its failure: one that fails between the two still counts as
+            # read, and its failure is found at the next look.
+            reads = self.readings.reads(volume)
             failed = self.readings.failure(volume, self.READING_STALLS / 2)
             if failed is not None:
                 raise failed
             if self._goes_on(volume) is False:
                 raise self._not_yet(volume)
-            if volume not in self._reading and not self.readings.reads(volume):
-                if begun:
+            if volume not in self._reading and not reads:
+                if begun and (self.readings.stop.is_set() or not self.catalog.left(volume)):
                     return False            # an order has it: the mount waits for that
+                # Else nobody does: another mount was told of its failure, or
+                # the monitor's reading failed.  Again, and not in the mount.
                 try:
                     self.readings.begin(volume)
                 except OSError as exc:
@@ -677,6 +687,7 @@ class PerDriveStore:
                     tape.write_through = None
                     tape.write_first, tape.write_note = None, None
                     tape.write_marked = tape.write_tried = tape.request_failed = False
+                    tape.held_back = False
                     ledger.append('MOUNTED', evidence, owner)
                     try:
                         self._validate_vol1(tape, volume)
@@ -755,24 +766,29 @@ class PerDriveStore:
         known now (its folder does not answer, or the volume waits to be read
         since it did not, D206); a RMM told 'retained' takes a good volume
         out of its scratch."""
-        entry = self.catalog.snapshot().get(volume)
-        if entry is not None:
-            if (volume in self._unread
-                    and self._unreadable.get(volume, 0) < self.UNREADABLE_AFTER):
-                raise OSError(errno.EIO, f'{volume}: ITS FOLDER CANNOT BE READ YET')
-            return entry['recovery_required']
-        for again in (True, False):
+        looks = 2               # again what refuses it: that may have ended meanwhile
+        while looks:
+            waited = volume in self._unread
+            entry = self.catalog.snapshot().get(volume)
+            if entry is not None:
+                if (self._unreadable.get(volume, 0) < self.UNREADABLE_AFTER
+                        and volume in self._unread):
+                    raise OSError(errno.EIO, f'{volume}: ITS FOLDER CANNOT BE READ YET')
+                if waited and volume not in self._unread:
+                    continue              # its reading has ended since: what it left
+                return entry['recovery_required']
+            looks -= 1
             try:
                 latest = Ledger(self.directory, volume).latest
-                break
+                if latest is None or latest['state'] == 'CLEAN':
+                    return False          # else a mount may have taken it since
             except OSError as exc:
                 if isinstance(exc, fence.Fenced) or not self._folder_answers():
                     raise
-                if not again:             # the folder answers: it is this file
-                    return True
+                # The folder answers: it is this file, if it is so twice.
             except Exception:             # damaged: refused at its mount
-                return True
-        return latest is not None and latest['state'] != 'CLEAN'
+                pass
+        return True
 
     def mounted(self, volume):
         """D98 (#360): a live session has volume mounted now (any mode; a
@@ -1243,7 +1259,8 @@ class PerDriveStore:
         (ready: the one that _before_first opened): the end of VOLSER.aws for
         an append, else a candidate image.  The tail waits in memory (as
         before design 62) only while the mount's PrefixHasher is still
-        computing the committed image's hash."""
+        computing the committed image's hash, and the job with it once it is
+        long (_wt_open)."""
         blocks = tape.blocks
         if not isinstance(blocks, aws_index.IndexedBlocks) or not blocks.tail:
             return
@@ -1267,7 +1284,7 @@ class PerDriveStore:
                 self._wt_adopt(blocks, wt)
             fence.under_lock(wt.path, lambda: self._wt_put(wt, blocks))
             blocks.persisted = len(blocks.index)
-            blocks.tail = []
+            blocks.tail, blocks.waiting = [], 0
             self._wt_forget_reads(blocks)
         except BaseException:
             self._wt_abandon(volume, tape)
@@ -1393,6 +1410,18 @@ class PerDriveStore:
                                        f'{exc.strerror or exc}') from exc
             raise
 
+    # What a job appends waits in memory for the hash of its tape, which is
+    # read whole for it: gigabytes, with a tape of gigabytes in a folder that
+    # is no faster than the job.  Once WAITING bytes do, each write waits
+    # HASH_WAIT seconds for that hash before it is answered: its job goes on,
+    # slowly.  Not for as long as the hash takes: a request can say that it
+    # goes on for some seven minutes (per_drive_loopback) and a big tape is
+    # read in more; z/OS would give the write up, and the tape with it.  And
+    # the session of a unit that was lost meanwhile has to end before its
+    # successor is refused (SUPERSEDE_WAIT, there).
+    WAITING = 64 << 20
+    HASH_WAIT = 10.0
+
     def _wt_open(self, volume, tape, ledger, at):
         """The destination of the first write since the commit, at record
         `at`, or None while the committed image's hash is not ready yet."""
@@ -1401,6 +1430,13 @@ class PerDriveStore:
         committed = ledger.latest['image']
         first = ledger.latest['state'] != 'DIRTY'
         if isinstance(hasher, aws_index.PrefixHasher):
+            if hasher.alive() and blocks.waiting >= self.WAITING:
+                if not tape.held_back:
+                    tape.held_back = True
+                    logging.info('ETAPE %s: %d MB of what its job writes wait in memory until the '
+                                 'tape has been read whole: the job writes slowly until then',
+                                 volume, blocks.waiting >> 20)
+                hasher.join(self.HASH_WAIT)
             if hasher.alive():
                 return self._wt_early_candidate(volume, tape, committed, at, first)
             self._settle_hash(tape)
@@ -1450,7 +1486,8 @@ class PerDriveStore:
                 or committed['size'] - index.offsets[at] > self.EARLY_REST):
             return None
         source, start = self.directory / committed['name'], index.offsets[at]
-        tape.committed_hash.cancel()
+        hasher = tape.committed_hash
+        hasher.cancel()
         tape.committed_hash = tape.committed_cut = None
         wt = self._wt_candidate(volume, tape, at, first)
 
@@ -1471,12 +1508,23 @@ class PerDriveStore:
             if not (wt.end == start and committed_with(wt.digest.copy(), start)
                     or committed_with(hashlib.sha256(), 0)):
                 raise RecoveryRequired('RECOVERY REQUIRED: committed image changed')
+            # The thread of that hash may still be in its last read, with the
+            # image open: on Windows the synchronize could not put this one in
+            # its place, and would leave a good tape to be recovered.  So would
+            # a refusal here, once the tape has something of its job: then the
+            # read may still come back before the synchronize.
+            hasher.join(self.HASH_ENDS)
+            if first and hasher.alive():
+                raise reading.unreached(source)
         except BaseException:
             self._drop(wt.path)
             raise
         return wt
 
     EARLY_REST = 64 << 20
+    # A read that has not come back is no progress: with what the copy may have
+    # been silent before it, less than the 60 s that z/OS waits.
+    HASH_ENDS = 20.0
 
     def _wt_candidate(self, volume, tape, upto, first):
         """A candidate image holding records [0, upto) of the tape, written

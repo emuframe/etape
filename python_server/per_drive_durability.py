@@ -74,10 +74,6 @@ def set_ha_identity(on):
     _HA_IDENTITY = bool(on)
 
 
-def ha_identity():
-    return _HA_IDENTITY
-
-
 # Design 145.4: the same identity for the files of a folder on network
 # storage, whose device number changes with every mount and whose ctime is
 # the other machine's: without it, a remount had every image read again.

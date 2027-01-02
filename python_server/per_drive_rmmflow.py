@@ -836,8 +836,8 @@ class RmmAgent:
     """Hands the STC one step at a time (RMMQ) and takes its result (RMMR);
     takes the operator's orders to replace a volume (order, cancel).
 
-    enabled False: every RMMQ answers 'nothing' (the PC guard still works;
-    never both at once).  Thread-safe: RMMQ/RMMR come on any unit session."""
+    enabled False: every RMMQ answers 'nothing', and the steps are left to the
+    operator.  Thread-safe: RMMQ/RMMR come on any unit session."""
 
     STEP_TIMEOUT = 120.0      # a step whose result has not come back
     LOOK_GAP = 60.0           # between two listings of one volume

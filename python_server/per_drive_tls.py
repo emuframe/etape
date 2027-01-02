@@ -415,10 +415,6 @@ class Stream:
         except (ssl.SSLEOFError, ssl.SSLZeroReturnError):
             return b''                  # a FIN, with the notice of TLS or without it
 
-    def holds(self):
-        """Whether something that came is still in the layer."""
-        return bool(self.incoming.pending or self.tls.pending())
-
     def send(self, view):
         """How many of these bytes were taken: all, or none (BlockingIOError)
         while the socket has not taken those before.  Taken is not sent: the

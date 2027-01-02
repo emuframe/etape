@@ -30,7 +30,10 @@
 # the lease of its store).
 #
 # Restart it without failing a job:
-#   sudo python3 /opt/etape/tools/etape_drain.py --config /srv/etape/etape.json restart
+#   sudo python3 /opt/etape/tools/etape_drain.py --token-file KEY restart
+# KEY is the file with an API key of a user with the role admin-seguridad (the
+# web, My API keys): the key that --config finds may not do it once there are
+# users.  With no users yet, --config /srv/etape/etape.json instead.
 # The server waits until no volume is mounted and ends with status
 # 80, which is no failure and starts it again after RestartSec=; z/OS waits
 # some 30 s for it.  ETAPE_SUPERVISOR= tells the server that somebody does it,

@@ -54,9 +54,9 @@ class LibraryConfiguration:
     # before its space is reclaimed; None (absent or null) = never.
     reclaim: ReclaimPolicy = ReclaimPolicy()
     # 32e (design 32.11): the server hands the STC the RMM steps of the
-    # retained volumes.  Off by default: the PC guard does them meanwhile,
-    # and never both at once.  rmm_pending_every: seconds between two looks
-    # at a volume waiting for RMM (the guard's 1800 by default).
+    # retained volumes.  Off by default: then nobody but the operator does
+    # them.  rmm_pending_every: seconds between two looks at a volume waiting
+    # for RMM.
     rmm_agent: bool = False
     rmm_pending_every: float = 1800.0
     # P21-4 (design 35): a durable sync appends only what is new to the

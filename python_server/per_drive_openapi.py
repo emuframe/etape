@@ -591,9 +591,9 @@ TEXTS = {
     'Cards.cards': 'One for each library that has a volume of that name.',
     'Card.unknown': 'The parts that are null because they are not known now, by name, and why: '
                     'library, it is not in service; folder and journal, its folder does not '
-                    'answer or cannot be read; busy, others were asking for the same, and to ask '
-                    'again is enough; permission, who asks may not see it; off, the server does '
-                    'not do it.',
+                    'answer or cannot be read; busy, there was no time left to look at it, for '
+                    'others were asking or another folder took it, and to ask again is enough; '
+                    'permission, who asks may not see it; off, the server does not do it.',
     'Card.use waiting': 'The mount of now, and those that wait for this volume.',
     'Card.older': 'The images that its library keeps in quarantine, the last first.',
     'Card.copies': 'Those in the cloud, the current one first.',

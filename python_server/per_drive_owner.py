@@ -4,7 +4,7 @@ The folder lock (per_drive_ownership.FolderLock) is of the file server that
 has the folder, and it goes with the connection: that machine restarted, or
 the network was cut for longer than it waits, and nothing here is told.  A
 second server, on another machine, then gets the lock, and both write the
-same tapes.  So, on network storage (with "ha" the lease does all this):
+same tapes.  So, on network storage:
 
 - the owner record, etape-state/.etape-owner.json: the start that has the
   folder (an id of its own, its machine and process) and whether it ended
@@ -20,6 +20,10 @@ same tapes.  So, on network storage (with "ha" the lease does all this):
 - D223: a write in the folder waits for a look when the last one is of FRESH
   seconds ago (per_drive_fence.own): after a silence, what waited for the
   folder goes on before the watch does, and the folder may be another's.
+
+With "ha" the lease does all this between the nodes.  A node leaves the owner
+record too (NodeClaim, D290), for a server without "ha" that lost its lock with
+the connection: it looks at this record, and not at the lease.
 """
 import datetime
 import errno
@@ -111,7 +115,8 @@ def _now():
 
 
 def text_of(record):
-    return (f'{record.get("host") or "?"}, process {record.get("pid") or "?"}, since '
+    node = f'node {record["node"]} of ' if record.get('node') else ''
+    return (f'{node}{record.get("host") or "?"}, process {record.get("pid") or "?"}, since '
             f'{record.get("time") or "?"}')
 
 
@@ -243,9 +248,9 @@ class Claim:
     def _write(self):
         fence.write_atomic(self.path, json.dumps(self.record, sort_keys=True).encode() + b'\n')
 
-    def take(self):
-        """This start has the folder: its record, and the watch.  OSError:
-        the record was not written."""
+    def _put(self):
+        """This start's record, over the one that it finds.  Whether the server
+        of that one may be alive."""
         try:
             self.found = self._read()
         except ValueError:                      # of whom, nobody can tell
@@ -254,8 +259,24 @@ class Claim:
         self._made = True
         self.seen = clock()
         self._write()
-        fence.own(self.directory, self.confirm)
         found = self.found
+        return found is not None and found.get('released') is not True and (
+            (found.get('host'), found.get('system'))
+            != (self.record['host'], self.record['system'])
+            or _runs(found.get('pid'), found.get('time')))
+
+    def _wait_for_it(self):
+        self.until = time.monotonic() + TAKE
+        logging.warning('ETAPE LIBRARY %s: the last server of %s (%s) did not end well, or is '
+                        'still there without the folder\'s lock: nothing is written for %g s, in '
+                        'which it stops if it is there', self.name, self.directory,
+                        text_of(self.found), TAKE)
+
+    def take(self):
+        """This start has the folder: its record, and the watch.  OSError:
+        the record was not written."""
+        lives = self._put()
+        fence.own(self.directory, self.confirm)
         if self.lock.fd is None:                # left(): the watch takes it when it is free
             self.until = time.monotonic() + TAKE
             self._said.add('lost')
@@ -263,16 +284,9 @@ class Claim:
                             'server still has its lock, of a connection that was lost.  Nothing '
                             'is written for %g s, in which another server would be seen; the '
                             'lock is taken when it is free', self.name, self.directory,
-                            text_of(found or {}), TAKE)
-        elif found is not None and found.get('released') is not True and (
-                (found.get('host'), found.get('system'))
-                != (self.record['host'], self.record['system'])
-                or _runs(found.get('pid'), found.get('time'))):
-            self.until = time.monotonic() + TAKE
-            logging.warning('ETAPE LIBRARY %s: the last server of %s (%s) did not end well, or '
-                            'is still there without the folder\'s lock: nothing is written for '
-                            '%g s, in which it would see this one and stop', self.name,
-                            self.directory, text_of(found), TAKE)
+                            text_of(self.found or {}), TAKE)
+        elif lives:
+            self._wait_for_it()
         self._thread = threading.Thread(target=self._watch, name=f'etape-owner-{self.name}',
                                         daemon=True)
         self._thread.start()
@@ -464,3 +478,27 @@ class Claim:
 
     def __exit__(self, *_):
         self.release()
+
+
+class NodeClaim(Claim):
+    """A node's: its owner record, with no lock and no watch.  The lease tells
+    it of another node, and no server without "ha" starts while it advances."""
+
+    def __init__(self, name, directory, node, epoch):
+        super().__init__(name, directory, None)
+        self.record.update(node=node, epoch=epoch)
+
+    def take(self):
+        # A node that was here before has been waited for with its lease.
+        if self._put() and 'epoch' not in self.found:
+            self._wait_for_it()
+        return self
+
+    def settle(self):
+        """Wait for the server without "ha" that had the folder, if it may be
+        alive.  The record may be another's afterwards, of one that began
+        meanwhile and saw the lease: that one goes, and the first too."""
+        if self.until is not None:
+            time.sleep(max(0.0, self.until - time.monotonic()))
+            self.until = None
+            self._sweep()

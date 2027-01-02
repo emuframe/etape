@@ -347,6 +347,7 @@ class Library:
         self.errors = {}            # kind of work: the error it goes on giving
         self.failures, self.retry_at = 0, 0.0       # of its copies, in a row
         self.state = None
+        self.judging = threading.Lock()     # a change of `state`, until it is said
         self.check, self.check_at = None, 0.0
         self.copied = False         # with no "cloud": something of it is in one
         self.device = None          # its file system (st_dev), when it was last asked

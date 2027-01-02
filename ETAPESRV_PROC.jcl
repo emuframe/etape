@@ -17,6 +17,12 @@
 //* S ETAPESRV                  start (inactive), ETAP005I when ready
 //* S ETAPESRV,DEBUG=YES        the same, with the detail messages of
 //*                             START, ACTIVATE and the jobs (ETAP009I)
+//* S ETAPESRV,AUTOACT=YES      the same, and it gives its own
+//*                             ACTIVATE (ETAP764I).  With no server it
+//*                             tries every 30 seconds (ETAP765W).  For
+//*                             every start: AUTOACT=YES in the PROC
+//*                             statement, and S ETAPESRV,AUTOACT=NO
+//*                             for one start without it
 //* F ETAPESRV,ACTIVATE         units, hooks and the server (ETAP010I)
 //* F ETAPESRV,STATUS           summary; STATUS,DETAIL or ,UNIT=dddd
 //* F ETAPESRV,DEACTIVATE       units offline, hooks out (ETAP011I)
@@ -28,8 +34,9 @@
 //* a limited STC class ends ETAPESRV SEC6 FD1D (SIGXCPU) under load.
 //* (IBM z/OS 3.1 MVS JCL Reference, chapter 7, started tasks.)
 //*********************************************************************
-//ETAPESRV PROC DEBUG=NO
-//ETAPESRV EXEC PGM=ETAPESRV,REGION=0M,TIME=NOLIMIT,PARM='DEBUG=&DEBUG'
+//ETAPESRV PROC DEBUG=NO,AUTOACT=NO
+//ETAPESRV EXEC PGM=ETAPESRV,REGION=0M,TIME=NOLIMIT,
+//   PARM='DEBUG=&DEBUG,AUTOACT=&AUTOACT'
 //STEPLIB  DD DSN=HLQ.ETAPE.LOADLIB,DISP=SHR
 //ETAPECFG DD DSN=HLQ.ETAPE.CONFIG(ETAPECFG),DISP=OLD
 //SYSPRINT DD SYSOUT=*

@@ -2,10 +2,10 @@
   "$schema": "http://cyclonedx.org/schema/bom-1.5.schema.json",
   "bomFormat": "CycloneDX",
   "specVersion": "1.5",
-  "serialNumber": "urn:uuid:e4c9ab1e-a22e-4cfd-9ee9-e040f76d1880",
+  "serialNumber": "urn:uuid:f3b5c896-e23b-4ceb-b245-3be194c74820",
   "version": 1,
   "metadata": {
-    "timestamp": "2027-01-01T09:58:22.894Z",
+    "timestamp": "2027-01-02T10:16:28.234Z",
     "lifecycles": [
       {
         "phase": "build"
@@ -19,13 +19,13 @@
       }
     ],
     "component": {
-      "bom-ref": "etape-web@0.1.9",
+      "bom-ref": "etape-web@0.1.10",
       "type": "library",
       "name": "web",
-      "version": "0.1.9",
+      "version": "0.1.10",
       "scope": "required",
       "description": "Administration web of Emuframe Tape Server (ETAPE)",
-      "purl": "pkg:npm/etape-web@0.1.9",
+      "purl": "pkg:npm/etape-web@0.1.10",
       "properties": [
         {
           "name": "cdx:npm:package:private",
@@ -2289,7 +2289,7 @@
   ],
   "dependencies": [
     {
-      "ref": "etape-web@0.1.9",
+      "ref": "etape-web@0.1.10",
       "dependsOn": [
         "@carbon/icons-react@11.91.0",
         "@carbon/react@1.119.0",
